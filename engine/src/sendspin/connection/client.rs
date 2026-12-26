@@ -191,9 +191,19 @@ impl Client {
         may
     }
 
-    /// Whether data of this stream counts now.
+    /// Whether this stream is open.
     pub fn is_streaming(&self, stream: Stream) -> bool {
         self.streams.has(stream)
+    }
+
+    /// Looks whether data of this stream may come now. `false` if it does not count.
+    pub fn take_data(&self, stream: Stream) -> Result<bool> {
+        // With a new handshake, nothing may come before the next activation.
+        if self.phase == Phase::Active {
+            Ok(self.is_streaming(stream))
+        } else {
+            Err(Fault::SEQUENCE)
+        }
     }
 
     /// Whether the server waits for the source.

@@ -75,9 +75,12 @@ same form.
 
 ## The order of a connection
 
-Which message may come and go at which moment, for both sides: the beginning, a new handshake, streams, and a source that
-sends only while it was asked. One test lets two honest sides act at random, with messages that cross: neither may ever find
-a fault in the other.
+Which message may come and go at which moment, for both sides: the beginning, a new handshake, streams and sources. One
+test lets two honest sides act at random, with messages that cross: neither may ever find a fault in the other.
+
+- **A source that was never asked** closes the connection. After a stop, its sound can still be on its way, so that is no
+  fault, but it is marked to be thrown away. How long a source may go on so is not decided here: that needs a clock.
+- **A client can refuse a pairing** and then stays as it was. The server takes back what that activation had changed.
 
 ## The store for keys
 

@@ -17,7 +17,8 @@ struct Kept {
 pub enum Verdict {
     /// The activation counts. These others have to go, with `another_server`.
     Keep { displaced: Vec<u64> },
-    /// This connection has to go, with `concurrent_attempt`.
+    /// This connection has to go, with `concurrent_attempt`: in a `pair/abort` if it wanted to
+    /// pair, and else in a goodbye (§6.1).
     Reject,
 }
 
@@ -112,7 +113,10 @@ impl Admission {
         Verdict::Keep { displaced }
     }
 
-    /// A pairing has begun with `client/pair-init`, or has ended.
+    /// A pairing has begun with `client/pair-init`, or has ended. It has also ended if a later
+    /// activation was refused with [`Refused::MethodNotSupported`](super::Refused): that one never
+    /// comes to [`Self::activate`], and without a word here, the connection would stay protected
+    /// from every other server.
     pub fn set_busy(&mut self, connection: u64, is_busy: bool) {
         for kept in &mut self.kept {
             if kept.connection == connection {

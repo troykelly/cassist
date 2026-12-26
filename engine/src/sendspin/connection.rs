@@ -10,7 +10,7 @@ mod server;
 mod tests;
 
 pub use client::{Applied, Client};
-pub use server::Server;
+pub use server::{Server, Sound};
 
 use super::wire::{Role, Set, Stream};
 

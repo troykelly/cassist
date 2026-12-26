@@ -6,6 +6,7 @@ use super::{
         rules::Active,
         wire::{
             client::{Expect, Message, Order},
+            pair::AbortReason,
             Activity, Fault, Role, Set, Stream,
         },
     },
@@ -27,6 +28,16 @@ enum Phase {
     NewKeys,
 }
 
+/// What to do with sound of a source that may come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Use,
+    /// We do not want it any more. It can have been on its way, so it is no fault (§15.6), but
+    /// nobody may hear it. If it goes on, send `stop` once more, and close the connection if that
+    /// does not help either.
+    Discard,
+}
+
 /// One connection, from the end of the first handshake on.
 #[derive(Clone, Debug)]
 pub struct Server {
@@ -45,6 +56,14 @@ pub struct Server {
     /// cross our next wish, so this may be too high, but never too low.
     starts: u32,
     source_is_open: bool,
+    /// Whether we still want the sound of the source.
+    source_is_wanted: bool,
+    /// Pairings that we have asked for, and the client has not answered yet, with what each of
+    /// them makes active. A client can refuse one, and then stays as it was.
+    asked: Vec<(u32, Active)>,
+    /// What the client had for certain before the first of these, and the roles that had told
+    /// their state.
+    before: (Active, Set<Role>),
 }
 
 impl Server {
@@ -61,9 +80,14 @@ impl Server {
             pairings: 0,
             starts: 0,
             source_is_open: false,
+            source_is_wanted: false,
+            asked: Vec::new(),
+            before: Default::default(),
         }
     }
 
+    /// Look again after each message: a client that refuses a pairing takes back what that
+    /// activation has changed. If a role with a state comes back so, tell that state again.
     pub fn active(&self) -> Active {
         self.active
     }
@@ -100,6 +124,7 @@ impl Server {
             (Phase::Handshake, Some(Message::Handshake(_))) => {
                 self.phase = Phase::NewKeys;
                 self.pairings = 0;
+                self.asked.clear();
                 return Ok(());
             }
             (Phase::Hello | Phase::Greeted | Phase::NewKeys, _)
@@ -110,6 +135,8 @@ impl Server {
             Some(Message::State(state)) => {
                 self.has_state = true;
                 self.is_available = state.available;
+                // As good as a stop (§15.4).
+                self.source_is_wanted &= state.available;
                 for (role, is_there) in [
                     (Role::Player, state.player.is_some()),
                     (Role::Source, state.source.is_some()),
@@ -133,6 +160,8 @@ impl Server {
                     // It does not want to.
                     self.starts = self.starts.saturating_sub(1);
                 }
+                // Without another start on its way, that was the end.
+                self.source_is_wanted &= self.starts > 0;
             }
             // Pairing has an order of its own, but must have been asked for.
             Some(
@@ -144,18 +173,50 @@ impl Server {
                 | Message::PairFinalize(_)
                 | Message::PairAbort(_),
             ) if self.pairings == 0 => return Err(Fault::SEQUENCE),
+            Some(Message::PairPending(pending)) => self.answered(pending.pairing_index, true),
+            Some(Message::PairInit(init)) => self.answered(init.pairing_index, true),
+            Some(Message::PairAbort(abort)) => {
+                let is_taken = abort.reason != Some(AbortReason::MethodNotSupported);
+                self.answered(abort.pairing_index, is_taken);
+            }
             _ => {}
         }
         Ok(())
     }
 
-    /// Looks whether sound of the source may come now (§15.6).
-    pub fn take_audio(&self) -> Result<()> {
-        if self.source_is_open && self.is_available {
-            Ok(())
-        } else {
-            Err(Fault::SEQUENCE)
+    /// The client has taken a pairing, or refused it (§10.7). It answers each one, and in order.
+    fn answered(&mut self, index: u32, is_taken: bool) {
+        let Some(place) = self.asked.iter().position(|(one, _)| *one == index) else {
+            return;
+        };
+        let (_, taken) = self.asked[place];
+        self.asked.drain(..=place);
+        if is_taken {
+            let told = self.before.1.either(self.told).both(taken.roles);
+            self.before = (taken, told);
+        } else if self.asked.is_empty() {
+            let (active, told) = self.before;
+            self.told = told.either(self.told).both(active.roles);
+            self.active = active;
+            // What we began meanwhile, the client has not looked at.
+            let gone = lost(self.streams, active.roles, self.plays());
+            self.streams = self.streams.without(gone);
+            self.source_is_wanted &= self.plays() && active.roles.has(Role::Source);
         }
+    }
+
+    /// Looks whether sound of the source may come now (§15.6), and whether we want it.
+    pub fn take_audio(&self) -> Result<Sound> {
+        // With the new keys, nothing may come before our activation.
+        let is_time = matches!(self.phase, Phase::Active | Phase::Handshake);
+        if !is_time || !self.source_is_open || !self.is_available {
+            return Err(Fault::SEQUENCE);
+        }
+        Ok(if self.source_is_wanted {
+            Sound::Use
+        } else {
+            Sound::Discard
+        })
     }
 
     /// Whether the last activation of the client may be followed by other messages of ours.
@@ -171,20 +232,31 @@ impl Server {
     }
 
     /// `server/activate` is sent now. `false` if it must not be: too early, or with a stream that
-    /// has to end first.
+    /// has to end first. Always name the roles in it: if the client has refused the one before,
+    /// "as they were" would mean something else there than here.
     pub fn activate(&mut self, next: Active) -> bool {
         let may = matches!(self.phase, Phase::Greeted | Phase::Active | Phase::NewKeys);
         if !may || !self.to_end(next).is_empty() {
             return false;
         }
         self.phase = Phase::Active;
-        self.pairings += u32::from(next.activities.has(Activity::Pairing));
+        if next.activities.has(Activity::Pairing) {
+            if self.asked.is_empty() {
+                self.before = (self.active, self.told);
+            }
+            self.pairings += 1;
+            self.asked.push((self.pairings, next));
+        } else {
+            // This one is not refused, so it does not matter any more what was before.
+            self.asked.clear();
+        }
         // Whoever comes back has to tell its state again.
         self.told = self.told.both(self.active.roles).both(next.roles);
         if !next.roles.has(Role::Controller) {
             self.orders = Set::default();
         }
         self.active = next;
+        self.source_is_wanted &= self.plays() && next.roles.has(Role::Source);
         true
     }
 
@@ -257,7 +329,15 @@ impl Server {
             && self.is_available
             && self.told.has(Role::Source);
         self.starts += u32::from(may);
+        self.source_is_wanted |= may;
         may
+    }
+
+    /// Nobody wants the source any more, from now on, whether that can be sent or not. `true` if
+    /// `stop` is to be sent.
+    pub fn stop_source(&mut self) -> bool {
+        self.source_is_wanted = false;
+        self.may_command(Role::Source)
     }
 
     pub fn source_is_open(&self) -> bool {

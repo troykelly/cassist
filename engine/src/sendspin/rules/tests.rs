@@ -204,6 +204,37 @@ fn a_pairing_that_runs_is_not_disturbed() {
     admission.set_busy(3, true);
     admission.set_busy(3, false);
     assert_eq!(admission.activate(4, server(2), set(PLAY)), keep(&[3]));
+
+    // Another activation on the same connection ends the pairing by itself.
+    let mut admission = Admission::new(1, None);
+    admission.activate(1, server(1), set(PAIR));
+    admission.set_busy(1, true);
+    assert_eq!(admission.activate(1, server(1), set(PAIR)), keep(&[]));
+    assert_eq!(admission.activate(2, server(2), set(PLAY)), keep(&[1]));
+}
+
+/// With room for more, and without the same activity.
+#[test]
+fn the_same_server_has_one_connection() {
+    for (old, new) in [(NONE, PLAY), (PLAY, NONE), (PLAY, PAIR)] {
+        let mut admission = Admission::new(3, None);
+        admission.activate(1, server(1), set(old));
+        let verdict = admission.activate(2, server(1), set(new));
+        assert_eq!(verdict, keep(&[1]), "{old:?} {new:?}");
+    }
+}
+
+#[test]
+fn a_full_client_makes_room_by_its_idle_connections() {
+    let mut admission = Admission::new(2, None);
+    admission.activate(1, server(1), set(NONE));
+    admission.activate(2, server(2), set(PLAY));
+    assert_eq!(admission.activate(3, server(3), set(PAIR)), keep(&[1]));
+    // All that are idle, as the specification says.
+    let mut admission = Admission::new(2, None);
+    admission.activate(1, server(1), set(NONE));
+    admission.activate(2, server(2), set(NONE));
+    assert_eq!(admission.activate(3, server(3), set(PAIR)), keep(&[1, 2]));
 }
 
 #[test]

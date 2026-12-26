@@ -58,7 +58,12 @@ fn state(is_available: bool, has_all: bool) -> FromClient {
             name: None,
         }),
         artwork: Some(super::super::wire::Artwork {
-            channels: Vec::new(),
+            channels: vec![super::super::wire::ArtworkChannel {
+                source: super::super::wire::Picture::None,
+                format: None,
+                width: None,
+                height: None,
+            }],
         }),
         visualizer: Some(client::Visualizer {
             types: Set::default(),
@@ -185,7 +190,8 @@ fn a_source_comes_only_if_it_was_asked() {
     assert!(server.take_audio().is_err());
     assert!(server.start_source());
     server.take(Some(&open())).unwrap();
-    assert!(server.source_is_open() && server.take_audio().is_ok());
+    assert!(server.source_is_open());
+    assert_eq!(server.take_audio(), Ok(Sound::Use));
     // Another format, without a new start.
     server.take(Some(&open())).unwrap();
     server.take(Some(&close())).unwrap();
@@ -202,10 +208,133 @@ fn a_source_comes_only_if_it_was_asked() {
     let mut server = ready();
     server.start_source();
     assert!(server.activate(active(&[], &[])));
-    assert!(server.take(Some(&open())).is_ok() && server.take_audio().is_ok());
+    assert!(server.take(Some(&open())).is_ok());
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
     // Not while it says that it is not there.
     server.take(Some(&state(false, false))).unwrap();
     assert!(server.take_audio().is_err());
+}
+
+/// Found in review: sound that nobody wants any more is no fault, but it is not used either.
+#[test]
+fn after_a_stop_the_sound_is_thrown_away() {
+    let streaming = || {
+        let mut server = ready();
+        server.start_source();
+        server.take(Some(&open())).unwrap();
+        assert_eq!(server.take_audio(), Ok(Sound::Use));
+        server
+    };
+    // The client does not care about our stop.
+    let mut server = streaming();
+    assert!(server.stop_source());
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
+    server.take(Some(&open())).unwrap();
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
+    // Asked once more, while the old stream is still open here.
+    assert!(server.start_source());
+    assert_eq!(server.take_audio(), Ok(Sound::Use));
+    server.take(Some(&close())).unwrap();
+    server.take(Some(&open())).unwrap();
+    assert_eq!(server.take_audio(), Ok(Sound::Use), "that was the new one");
+
+    // Start and stop before it opened: an honest client says nothing, and another one opens
+    // much later.
+    let mut server = ready();
+    server.start_source();
+    server.stop_source();
+    server.take(Some(&open())).unwrap();
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
+
+    // Away and back again, without a word about its stream.
+    let mut server = streaming();
+    server.take(Some(&state(false, true))).unwrap();
+    server.take(Some(&state(true, true))).unwrap();
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
+
+    // Without playback, but with the role.
+    let mut server = streaming();
+    assert!(server.activate(active(&[], ALL)));
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
+    assert!(server.activate(playing()));
+    assert_eq!(server.take_audio(), Ok(Sound::Discard), "not asked again");
+
+    // A stop that cannot be sent now still counts.
+    let mut server = streaming();
+    server.begin_handshake();
+    assert!(!server.stop_source());
+    assert_eq!(server.take_audio(), Ok(Sound::Discard));
+    let answer = FromClient::Handshake(handshake());
+    server.take(Some(&answer)).unwrap();
+    assert!(server.take_audio().is_err(), "too early with the new keys");
+}
+
+/// Found in review: a client that refuses a pairing stays as it was, and so must we.
+#[test]
+fn a_pairing_that_was_refused_changes_nothing() {
+    let pair = active(&[Activity::Pairing], &[]);
+    let abort = |index, reason| {
+        FromClient::PairAbort(pair::ClientAbort {
+            pairing_index: index,
+            reason: Some(reason),
+        })
+    };
+    let refuse = |index| abort(index, pair::AbortReason::MethodNotSupported);
+    let pending = |index| {
+        FromClient::PairPending(pair::Pending {
+            pairing_index: index,
+            message: None,
+        })
+    };
+    let mut server = ready();
+    assert!(server.activate(pair));
+    assert_eq!(server.active(), pair);
+    server.take(Some(&refuse(1))).unwrap();
+    assert_eq!(server.active(), playing());
+    assert!(server.start(Stream::Player), "its state is known already");
+
+    // Two on their way, both refused.
+    let mut server = ready();
+    server.activate(pair);
+    server.activate(pair);
+    server.take(Some(&refuse(1))).unwrap();
+    assert_eq!(server.active(), pair, "the second one can still count");
+    server.take(Some(&refuse(2))).unwrap();
+    assert_eq!(server.active(), playing());
+
+    // The first one counts, the second one does not.
+    let other = active(&[Activity::Pairing, Activity::Playback], &[Role::Player]);
+    let mut server = ready();
+    server.activate(other);
+    server.activate(pair);
+    server.take(Some(&pending(1))).unwrap();
+    server.take(Some(&refuse(2))).unwrap();
+    assert_eq!(server.active(), other);
+    assert!(server.start(Stream::Player));
+
+    // Any other end is one of a pairing that was taken. And what follows is not touched.
+    let mut server = ready();
+    server.activate(pair);
+    let cancel = abort(1, pair::AbortReason::UserCancelled);
+    server.take(Some(&cancel)).unwrap();
+    assert_eq!(server.active(), pair);
+    let mut server = ready();
+    server.activate(pair);
+    server.activate(active(&[], ALL));
+    server.take(Some(&refuse(1))).unwrap();
+    assert_eq!(server.active(), active(&[], ALL));
+}
+
+#[test]
+fn commands_go_with_the_role_that_offers_them() {
+    let with = active(&[Activity::Playback], &[Role::Controller]);
+    let mut server = ready();
+    server.activate(with);
+    server.told_orders(Set::of(&[client::Order::Play]));
+    assert!(server.expect().orders.has(client::Order::Play));
+    server.activate(playing());
+    server.activate(with);
+    assert!(server.expect().orders.is_empty(), "not offered again yet");
 }
 
 #[test]
@@ -243,6 +372,9 @@ fn pairings_are_counted_since_the_last_handshake() {
     server.activate(pair);
     assert_eq!(server.pairing_index(), 2);
     assert!(server.expect().is_pairing && server.take(Some(&init)).is_ok());
+    // During a new handshake they are left out, also while the pairing goes on (§7.8).
+    let mut busy = server.clone();
+    assert!(busy.begin_handshake() && !busy.expect().is_pairing);
     server.activate(active(&[], &[]));
     assert!(!server.expect().is_pairing, "late ones are left out");
     server.begin_handshake();
@@ -360,6 +492,13 @@ fn what_an_activation_takes_away_is_cleared() {
     });
     client.take(Some(&start)).unwrap();
     assert!(client.is_streaming(Stream::Player));
+    assert_eq!(client.take_data(Stream::Player), Ok(true));
+    assert_eq!(client.take_data(Stream::Visualizer), Ok(false));
+    let mut early = client.clone();
+    early
+        .take(Some(&FromServer::Handshake(handshake())))
+        .unwrap();
+    assert!(early.is_streaming(Stream::Player) && early.take_data(Stream::Player).is_err());
     let applied = client.apply(active(&[], &[Role::Player, Role::Artwork]));
     let gone = [Role::Player, Role::Source, Role::Visualizer, Role::Metadata];
     assert_eq!(applied.clear, Set::of(&gone));
@@ -370,7 +509,8 @@ fn what_an_activation_takes_away_is_cleared() {
 }
 
 /// Both sides do anything that they may, while messages are on their way in both directions.
-/// Neither ever finds a fault in the other, and no sound of a source comes unasked.
+/// Neither ever finds a fault in the other, and sound of a source is used exactly while it is
+/// wanted. All messages are written and read again, with what each side expects at that moment.
 #[test]
 fn at_random_two_honest_sides_never_quarrel() {
     let mut dice = 0x5eed_u64;
@@ -386,19 +526,23 @@ fn at_random_two_honest_sides_never_quarrel() {
         Message(FromClient),
         Sound,
     }
-    let (mut opened, mut sounds, mut handshakes) = (0, 0, 0);
-    for _ in 0..500 {
+    let (mut opened, mut sounds, mut unwanted, mut handshakes) = (0, 0, 0, 0);
+    for _ in 0..1_000 {
         let mut server = Server::new();
         let mut client = Client::new(true);
         let mut down: VecDeque<FromServer> = [hello_of_server()].into();
         let mut up: VecDeque<Sent> = VecDeque::new();
+        // Kept apart from what is tested.
+        let mut is_wanted = false;
         for _ in 0..300 {
             match throw(12) {
                 0..=2 => {
                     let Some(message) = down.pop_front() else {
                         continue;
                     };
-                    client.take(Some(&message)).expect("the server is honest");
+                    let read = FromServer::read(&message.json(), &client.expect());
+                    let read = read.expect("the server writes well");
+                    client.take(read.as_ref()).expect("the server is honest");
                     match message {
                         FromServer::Hello(_) => up.push_back(Sent::Message(hello_of_client())),
                         FromServer::Handshake(noise) => {
@@ -418,11 +562,18 @@ fn at_random_two_honest_sides_never_quarrel() {
                 }
                 3..=5 => match up.pop_front() {
                     Some(Sent::Message(message)) => {
-                        server.take(Some(&message)).expect("the client is honest");
+                        let read = FromClient::read(&message.json(), &server.expect());
+                        let read = read.expect("the client writes well");
+                        server.take(read.as_ref()).expect("the client is honest");
+                        if matches!(message, FromClient::State(ref state) if !state.available) {
+                            is_wanted = false;
+                        }
                     }
                     Some(Sent::Sound) => {
-                        server.take_audio().expect("the sound was asked for");
-                        sounds += 1;
+                        let sound = server.take_audio().expect("the sound was asked for");
+                        assert_eq!(sound == Sound::Use, is_wanted);
+                        sounds += u32::from(is_wanted);
+                        unwanted += u32::from(!is_wanted);
                     }
                     None => {}
                 },
@@ -438,14 +589,20 @@ fn at_random_two_honest_sides_never_quarrel() {
                         down.push_back(FromServer::StreamEnd(server::StreamEnd { roles }));
                     }
                     if server.activate(next) {
+                        is_wanted &=
+                            next.activities.has(Activity::Playback) && next.roles.has(Role::Source);
                         down.push_back(activation(next));
                     }
                 }
                 7 if server.start_source() => {
+                    is_wanted = true;
                     down.push_back(asks_source(SourceCommand::Start));
                 }
-                8 if server.may_command(Role::Source) => {
-                    down.push_back(asks_source(SourceCommand::Stop(None)));
+                8 if throw(4) == 0 => {
+                    is_wanted = false;
+                    if server.stop_source() {
+                        down.push_back(asks_source(SourceCommand::Stop(None)));
+                    }
                 }
                 9 if throw(4) == 0 && server.begin_handshake() => {
                     handshakes += 1;
@@ -478,7 +635,7 @@ fn at_random_two_honest_sides_never_quarrel() {
     }
     // So that this does not pass because nothing happens.
     assert!(
-        opened > 100 && sounds > 100 && handshakes > 100,
-        "{opened} {sounds} {handshakes}"
+        opened > 100 && sounds > 100 && unwanted > 100 && handshakes > 100,
+        "{opened} {sounds} {unwanted} {handshakes}"
     );
 }
