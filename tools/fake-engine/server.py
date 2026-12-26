@@ -269,6 +269,12 @@ class Stream(Watch):
             self.engine.lock.notify_all()
 
 
+def says_stop(operation, body):
+    """Whether something in this request is a Stop. Its form may still be wrong."""
+    changes = body.get('changes') if operation == 'apply' else [body] if operation == 'transport' else []
+    return isinstance(changes, list) and any(isinstance(one, dict) and one.get('action') == 'stop' for one in changes)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     trusted = False  # Whether this request of a browser passed every check. Only then its connection stays open.
@@ -426,11 +432,11 @@ class Handler(BaseHTTPRequestHandler):
         """A code works once. The page never sees the session: scripts cannot read this cookie."""
         with self.engine.lock:
             now, server = time.monotonic(), self.server
-            if self.too_many('codes', CODE_TRIES):
-                return self.error('rate_limited')
             typed = ''.join(body['code'].split()).upper().replace('-', '')
             session, until = server.repeats.get((typed, body['retryNonce']), (None, 0))
             if session not in server.sessions or now > until:
+                if self.too_many('codes', CODE_TRIES):  # Only now: whose answer was lost gets it also without a try left.
+                    return self.error('rate_limited')
                 code, end = server.code or ('', 0)
                 if now > end or not secrets.compare_digest(typed.encode(errors='replace'), code.encode()):
                     return self.error('code_not_valid')
@@ -508,7 +514,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.browser() != client:
                 self.trusted = False
                 return self.error('not_paired')  # Removed a moment ago.
-            if stop and 'stream' not in body:
+            fresh = not what.get('ask') and not what.get('check') and (client, what.get('requestId')) not in self.engine.requests
+            if fresh and 'stream' not in body and says_stop(operation, what):
                 self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
             self.engine.tick()
             before = self.engine.count
