@@ -6,12 +6,14 @@ on:
       - '.github/workflows/android-app.yml'
       - 'android/**'
       # The unit tests read these.
-      - 'api/app-wire/*.json'
+      - 'api/app-wire/*.examples.json'
+      - 'api/app-wire/no-access-now.example.json'
       - 'api/discovery/announcements.json'
       - 'api/router/examples.json'
       - 'custom_components/cassist/tests/upgrade_denial.json'
       # The release build reads these.
       - 'docs/privacy-policy.md'
+      - 'release/__init__.py'
       - 'release/android.py'
       - 'release/versions.py'
   push:
@@ -20,12 +22,14 @@ on:
       - '.github/workflows/android-app.yml'
       - 'android/**'
       # The unit tests read these.
-      - 'api/app-wire/*.json'
+      - 'api/app-wire/*.examples.json'
+      - 'api/app-wire/no-access-now.example.json'
       - 'api/discovery/announcements.json'
       - 'api/router/examples.json'
       - 'custom_components/cassist/tests/upgrade_denial.json'
       # The release build reads these.
       - 'docs/privacy-policy.md'
+      - 'release/__init__.py'
       - 'release/android.py'
       - 'release/versions.py'
 
