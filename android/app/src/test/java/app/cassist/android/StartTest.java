@@ -125,6 +125,7 @@ public final class StartTest {
 
     @Test public void theKeyDecidesAndNotTheAddress() throws Exception {
         chooseHouse();
+        knocks.remove(0).run(); // It answered at the announced address.
         start.code(code(HOUSE, 'x')); // A false one at the same address, or a false announcement.
         assertEquals(Problem.ANOTHER, start.problem());
         assertEquals("nobody has told a name for this key", HOUSE, start.name());
