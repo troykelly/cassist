@@ -186,7 +186,9 @@ impl Content {
                 .all(|device| !matches!(&device.permit, Permit::Paired(key) if *key == open))
             && differ(self.own.iter().map(|own| own.line.as_str()).collect())
             // Two with one key would be one client, and a server would throw one of them out.
-            && differ(self.own.iter().map(|own| own.key.0).collect())
+            // Compared where they are, as copies in a list would not be wiped.
+            && (self.own.iter().enumerate())
+                .all(|(place, own)| self.own[place + 1..].iter().all(|other| own.key != other.key))
             && self.own.iter().all(|own| {
                 own.pairing_psk != open
                     && own.key != self.key
@@ -582,7 +584,7 @@ impl Store {
     }
 
     /// A server has connected with its pairing. Written only if another one was used last, so with
-    /// one server never. A failure must not keep the server out.
+    /// one server only once after each start. A failure must not keep the server out.
     pub fn used_own(&mut self, line: &str, server: Id) -> Result<(), Error> {
         self.change_own(line, |own| {
             if let Some(place) = own.servers.iter().position(|one| one.id == server) {
