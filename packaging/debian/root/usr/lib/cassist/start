@@ -21,9 +21,10 @@ limited() {
 if [ $# = 0 ]; then
     # Not our folders: one that is missing would look like a kernel that cannot do it.
     if setpriv --landlock-access "fs:$change" --landlock-rule "path-beneath:$change:/" true 2>/dev/null; then exit 0; fi
-# First exactly what is used then: an older kernel can have Landlock, but not all of these rights.
-elif limited command true 2>/dev/null; then
-    limited exec "$@"
+else
+    # First exactly what is used then: an older kernel can have Landlock, but not all of these rights.
+    if why=$(limited command true 2>&1); then limited exec "$@"; fi
+    echo "Not limited to its own folders: $why" >&2
 fi
 # Some kernels have no Landlock, such as that of Raspberry Pi OS. The music plays all the same.
 echo "This computer's kernel cannot stop Cassist from writing on drives plugged in later. Mount them read-only." >&2

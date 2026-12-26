@@ -366,7 +366,8 @@ class FileTests(unittest.TestCase):
                     Path(scratch, "setpriv").chmod(0o755)
                     done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start", *words], capture_output=True,
                                           text=True, env={"PATH": f"{scratch}:/usr/bin:/bin"})
-                    self.assertEqual((done.returncode, done.stdout, done.stderr), (0, out, said))
+                    reason = "Not limited to its own folders: setpriv: landlock\n" if words else ""
+                    self.assertEqual((done.returncode, done.stdout, done.stderr), (0, out, reason + said))
         self.assertIn('if [ "$word" = status ]; then /usr/lib/cassist/start; fi',
                       (SOURCE / "root/usr/bin/cassist").read_text())
 
