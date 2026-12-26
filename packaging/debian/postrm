@@ -8,6 +8,9 @@ set -e
 IDENTITY="key.der certificate.der certificate.old addresses.der networks.json web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
 PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
 SETTINGS="may-make-key router.json router.tmp"
+# Of the folders that "begin-anew" sets aside: a date, "-", and a number, with nothing behind it. An
+# owner's own copy can have a name much like it, and must stay.
+DATED='s/^.*-old-[0-9]{8}-[1-9][0-9]*$/yes/p'
 
 # As the service's own account, so that a program that has taken it over can lead nothing astray.
 forget() {
@@ -15,7 +18,7 @@ forget() {
         echo "The user _cassist is gone, so nothing was deleted."
         return
     fi
-    setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s "$1" "$IDENTITY" "$PAIRINGS" "$SETTINGS" <<'SCRIPT'
+    setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s "$1" "$IDENTITY" "$PAIRINGS" "$SETTINGS" "$DATED" <<'SCRIPT'
 # folder PLACE NAMES...: deletes these files in it, and it, if nothing else is in it.
 folder() {
     place=$1
@@ -38,13 +41,17 @@ inside() {
         fi
     done
 }
-# engine PLACE IDENTITY PAIRINGS: such a folder of the engine, and the lists that were set aside in it.
+# is_dated PLACE FORM: whether "begin-anew" gives such a name.
+is_dated() { [ "$(printf '%s' "${1##*/}" | tr '\n' '?' | sed -nE "$2")" = yes ]; }
+# engine PLACE IDENTITY PAIRINGS FORM: such a folder of the engine, and the lists that were set aside in it.
 engine() {
     if ! inside "$1"; then return; fi
     chmod u+rwx "$1"
     # shellcheck disable=SC2086 # Lists of names.
     folder "$1/identity" $2
-    for old in "$1/pairings" "$1"/pairings-old-[0-9]*-[0-9]*; do
+    # The last one is what the engine's own messages tell an owner to make by hand.
+    for old in "$1/pairings" "$1"/pairings-old-* "$1/pairings-old"; do
+        case "$old" in */pairings | */pairings-old) ;; *) if ! is_dated "$old" "$4"; then continue; fi ;; esac
         # shellcheck disable=SC2086
         folder "$old" $3
         rmdir "$old" 2>/dev/null || :
@@ -56,7 +63,10 @@ state=/var/lib/cassist/state
 cache=/var/cache/cassist
 if [ "$1" = purge ] && inside /var/lib/cassist "$state"; then
     # What "begin-anew" has set aside holds keys and paired devices too.
-    for place in "$state/engine" "$state"/engine-old-[0-9]*-[0-9]*; do engine "$place" "$2" "$3"; done
+    engine "$state/engine" "$2" "$3" "$5"
+    for place in "$state"/engine-old-*; do
+        if is_dated "$place" "$5"; then engine "$place" "$2" "$3" "$5"; fi
+    done
     # shellcheck disable=SC2086
     folder "$state" $4
 fi
@@ -108,15 +118,16 @@ left() {
 key_words() {
     state=/var/lib/cassist/state
     still=
-    for place in /var/lib/cassist "$state" "$state/engine" "$state"/engine-old-[0-9]*-[0-9]*; do
-        for part in "$place" "$place/identity" "$place/pairings" "$place"/pairings-old-[0-9]*-[0-9]*; do
+    # Any name that begins like ours, also a copy that somebody else has made: a key can be in it.
+    for place in /var/lib/cassist "$state" "$state/engine" "$state"/engine-old*; do
+        for part in "$place" "$place/identity" "$place/pairings" "$place"/pairings-old*; do
             if [ -L "$part" ] || mountpoint -q "$part"; then
                 echo "Cassist's settings, paired devices and key may still be there."
                 return
             fi
             case "$part" in
             */identity) names=$IDENTITY ;;
-            */pairings | */pairings-old-*) names=$PAIRINGS ;;
+            */pairings | */pairings-old*) names=$PAIRINGS ;;
             "$state") names=$SETTINGS ;;
             *) names= ;;
             esac

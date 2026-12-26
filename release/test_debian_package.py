@@ -259,12 +259,22 @@ class FileTests(unittest.TestCase):
                 ("a disk of that name", f"mkdir -p other/identity {state}/engine-old-20261226-2; "
                  f"echo x >other/identity/key.der; mount --bind other {state}/engine-old-20261226-2",
                  "./other/identity/key.der", "may still be there."),
-                ("a name like it", f"mkdir {state}/engine-old-mine; echo x >{state}/engine-old-mine/key.der",
-                 f"{state}/engine-old-mine/key.der", "are deleted.")):
+                *((f"an owner's copy, {mine}", f"chmod 700 {state}/engine; cp -r {state}/engine {state}/{mine}",
+                   f"{state}/{mine}/identity/key.der", "are still there.") for mine in (
+                       "engine-old", "engine-old-mine", "engine-old-20261226-1-copy", "engine-old-20261226-1.bak",
+                       "engine-old-2026-1", "engine-old-20261226-0", "engine-old-1x-2y",
+                       "'engine-old-20261226-1\nx'"))):
             with self.subTest(name):
                 said, left = self.remove(f"{make}; {more}")
-                self.assertIn(kept, left)
+                self.assertIn(kept.replace("'", "").split("\n")[0], "\n".join(left))
                 self.assertIn(words, said)
+        # By hand, as the engine's own messages say it.
+        for name in ("pairings-old", "pairings-old-20270101-1"):
+            self.assertEqual(self.remove(f"chmod 700 {state}/engine; mv {state}/engine/pairings {state}/engine/{name}"),
+                             ("", []), name)
+        said, left = self.remove(f"cd {state}; chmod 700 engine; cp -r engine/pairings engine/pairings-old-copy; cd -")
+        self.assertIn(f"{state}/engine/pairings-old-copy/controllers.json", left)
+        self.assertIn("are still there.", said)
 
     def test_the_private_installer_knows_the_same_files(self):
         """Two lists of one thing. So a file that somebody adds to one of them is not forgotten in the other."""
