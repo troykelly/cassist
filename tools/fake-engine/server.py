@@ -518,13 +518,19 @@ class Handler(BaseHTTPRequestHandler):
             old = what.get('engineInstance') not in (None, self.engine.instance)
             fresh = not what.get('ask') and not what.get('check') and not done and not old
             if fresh and 'stream' not in body and says_stop(operation, what):
+                ends = True
                 self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
+            else:
+                ends = False
             self.engine.tick()
             before = self.engine.count
             stream = next((one for one in self.server.streams() if one.client == client and one.id == body.get('stream')), None)
             # One that has ended cannot say how long this was under way, so it counts as too old.
-            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body else 0
+            silent = not stream and time.monotonic() - self.server.stopped.get(client, -AGE_MS) < AGE_MS / 1000  # A Stop without a stream may have overtaken this.
+            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body or silent else 0
             good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late, (stream.id, body['sentMs']) if stream else None)
+            if ends:
+                self.server.stopped[client] = time.monotonic()
             change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
         self.reply(200, {'body': answer, **change}) if good else self.problem(answer)
 
@@ -760,7 +766,7 @@ def serve(engine=None, port=0, page=None, origins=(), pairing=False, certificate
     server.engine, server.page, server.origins = engine or Engine(), page and Path(page).resolve(), set(origins)
     server.sockets, server.watches, server.sessions, server.tls = set(), set(), {}, bool(certificate)
     server.pairing, server.code, server.cookie = pairing, None, '__Host-cassist' if certificate else 'cassist'
-    server.leaving, server.disk = {}, True
+    server.leaving, server.disk, server.stopped = {}, True, {}
     server.repeats, server.times, server.names, server.lose, server.alive = {}, {}, {}, [], 15
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

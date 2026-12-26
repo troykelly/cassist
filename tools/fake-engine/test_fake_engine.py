@@ -2346,6 +2346,19 @@ class Wire(unittest.TestCase):
         self.send('request', {'op': 'router.apply', 'body': {'changes': [{'kind': 'transport', 'input': 'in-1', 'action': 'stop'}]}})
         self.assertEqual(len(self.server.streams()), 0)
 
+    def test_a_stop_that_overtakes_a_play_without_a_stream(self):
+        self.begin_page()
+        self.ask('apply', changes=[play()])
+        send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+        self.assertEqual(send('stop')[0].status, 200)
+        self.assertEqual(send('play')[1], 'not_received')  # Sent before or after the Stop? In doubt it is silent.
+        self.assertEqual(send('stop')[0].status, 200)
+        stream = self.line(self.stream('a'))['stream']
+        self.assertEqual(send('play', stream=stream, sentMs=1)[0].status, 200)  # With a stream it is clear.
+        self.assertEqual(send('stop', stream=stream, sentMs=2)[0].status, 200)
+        self.server.stopped['browser'] -= 10
+        self.assertEqual(send('play')[0].status, 200)
+
     def test_the_stream_of_another_browser_says_nothing(self):
         self.begin_page(pairing=True)
         self.pair()
