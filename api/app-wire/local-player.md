@@ -688,10 +688,9 @@ had a live watch is not retried.
   or HTTP.
 - After each successful upgrade, check the hello, register one watch, and replace all
   old state with its snapshot. Never replay a command, event, acknowledgement or cursor.
-- **Stop**, and wait for the user or trusted local administration, on: `401`, but see
-  [below](#after-a-401); a wrong
-  certificate, origin or pin; an upgrade reply or hello that breaks the base protocol;
-  a missing echo; `not_found`; or when the user disables the player. Exception: a client
+- **Stop**, and wait for the user or trusted local administration, on: `401`, see
+  [below](#after-a-401); a wrong certificate, origin or pin; an upgrade reply or hello
+  that breaks the base protocol; a missing echo; `not_found`; or when the user disables the player. Exception: a client
   that may follow a new address does not stop because of a wrong certificate or pin. It
   has sent nothing, and goes on under the delays above, or less often. It tells the owner
   that another device answers at this address, or that this Cassist has a new key and
@@ -722,38 +721,16 @@ adopts nothing, and stops unless the exception above applies.
 
 #### After a 401
 
-A `401` can be untrue for a while: if the clock of the computer Cassist runs on is far
-ahead for a night, the pairings end. **From the version with the clock repair on, they come
-back once the clock is right again. An engine before that soon saves that they ended, and
-then they stay ended:** a try after such a `401` cannot succeed any more, and the device
-has to be paired again. In both cases a client keeps the credential, says that access
-has ended, and may try the same one again:
+A `401` means that access has ended: the pairing was removed, was lost, or was not used for
+too long. The client says so and leads to a new pairing. **No timer tries the same
+credential again.** The client keeps the pairing until a person removes it or pairs anew.
+A person may ask for one more try, at most once a minute, and a client that is started or
+opened tries once: a removal that was never saved is undone when the engine restarts, and
+then the same credential works again. Such a try makes the whole check of the certificate
+first, and sends nothing to an address with another key.
 
-- **By itself** one hour after the last try, plus a random 0 to 50%, and only for 14 days
-  after the first of these answers. A longer `Retry-After` counts more. The client stores
-  the time of that first answer with the pairing, so that a restart does not begin the 14
-  days anew.
-- **The clock of the client can be the wrong one,** for example on the same computer. If
-  the stored time lies in the future, the client stores the present time in its place. A
-  clock that jumps ahead only at the client ends the 14 days too early; then the next point
-  still helps.
-- **When a person opens the app or asks for it, and when the client starts,** also after the
-  14 days, but at most once a minute. The client stores the time of its last try too, so
-  that one that starts again and again does not try each time.
-- Only for a pairing that has had a live player watch, and never while a person is
-  entering a new code. An app on a phone tries only while it is in use, and never wakes up
-  for this.
-- Each try makes the whole check of the certificate first, and sends nothing to an address
-  with another key.
-- A try is one round of the [v1 contract](../v1/README.md#following-a-new-address) in a
-  client that may follow a new address: the known addresses, then at most one new one.
-- What the client says stays until a try works, which means a live player watch, and then
-  goes. Any other answer changes neither the text nor the 14 days.
-- A try that works, a new pairing, or removing this one ends the tries and deletes the
-  stored time.
-
-A device that was really removed stays refused. These tries cost one round an hour, which
-is up to three connections in a client that may follow a new address.
+If the clock of the computer Cassist runs on is far ahead, pairings can end too early. They
+do not come back once the clock is right, and the devices have to be paired again.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and
@@ -771,7 +748,6 @@ exception for this extension:
 | [App wire](README.md#authenticated-binding-before-hello), temporary refusal | Retrying, also by the Home Assistant client |
 | [App wire](README.md#bounds-and-lifecycle), `cancel` | Using the reply to a cancelled command |
 | [v1 API](../v1/README.md#bootstrap-and-authority), `engineInstance` | Adopting the instance of a restarted engine |
-| [Android routing](../../android/routing.md) | Trying again [after a 401](#after-a-401) by a timer |
 | [App transport](../../docs/ws-routing.md#select-exactly-one-route-per-app-and-engine) | An independent automation counts as a new decision |
 
 The exceptions apply only to a client and an engine that negotiated
@@ -887,7 +863,7 @@ These do not block the contract, but clients should know them:
 - An engine forgets all pairings when it restarts, unless it was started with a store
   for them. The player's own process uses such a store if its owner turns network
   control on. Without one, a client gets `401` after a restart, and must be paired
-  again: the tries [after a 401](#after-a-401) cannot help there. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
+  again. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
   local-player right too: a restored pairing without it gets `not_found`, which also
   stops the client. Only then does reconnection survive an engine restart.
 
