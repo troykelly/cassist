@@ -10,4 +10,6 @@ pub mod clock;
 pub mod connection;
 pub mod pairing;
 pub mod rules;
+#[cfg(target_os = "linux")]
+pub mod store;
 pub mod wire;

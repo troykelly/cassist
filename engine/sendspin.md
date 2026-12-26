@@ -3,8 +3,10 @@
 [Sendspin](https://github.com/Sendspin/spec) is an open protocol of the Open Home Foundation for music in several
 rooms. Cassist is to speak it in both directions, as server and as client
 ([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages
-([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who may do what ([`rules`](src/sendspin/rules.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)), the order of a connection ([`connection`](src/sendspin/connection.rs)). Nothing in the engine uses them,** and nothing was tried with another
-program yet.
+([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who
+may do what ([`rules`](src/sendspin/rules.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)), the
+order of a connection ([`connection`](src/sendspin/connection.rs)), and the store for keys
+([`store`](src/sendspin/store.rs)). Nothing in the engine uses them,** and nothing was tried with another program yet.
 
 **Edition:** the specification at commit `ab78a8fbfb7d55c72010c25ccbffebe814371fed`, 24 December 2026. That is
 1.0.0-rc2 and 36 changes. It is not final. Section numbers in the code are those of its README.
@@ -75,3 +77,14 @@ same form.
 Which message may come and go at which moment, for both sides: the beginning, a new handshake, streams, and a source that
 sends only while it was asked. One test lets two honest sides act at random, with messages that cross: neither may ever find
 a fault in the other.
+
+## The store for keys
+
+`sendspin.json`, in the closed folder beside the key of the engine: the key of our server, the devices that the owner has
+allowed or paired, and for each client of ours its key and its servers.
+
+- **Never a new key where one was,** as every device would have to be paired again. A mark in the ordinary settings tells
+  whether there was one. The order is: the key on the disk, then the mark, then the first use. Without file and without a
+  sure "never", only the owner can begin anew.
+- **What cannot be read is never written over:** damaged, newer, or not reached.
+- **All or nothing:** a change that cannot be saved did not happen.
