@@ -448,7 +448,7 @@ class Handler(BaseHTTPRequestHandler):
     def forget(self, client):
         if client:
             with self.engine.lock:
-                self.server.leaving |= {key for key, one in self.server.sessions.items() if one == client}
+                self.server.leaving |= {key: one for key, one in self.server.sessions.items() if one == client}
                 self.server.sessions = {key: one for key, one in self.server.sessions.items() if one != client}
                 self.server.end_streams('removed', client)
             self.save()
@@ -507,6 +507,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.browser() != client:
                 self.trusted = False
                 return self.error('not_paired')  # Removed a moment ago.
+            if stop and 'stream' not in body:
+                self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
             self.engine.tick()
             before = self.engine.count
             stream = next((one for one in self.server.streams() if one.client == client and one.id == body.get('stream')), None)
@@ -530,6 +532,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == '/fake/restart':
                 self.engine.restart()
+                self.server.sessions |= self.server.leaving  # What was not saved is as before.
+                self.server.leaving.clear()
                 self.server.code, self.server.repeats = None, {}  # They live only in the engine that runs.
                 self.server.disconnect()
             elif self.path == '/fake/fail':
@@ -574,6 +578,9 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/fake/found':
                 with self.engine.lock:
                     self.engine.offers = copy.deepcopy(lines.OFFERS) if body['works'] is True else {}
+                    if body['works'] is True and body.get('moved') is True:
+                        del self.engine.offers['of-4']
+                        self.engine.offers['of-6'] = copy.deepcopy(lines.MOVED)
                     self.engine._new_setup()
             elif self.path == '/fake/settings':
                 if body['kept'] is not None and schema.problem({'$ref': '#/defs/word'}, body['kept'], API['defs']):
@@ -743,7 +750,7 @@ def serve(engine=None, port=0, page=None, origins=(), pairing=False, certificate
     server.engine, server.page, server.origins = engine or Engine(), page and Path(page).resolve(), set(origins)
     server.sockets, server.watches, server.sessions, server.tls = set(), set(), {}, bool(certificate)
     server.pairing, server.code, server.cookie = pairing, None, '__Host-cassist' if certificate else 'cassist'
-    server.leaving, server.disk = set(), True
+    server.leaving, server.disk = {}, True
     server.repeats, server.times, server.names, server.lose, server.alive = {}, {}, {}, [], 15
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

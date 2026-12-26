@@ -165,7 +165,7 @@ class Engine(lines.Setup, listing.Listing):
         self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
         self.slow = 0  # So many seconds the answer of the next change takes, for tests.
-        self.last, self.places = {}, {}  # The last wish for each room, player and value: {thing: {client: time}}. And where each book was last heard (file, ms, time).
+        self.last, self.places = {}, {}  # The last wish for each room, player and value: {thing: {(client, line): time}}. And where each book was last heard (file, ms, time).
         for id, name, kind, volume, there in world(home):
             self.data['outputs'][id] = self._output_of(id, name, kind, volume, there)
         if home != 'empty':
@@ -663,17 +663,20 @@ class Engine(lines.Setup, listing.Listing):
                 raise Refused('not_received')  # Too old, and nobody can ask what became of it.
             try:
                 if any(there[1] > line[1] if line and there and there[0] == line[0]  # In one connection the order of sending counts, exactly.
-                       else age and when > wished - (WAY_SECONDS if kind == 'loud' and who != client else 0)
+                       else age and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
                        for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
                     raise Refused('newer_command')
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
                     for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
-                        when, there = mine.get(client, (wished, None))
+                        for old in [old for old, (when, _) in mine.items() if now - when > KEEP_SECONDS]:
+                            del mine[old]
+                        where = client, line and line[0]  # Two tabs of one browser are two lines.
+                        when, there = mine.get(where, (wished, None))
                         # They can arrive in another order.
                         if line[1] >= there[1] if line and there and there[0] == line[0] else wished >= when:
-                            mine[client] = wished, line
+                            mine[where] = wished, line
             except Refused as refused:
                 answer = refused
             if keep:
