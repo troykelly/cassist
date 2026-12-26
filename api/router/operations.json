@@ -1353,6 +1353,7 @@
     "output_unavailable",
     "already_begun",
     "queue_full",
+    "settings_not_kept",
     "not_removable"
    ],
    "agents": true
@@ -6467,6 +6468,7 @@
  },
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
+  "not_saved_yet": "The sound is off, but this is not saved yet. After a crash of Cassist, live sound could begin again.",
   "members_unknown": "This speaker group may contain a speaker that already plays this.",
   "may_still_play": "A speaker group whose members are not known is playing. If this room is in it, it may still play.",
   "whole_group": "All speakers of this Google group are silent now.",

@@ -328,7 +328,7 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     one member then ends the route to the group, so all its rooms are silent, with the warning
     `whole_group`, and a client says so. If they are not known, and such a group plays now, but is
     not itself the `output`: the warning `may_still_play`. An answer has one warning;
-    `may_still_play` goes before the others.
+    `may_still_play` goes before the others, and `not_saved_yet` comes last.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
@@ -493,9 +493,11 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     add them."
   - `settingsKept`, only if something is wrong: `newer_format`, `damaged_on_trial` or
     `not_reachable`. **The engine then works from memory, and settings are lost at its next start.**
-    Music, volumes and routes go on, and what section 13 changes is refused with
-    `settings_not_kept`. Every client says so as long as it lasts; it can come and go while the
-    engine runs.
+    What exists goes on: `stop`, `pause`, volumes, and `play` on the routes that are there. Nothing
+    new gets an id meanwhile, because none may ever be given twice. So whatever would make an input,
+    a bus, a group or a route is refused with `settings_not_kept`, also a `playHere` that needs one,
+    and so is what section 13 changes. Every client says so as long as it lasts; it can come and go
+    while the engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
@@ -591,11 +593,14 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   stays, and the older one does only what the newer one does not touch, such as a Stop in the other
   rooms of a group. A Stop is sent at 100 and a Play at 200, and the Play arrives first: the Play
   stays. A `mute: true` is sent at 100 and a `mute: false` at 200, and the mute arrives last: the
-  room stays audible. If nothing is left to do for the older one, it gets `newer_command`, also a
-  `stop`. **That what makes it quieter is always done decides only between different people, or
-  where the order cannot be known,** such as over two connections or without `sentMs`: in doubt it
-  is silent. A `mute: false` from before a `stop` begins nothing: in a stopped room it changes only
-  the mute. A `stop` in an `apply` does the same when the list takes effect.
+  room stays audible. If nothing is left to do for an older one that makes it quieter, it is
+  `changed: false` and no error: the room is as this person last wanted it. Any other older one gets
+  `newer_command`. **That what makes it quieter is always done decides only between different
+  people, or where the order cannot be known,** such as over two connections or without `sentMs`: in
+  doubt it is silent. A `mute: false` from before a `stop` begins nothing: in a stopped room it
+  changes only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop`
+  is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that
+  is saved; after that it is a success with the warning `not_saved_yet`.
 
 ## 4. The aim for outputs
 
