@@ -9,6 +9,8 @@ publish = false
 # Single AES blocks for SRTP, which ring does not offer. ring does all other encryption.
 aes = "=0.8.4"
 base64 = "=0.22.1"
+# X25519 with lasting keys and any point, for Sendspin. ring has it only for keys of one use.
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["zeroize"] }
 # DTLS for str0m, with ring instead of the C library that it uses by default.
 dimpl = { version = "=0.9.0", default-features = false }
 flate2 = "=1.1.11"
@@ -38,6 +40,9 @@ rustls-webpki = { version = "=0.103.17", default-features = false, features = ["
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
 sha2 = "=0.10.9"
+# Noise, for Sendspin, with the ciphers of ring. Never older than 0.10.3: three faults were repaired
+# up to there, and RustSec names only one of them.
+snow = { version = "=0.10.3", default-features = false, features = ["ring-resolver", "std", "use-curve25519"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 # WebRTC without sockets, threads or a clock of its own.
 str0m = { version = "=0.26.0", default-features = false }

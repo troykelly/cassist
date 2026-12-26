@@ -4,7 +4,8 @@
 rooms. Cassist is to speak it in both directions, as server and as client
 ([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages
 ([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who
-may do what ([`rules`](src/sendspin/rules.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)), the
+may do what ([`rules`](src/sendspin/rules.rs)), the encryption
+([`noise`](src/sendspin/noise.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)), the
 order of a connection ([`connection`](src/sendspin/connection.rs)), and the store for keys
 ([`store`](src/sendspin/store.rs)). Nothing in the engine uses them,** and nothing was tried with another program yet.
 
@@ -60,6 +61,19 @@ filter that the specification prescribes (its section 9.1), on `RawTime`.
   never one whose pairing runs right now.
 - **What Cassist uses on a device** is only what its owner allowed: nothing on an unknown one, no input without a yes of
   its own, and nothing at all if a paired device does not know the pairing any more.
+
+## Encryption
+
+Noise KKpsk2 with both ciphers, by the crate `snow`. The ciphers and the hash come from `ring`, which the engine has anyway,
+and X25519 from `curve25519-dalek`, as `ring` has no lasting keys for it.
+
+- **The server always begins,** whoever dialled. The messages in the clear go into the handshake byte by byte, so nobody can
+  change them on the way.
+- **A device that has lost its pairing** is noticed, and nobody goes on with it as if nothing had happened.
+- **Keys can change** while the connection lasts, for example after a pairing.
+- `snow` keeps keys in memory that it does not wipe.
+- **Tests:** both ciphers and all three kinds of keys, with both sides of our own. The specification publishes numbers only for
+  the names of keys, so another program has to show the rest.
 
 ## Pairing
 

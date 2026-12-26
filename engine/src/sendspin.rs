@@ -8,6 +8,7 @@
 
 pub mod clock;
 pub mod connection;
+pub mod noise;
 pub mod pairing;
 pub mod rules;
 #[cfg(target_os = "linux")]
