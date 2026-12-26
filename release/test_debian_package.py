@@ -262,7 +262,7 @@ class FileTests(unittest.TestCase):
                 *((f"an owner's copy, {mine}", f"chmod 700 {state}/engine; cp -r {state}/engine {state}/{mine}",
                    f"{state}/{mine}/identity/key.der", "are still there.") for mine in (
                        "engine-old", "engine-old-mine", "engine-old-20261226-1-copy", "engine-old-20261226-1.bak",
-                       "engine-old-2026-1", "engine-old-20261226-0", "engine-old-1x-2y",
+                       "engine-old-2026-1", "engine-old-20261226-0", "engine-old-1x-2y", "engine-old-mine-old-20261226-1",
                        "'engine-old-20261226-1\nx'"))):
             with self.subTest(name):
                 said, left = self.remove(f"{make}; {more}")

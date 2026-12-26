@@ -10,7 +10,7 @@ PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
 SETTINGS="may-make-key router.json router.tmp"
 # Of the folders that "begin-anew" sets aside: a date, "-", and a number, with nothing behind it. An
 # owner's own copy can have a name much like it, and must stay.
-DATED='s/^.*-old-[0-9]{8}-[1-9][0-9]*$/yes/p'
+DATED='s/^(engine|pairings)-old-[0-9]{8}-[1-9][0-9]*$/yes/p'
 
 # As the service's own account, so that a program that has taken it over can lead nothing astray.
 forget() {
