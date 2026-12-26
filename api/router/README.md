@@ -455,7 +455,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     news, it stays the value at finger down, or what the answer to the own last step said. An answer
     to an older step no longer counts once the client has sent a later one for this output. **If
     news about the volume came between a step and its answer, the client cannot know which of the
-    two is newer:** it then takes the quieter one as `from`, shows it, and goes on from there.
+    two is newer:** it then takes the quieter one as `from` and shows it, also under a finger. If
+    the news is quieter than the answer by more than 2, somebody else has turned it down: steps up
+    that still wait are dropped, also the last one of a finger that has left, and only what the
+    person does from then on counts, from that volume, as after `stale`.
   - If one of them is quieter now by more than 2, nothing is set: `stale`, `id` names the output,
     and `current` has its `volume` too. A louder room is no reason. The 2 is for rounding; a
     measurement may change it. One that is missing, although its volume is known: `invalid_request`.

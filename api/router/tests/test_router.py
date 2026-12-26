@@ -526,7 +526,7 @@ class Router(unittest.TestCase):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         for rule in ('never the number that it asked for', 'News counts only once the client shows it to the person', 'quieter now by more than 2',
                      'at most one step up under way for each output', 'they drop the steps up that still wait',
-                     'quieter than was asked, by more than 2', 'the next press in the same direction asks for one step more than the last one did', 'An answer to an older step no longer counts', 'it then takes the quieter one as `from`',
+                     'quieter than was asked, by more than 2', 'the next press in the same direction asks for one step more than the last one did', 'An answer to an older step no longer counts', 'it then takes the quieter one as `from`', 'also the last one of a finger that has left',
                      'or what it has if the step left it as it was', 'A press in the other direction counts from what it reports'):
             self.assertIn(rule, text)
         for name in ('from', 'onlyDown', 'expect'):
