@@ -35,6 +35,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/found` | `{"works": true}` | Speakers and other devices are found in the network: `offers` has them, and `offersWaiting` is true. `look` finds one more after 3 seconds. `false`: nothing is found. With `"moved": true`, one of them has another address, and so another `offer`. |
 | `/fake/settings` | `{"kept": "not_reachable"}` | Settings cannot be kept, until `null` comes. With `"secrets": false`, only secrets cannot. |
 | `/fake/notice` | `{"kind": "update_went_back", "cause": "crashed", "from": "26.1.1", "to": "26.1.0"}` | One more notice. Any other `kind` is seen only with `setup`. |
+| `/fake/meanwhile` | `{"changes": [{"kind": "route", "from": "in-studio", "to": "out-kitchen", "ifBusy": "mix"}]}` | Somebody else does this just before the next `apply`, `transport` or `output` is carried out: between the picture and the tap. Once. If it cannot be done, the next request gets that error. |
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
 | `/fake/disconnect` | `{}` | Every WebSocket and every stream is cut, without a word. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |

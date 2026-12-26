@@ -558,6 +558,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.engine.right = body['right']
                 self.server.cut()  # The clients learn it when they begin again.
                 self.server.end_streams('right_changed')
+            elif self.path == '/fake/meanwhile':
+                if schema.problem(API['operations']['apply']['request'], {'changes': body['changes']}, API['defs']):
+                    return self.error('invalid_request')
+                with self.engine.lock:
+                    self.engine.meanwhile = body['changes']
             elif self.path == '/fake/code':
                 return self.reply(200, {'code': self.server.new_code()})
             elif self.path == '/fake/disconnect':

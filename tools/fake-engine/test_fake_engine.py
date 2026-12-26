@@ -535,9 +535,89 @@ class Rules(unittest.TestCase):
         self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic player', 'ref': 'p'}, {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen', 'ifBusy': 'mix'},
                    {'kind': 'transport', 'input': 'ref:p', 'action': 'play', 'source': {'id': 'tide'}})
         self.assertEqual(self.room('pause', 'out-kitchen')['warning']['code'], 'live_goes_on')
-        self.assertEqual(self.room('stop', 'out-kitchen'), {})
+        self.assertEqual(self.room('stop', 'out-kitchen'), {'silenced': ['out-kitchen']})
         self.assertNotIn(line, self.heard('out-kitchen'))
         self.assertEqual(self.heard('out-living'), [line])
+
+    # A tap must not touch somebody else's sound
+
+    def made(self):
+        """A player in the kitchen, and what somebody saw of it."""
+        player = self.apply(play())['results'][0]['id']
+        return player, {id: self.state()[where][id]['revision'] for where, id in (('inputs', player), ('outputs', 'out-kitchen'))}
+
+    def test_the_revision_of_an_input(self):
+        player, seen = self.made()
+
+        def revision():
+            return self.state()['inputs'][player]['revision']
+        for same in ({'kind': 'transport', 'input': player, 'action': 'next'}, {'kind': 'transport', 'input': player, 'action': 'seek', 'positionMs': 5000, 'trackInstance': None},
+                     {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 11}, {'kind': 'rename', 'id': player, 'name': 'Another name'}):
+            if same.get('action') == 'seek':
+                same['trackInstance'] = self.state()['inputs'][player]['player']['track']['trackInstance']
+            before = revision()
+            self.assertNotIn('code', self.apply(same))
+            self.assertEqual(revision(), before, same)
+        self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': player, 'to': 'ref:b'})
+        bus = next(iter(self.state()['buses']))
+        for other in ({'kind': 'route', 'from': bus, 'to': 'out-living'}, {'kind': 'transport', 'input': player, 'action': 'pause'}, {'kind': 'transport', 'input': player, 'action': 'resume'},
+                      {'kind': 'transport', 'input': player, 'action': 'play', 'source': {'id': 'night'}}, {'kind': 'unroute', 'from': bus, 'to': 'out-living'}):
+            before = revision()
+            self.assertNotIn('code', self.apply(other), other)
+            self.assertNotEqual(revision(), before, other)
+
+    def test_somebody_else_acts_between_the_picture_and_the_tap(self):
+        player, seen = self.made()
+        self.engine.meanwhile = [{'kind': 'route', 'from': player, 'to': 'out-living'}]
+        new = {'kind': 'transport', 'input': player, 'action': 'play', 'source': {'id': 'night'}}
+        refused = self.apply(new, expect=seen)
+        self.assertEqual((refused['code'], refused['id']), ('stale', player))
+        self.assertEqual((refused['current']['state'], refused['current']['outputs']), ('playing', ['out-kitchen', 'out-living']))
+        self.assertEqual(self.heard('out-living'), [player], 'what the other one did stays')
+        self.assertNotIn('code', self.apply(new, expect={player: refused['current']['revision']}))
+        self.engine.meanwhile = [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
+        self.assertNotIn('code', self.apply({'kind': 'transport', 'input': player, 'action': 'stop'}), 'a plain Stop is never refused')
+
+    def test_an_undo_takes_back_only_its_own(self):
+        player, _ = self.made()
+        answer = self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'replace'}, forUndo=True)
+        self.assertEqual(answer['began'], [route['id'] for route in self.state()['routes'].values() if route['from'] == 'in-studio'])
+        self.assertEqual([(one['from'], one['to'], one['gain'], one['mute']) for one in answer['ended']], [(player, 'out-kitchen', 0, False)])
+        self.assertLessEqual({player, 'in-studio', 'out-kitchen'}, set(answer['revisions']))
+        now = self.state()
+        self.assertEqual(answer['revisions'], {id: now[where][id]['revision'] for id in answer['revisions'] for where in ('inputs', 'outputs', 'buses') if id in now[where]})
+        self.assertNotIn('began', self.apply({'kind': 'unroute', 'from': 'in-studio', 'to': 'out-kitchen'}), 'only if asked')
+
+    def test_a_step_down_makes_nobody_louder(self):
+        def volumes():
+            return [self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-living')]
+        self.ask('output', {'id': 'out-kitchen', 'percent': 10})
+        self.ask('output', {'id': 'out-living', 'percent': 80})
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 60, 'onlyDown': True}), {'changed': False})
+        self.assertEqual(volumes(), [10, 80])
+        group = self.apply({'kind': 'createGroup', 'name': 'Synthetic downstairs', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
+        self.ask('output', {'id': group, 'percent': 40, 'onlyDown': True})
+        self.assertEqual(volumes(), [5, 40])
+        self.apply({'kind': 'setVolume', 'output': group, 'percent': 90, 'onlyDown': True})
+        self.assertEqual(volumes(), [5, 40])
+
+    def test_louder_only_for_what_was_seen(self):
+        self.ask('output', {'id': 'out-kitchen', 'percent': 40})
+        seen = {'out-kitchen': self.state()['outputs']['out-kitchen']['revision']}
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 45, 'expect': seen}))
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 50, 'expect': seen}), 'all steps of one movement have the same')
+        self.engine.meanwhile = [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}]
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 60, 'expect': seen})['code'], 'stale')
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 50)
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 30, 'expect': seen}), 'nobody gets louder')
+
+    def test_a_stop_names_the_rooms_that_are_silent_now(self):
+        player, _ = self.made()
+        self.apply({'kind': 'route', 'from': player, 'to': 'out-living'}, {'kind': 'route', 'from': 'in-studio', 'to': 'out-living', 'ifBusy': 'mix'})
+        body = {'input': player, 'action': 'stop', 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        self.assertEqual(self.ask('transport', body), {'silenced': ['out-kitchen']}, 'the studio line is still heard in the living room')
+        self.assertEqual(self.ask('transport', body), {'silenced': ['out-kitchen'], 'repeated': True})
+        self.assertEqual(self.ask('transport', {'input': player, 'action': 'stop'}), {'changed': False})
 
     def test_a_bus_alone_is_no_live_sound(self):
         self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'})
@@ -636,7 +716,7 @@ class Rules(unittest.TestCase):
         self.engine.data['outputs']['out-garden']['members'] = ['out-kitchen']
         line = next(id for id, one in self.state()['inputs'].items() if not one['player'])
         self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
-        self.assertEqual(self.room('stop', 'out-garden'), {})
+        self.assertEqual(self.room('stop', 'out-garden'), {'silenced': ['out-kitchen']})
         self.assertEqual(self.heard('out-kitchen'), [])
 
     def test_only_this_here_counts_for_a_route_that_exists(self):
@@ -1908,7 +1988,7 @@ class Wire(unittest.TestCase):
         again = self.connect()
         again.request('watch', {'at': view.at, 'engineInstance': self.server.engine.instance})
         body = again.read()['body']
-        self.assertEqual((body['resumed'], body['from'], sorted(body['changed'])), (True, view.safe, ['outputs', 'routes']))
+        self.assertEqual((body['resumed'], body['from'], sorted(body['changed'])), (True, view.safe, ['inputs', 'outputs', 'routes']))
         view.begin(body)
         self.assertEqual(view.lists, self.truth())
         for other in ({'lists': ['outputs']}, {'engineInstance': 'engine-1'}):  # Then everything comes, never a part.

@@ -166,6 +166,7 @@ class Engine(lines.Setup, listing.Listing):
         self.start = 0  # The count at the start of this engine.
         self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
+        self.meanwhile = []  # What somebody else does just before the next change is carried out, for tests.
         self.slow = 0  # So many seconds the answer of the next change takes, for tests.
         self.last, self.places = {}, {}  # The last wish for each room, player and value: {thing: {(client, line): time}}. And where each book was last heard (file, ms, time).
         for id, name, kind, volume, there in world(home):
@@ -188,8 +189,8 @@ class Engine(lines.Setup, listing.Listing):
 
     def _input(self, id, name, kind, **more):
         return {'id': id, 'name': name, 'kind': kind, 'media': ['audio'], 'channels': 2, 'created': False, 'createdBy': None, 'removable': False,
-                'temporary': False, 'state': 'stopped', 'reason': None, 'forMs': None, 'waitsFor': None, 'startsInMs': None, 'can': [], 'whenUnheard': None, 'pausedByStop': None, 'lead': None, 'health': UNKNOWN,
-                'duck': None, 'player': None, **more}
+                'temporary': False, 'notOnDisk': False, 'state': 'stopped', 'reason': None, 'forMs': None, 'waitsFor': None, 'startsInMs': None, 'can': [], 'whenUnheard': None, 'pausedByStop': None, 'lead': None, 'health': UNKNOWN,
+                'duck': None, 'player': None, 'revision': 'r0', **more}
 
     def _new(self, prefix):
         self.number += 1
@@ -634,6 +635,9 @@ class Engine(lines.Setup, listing.Listing):
         `line`: over which connection or stream it came, and when it was sent there."""
         with self.lock:
             self.tick()
+            other, self.meanwhile = self.meanwhile, []
+            if other:  # Between the picture and the tap.
+                self.write('apply', {'changes': other}, 'somebody-else', 'Somebody else')
             for key in [key for key, (when, *_) in self.requests.items() if self.clock() - when > KEEP_SECONDS]:
                 del self.requests[key]
             asked = {name: body.get(name) for name in ('requestId', 'engineInstance', 'ask', 'ageMs')}
@@ -750,13 +754,15 @@ class Engine(lines.Setup, listing.Listing):
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **body}
         answer = self._run([change], client, name, 'transport')
-        return short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning')})
+        return {**short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning')}), **{key: answer[key] for key in ('silenced',) if key in answer}}
 
     def _output(self, body, client, name):
         if 'correctionMs' in body:
             self.needs('setup')
             raise Refused('unsupported', 'correctionMs', body['id'])
-        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent']}], client, name, 'output')
+        if 'expect' in body and any(self._louder(id, body['percent']) for id in self._rooms(body['id'])):  # Whoever makes nobody louder needs no picture.
+            self._expected(body['expect'])
+        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], **{key: body[key] for key in ('onlyDown',) if key in body}}], client, name, 'output')
         return done(answer.get('changed', True))
 
     def needs(self, right):
@@ -764,15 +770,24 @@ class Engine(lines.Setup, listing.Listing):
             raise Refused('forbidden')
 
     def _apply(self, body, client, name):
-        for id, revision in body.get('expect', {}).items():
-            if id in self.data['inputs'] or id in self.data['routes']:
+        self._expected(body.get('expect', {}))
+        return self._run(body['changes'], client, name, 'apply', body.get('check', False), body.get('forUndo', False))
+
+    def _expected(self, expect):
+        for id, revision in expect.items():
+            if id in self.data['routes']:
                 raise Refused('invalid_request', 'expect', id)
-            one = next((self.data[where][id] for where in ('outputs', 'buses', 'groups') if id in self.data[where]), None)
+            one = next((self.data[where][id] for where in ('inputs', 'outputs', 'buses', 'groups') if id in self.data[where]), None)
             if not one or one['revision'] != revision:
                 raise Refused('stale', 'expect', id, one and self._now_there(self.data, id))
-        return self._run(body['changes'], client, name, 'apply', body.get('check', False))
 
-    def _run(self, changes, client, name, operation, check=False):
+    def _rooms(self, id):
+        return self.data['groups'][id]['outputs'] if id in self.data['groups'] else [id]
+
+    def _louder(self, id, percent):
+        return id in self.data['outputs'] and (self.data['outputs'][id]['volume'] or 0) < percent
+
+    def _run(self, changes, client, name, operation, check=False, undo=False):
         keep = self.number, self.tracks, dict(self.made_for)
         new, refs, results, seen = copy.deepcopy(self.data), {}, [], []
         try:
@@ -797,7 +812,8 @@ class Engine(lines.Setup, listing.Listing):
             known = {id for name in LISTS for id in self.data[name]}
             return {'changed': False, 'results': [short({**one, 'id': one['id'] if one['id'] in known else None}) for one in results],
                     'wouldEnd': ended, 'wouldInterrupt': [id for id, one in self.data['inputs'].items() if self._ends(one, new['inputs'].get(id))]}
-        self._revise(new)
+        was = self.data
+        self._revise(new, {change['input'] for change in changes if change['kind'] == 'transport' and 'input' in change})
         for id, one in new['groups'].items():
             old = self.data['groups'].get(id)
             if not old or (old['name'], old['outputs']) != (one['name'], one['outputs']):
@@ -805,9 +821,38 @@ class Engine(lines.Setup, listing.Listing):
         changed = self._commit(new, self.data)
         if changed:
             self.history.append({'at': self.at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
-        return {**done(changed), 'results': [short(one) for one in results]}
+        answer = {**done(changed), 'results': [short(one) for one in results]}
+        if any(change.get('action') == 'stop' for change in changes):
+            silent = [id for id in was['outputs'] if self._sound(was, id) and not self._sound(new, id)]
+            answer |= {'silenced': silent} if silent else {}
+        if undo:
+            answer['began'] = [id for id in new['routes'] if id not in was['routes']]
+            answer['ended'] = [{key: was['routes'][id][key] for key in ('id', 'from', 'to', 'gain', 'mute', 'reason') if was['routes'][id][key] is not None} for id in ended]
+            answer['revisions'] = {id: one['revision'] for where in ('inputs', 'outputs', 'buses') for id, one in new[where].items() if id not in was[where] or was[where][id]['revision'] != one['revision']}
+        return answer
 
-    def _revise(self, new):
+    @staticmethod
+    def _sound(data, id):
+        return any(route['to'] == id and route['state'] == 'playing' for route in data['routes'].values())
+
+    @staticmethod
+    def _reached(data, id):
+        """Every output behind this input or bus, also one that is muted or missing: whoever turns it on is heard there."""
+        found, open_ones = set(), [id]
+        while open_ones:
+            at = open_ones.pop()
+            for to in {route['to'] for route in data['routes'].values() if route['from'] == at} - found:
+                found.add(to)
+                open_ones.append(to)
+        return sorted(found & set(data['outputs']))
+
+    def _revise(self, new, told=()):
+        """`told`: the inputs that a command spoke to. Of the others only the rooms count, never the next title or the end of a list."""
+        for id, one in new['inputs'].items():
+            old = self.data['inputs'].get(id)
+            if not old or self._reached(new, id) != self._reached(self.data, id) or old.get('_source') != one.get('_source') or old['state'] != one['state'] and (id in told or one.get('_told')):
+                one['revision'] = f'r{self.count + 1}'
+            one.pop('_told', None)
         for where in ('outputs', 'buses'):
             for id, one in new[where].items():
                 if self._heard(new, id) != self._heard(self.data, id):
@@ -815,6 +860,8 @@ class Engine(lines.Setup, listing.Listing):
 
     @staticmethod
     def _now_there(data, id):
+        if id in data['inputs']:
+            return {'state': data['inputs'][id]['state'], 'outputs': Engine._reached(data, id), 'revision': data['inputs'][id]['revision']}
         one = next(data[name][id] for name in ('outputs', 'buses', 'groups') if id in data[name])
         return {'routes': sorted(route['id'] for route in data['routes'].values() if route['to'] == id), 'revision': one['revision']}
 
@@ -988,7 +1035,7 @@ class Batch(listing.Changes):
             if to['id'] in self.data['buses'] and self.leads(to['id'], source['id']):
                 raise Refused('loop', 'to', to['id'])
             route = {'id': self.engine._new('rt'), 'from': source['id'], 'to': to['id'], 'media': ['audio'], 'gain': 0, 'mute': False, 'fade': None,
-                     'state': 'stopped', 'reason': None}
+                     'state': 'stopped', 'reason': None, 'notOnDisk': False}
             self.data['routes'][route['id']] = route
         if settings:
             self.still(route, both='gain' not in settings)
@@ -1441,9 +1488,12 @@ class Batch(listing.Changes):
     def setVolume(self, change):
         to = self.find(change, 'output', 'outputs', 'groups')
         rooms = [self.data['outputs'][one] for one in self.outputs(to)]
+        down = change.get('onlyDown', False)
         if to['id'] in self.data['outputs']:
             if 'volume' not in to['can']:
                 raise Refused('unsupported', 'output', to['id'])
+            if down and to['volume'] is not None and to['volume'] <= change['percent']:
+                return to['id']  # Somebody has turned it lower meanwhile.
             to['volume'], to['_keep'], to['volumeUnread'] = change['percent'], change['percent'], False
             return to['id']
         known = [one for one in rooms if one['volume'] is not None and 'volume' in one['can']]
@@ -1452,6 +1502,8 @@ class Batch(listing.Changes):
         loudest = max(one.get('_keep', one['volume']) for one in known)
         for one in known:  # Each has one remembered value, without rounding. 0 does not replace it, so the proportion comes back.
             wanted = change['percent'] * (one.get('_keep', one['volume']) / loudest if loudest else 1)
+            if down and wanted >= one['volume']:
+                continue
             one['_keep'] = wanted if change['percent'] else one.get('_keep', one['volume'])
             one['volume'], one['volumeUnread'] = round(wanted), False
         return to['id']
