@@ -9,10 +9,11 @@ SOUND = {'media': ['audio'], 'channels': 2}
 # What a field means that is missing in a whole entry. A field that is not here and can be null is null.
 USUAL = {
     'inputs': {**SOUND, 'created': False, 'createdBy': None, 'removable': False, 'temporary': False, 'reason': None, 'forMs': None,
+               'waitsFor': None, 'startsInMs': None,
                'can': [], 'whenUnheard': None, 'lead': None, 'duck': None, 'player': None},
     'buses': {**SOUND, 'createdBy': None, 'reason': None},
-    'outputs': {**SOUND, 'available': True, 'reason': None, 'listeners': None, 'members': None, 'volume': None, 'can': [], 'delayMs': None,
-                'sync': None, 'syncInSeconds': None, 'correctionMs': 0, 'correctionRange': None},
+    'outputs': {**SOUND, 'available': True, 'reason': None, 'listeners': None, 'members': None, 'volume': None, 'volumeUnread': False, 'can': [], 'delayMs': None,
+                'sync': None, 'syncInSeconds': None, 'exactSync': None, 'correctionMs': 0, 'correctionRange': None},
     'groups': {'outputs': [], 'together': False, 'volume': None, 'createdBy': None},
     'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None},
 }
@@ -26,7 +27,7 @@ INSIDE = {
     'queue': {'truncated': False},
     'modes': {'shuffle': False, 'applies': False},
     'tags': {'title': None, 'artist': None, 'album': None},
-    'preparing': {'percent': None, 'error': None},
+    'preparing': {'percent': None, 'error': None, 'heldBy': None},
 }
 
 
@@ -62,6 +63,8 @@ def merged(entry, change):
     # An age counts from the message: without its field it is no longer known, not as before.
     if ('state' in change or 'reason' in change) and 'forMs' in entry and 'forMs' not in change:
         result['forMs'] = None
+    if 'state' in change and 'waitsFor' in entry:  # Both belong to `starting`.
+        result.update({'waitsFor': change.get('waitsFor'), 'startsInMs': change.get('startsInMs')})
     if 'sync' in change and 'syncInSeconds' not in change:
         result['syncInSeconds'] = None
     return result
