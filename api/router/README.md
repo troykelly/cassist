@@ -482,15 +482,16 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     its outputs. More presses of a button meanwhile are added up and go as one step after the
     answer, with the `ageMs` of the last press; of a slider only the newest position goes. As long
     as the finger is on it, that is a wish of now, without `requestId` and `ageMs`; the last
-    position after the finger has left has both, with the time since then: 0 if it did not have to
-    wait. Turning down, mute, `pause` and `stop` never wait. An absolute value waits for no answer
-    to a step up either; only in a page one that raises waits as said under `requestId` for what
-    makes sound. All of these drop the steps up that still wait. After `stale`, or without an answer
-    in time, those are dropped too, and the client begins again from `current` or `state`: the
-    person sees the volume of now and presses again. **The same holds if the answer to a step down
-    says that the loudest of these outputs is quieter than was asked, by more than 2:** then
-    somebody else has turned it down. A finger that is still on the slider goes on from the volume
-    of now, by the way that it moves from there; its place on the slider does not count any more.
+    position after the finger has left has both, with the time since then, which is next to nothing
+    if it did not have to wait. Turning down, mute, `pause` and `stop` never wait. An absolute value
+    waits for no answer to a step up either; only in a page one that raises waits as said under
+    `requestId` for what makes sound. All of these drop the steps up that still wait. After `stale`,
+    or without an answer in time, those are dropped too, and the client begins again from `current`
+    or `state`: the person sees the volume of now and presses again. **The same holds if the answer
+    to a step down says that the loudest of these outputs is quieter than was asked, by more than
+    2:** then somebody else has turned it down. A finger that is still on the slider goes on from
+    the volume of now, by the way that it moves from there; its place on the slider does not count
+    any more.
   - **A client that gets only an absolute value,** such as an automation or a slider of Home
     Assistant, sends it as it is, without `from`, `expect` and `onlyDown`: a new wish. Said openly:
     it can make a room louder that somebody has just turned down. The same is the way for a group so
@@ -631,15 +632,15 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     same paired client and on the same way: never first at home and then through the cloud. Music
     that begins minutes later would surprise people. **No answer after 2 seconds: it asks,** and
     after `still_working` again, a second later.
-  - **`ageMs`, the time since the wish, goes with every `requestId`:** 0 at the first try, and the
-    time that has passed with every repeat, every `ask`, and a wish that did not leave at once,
-    because it waited for a connection or behind another request. Only a `check` has none, also
-    where it has a `requestId`, and nothing of this holds for it. **If it is missing, only what
-    makes it quieter is done,** by the last row of the table, with the warning `age_missing`, in
-    `apply` at the first result; anything else is `invalid_request` with `field: "ageMs"`, nothing
-    is done and the id is not kept, so the same request may come again with it. An `ask` without it
-    is always `invalid_request`. The warning is for whoever writes the program: a client shows it to
-    nobody.
+  - **`ageMs`, the time since the wish, goes with every `requestId`:** at the first try what the
+    client itself needed, mostly 0 to a few, and the time that has passed with every repeat, every
+    `ask`, and a wish that did not leave at once, because it waited for a connection or behind
+    another request. Only a `check` has none, also where it has a `requestId`, and nothing of this
+    holds for it. **If it is missing, only what makes it quieter is done,** by the last row of the
+    table, with the warning `age_missing`, in `apply` at the first result; anything else is
+    `invalid_request` with `field: "ageMs"`, nothing is done and the id is not kept, so the same
+    request may come again with it. An `ask` without it is always `invalid_request`. The warning is
+    for whoever writes the program: a client shows it to nobody.
   - The engine looks for the id first: if it knows it, that answer counts, also without `ageMs`. If
     it does not know it, and something newer was wished for the same thing, nothing is done:
     `newer_command`. **A client always says so to the person,** for example: "Not played: somebody
@@ -659,9 +660,12 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       One without `ageMs` counts as 0 old. **If two times are the same, the one from the last row
       counts as the newer one,** except over one WebSocket, where the later one in the order of
       arrival is newer. **In the first row, a wish of another client from up to 5 seconds before
-      counts too,** because it may have been on its way: in doubt it is silent. **A command with
-      `ageMs` 0 and without a delay is a wish of now: nothing that came before it over another
-      connection or stream is newer,** so a Play right after somebody's Stop plays.
+      counts too,** because it may have been on its way: in doubt it is silent. **A command with an
+      `ageMs` of less than 100 and without a delay is a wish of now: nothing that came before it
+      over another connection or stream is newer,** so a Play right after somebody's Stop plays.
+      **That allowance is the engine's alone: a client always sends the real age, also 1 or 40, and
+      never rounds it to 0.** Otherwise the older of two wishes can look newer than the other one
+      within its own connection, and the wish that counts is refused.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
     - Greater and smaller: than the present value when it arrives, for a group, than the volume of

@@ -1204,7 +1204,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Always send it with a requestId: 0 at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command. What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
+      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command. What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
      },
      "ask": {
       "const": true,
@@ -1541,7 +1541,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Always send it with a requestId: 0 at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command. What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
+      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command. What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
      },
      "ask": {
       "const": true,
@@ -2240,7 +2240,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Always send it with a requestId: 0 at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command. What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
+      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command. What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
      },
      "ask": {
       "const": true,
