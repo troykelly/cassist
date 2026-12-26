@@ -231,7 +231,7 @@ impl Restore<'_> {
             let stat = fstat(folder)?;
             inside.insert((stat.st_dev, stat.st_ino));
         }
-        if someone_stays_in(&inside)? {
+        if someone_stays_in(&inside, START_LOOK)? {
             return Err(Error::Entered);
         }
         // The key last, because it shows that everything else is there.

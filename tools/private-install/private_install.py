@@ -378,7 +378,7 @@ LIMIT_ERRORS = {error: (f'The player could not limit what {program} may do, so i
                         f'this stays, restart the player: systemctl --user restart {UNIT}')
                 for error, program in (('decoder_limits', 'ffmpeg'), ('output_limits', 'aplay'))}
 # The player's answers that prove neither health nor failure.
-BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
+BUSY = {'player_busy', 'player_starting', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
 
 class Refused(Exception):

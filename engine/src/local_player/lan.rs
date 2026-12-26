@@ -115,6 +115,9 @@ struct Timing {
     /// How long the player waits at its start for each lock and for the state
     /// folder, and again if that is just being opened then.
     claim: Duration,
+    /// What the look at other programs may take beyond the two seconds that fit into the
+    /// rest of that wait.
+    longer_look: Duration,
     /// Before the first new attempt. Each further pause is twice as long.
     first_pause: Duration,
     longest_pause: Duration,
@@ -163,6 +166,7 @@ impl Clock {
 
 const TIMING: Timing = Timing {
     claim: Duration::from_secs(5),
+    longer_look: Duration::from_secs(8),
     first_pause: Duration::from_secs(1),
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
@@ -202,6 +206,8 @@ fn may_pass(category: &str) -> bool {
 struct System {
     /// Keeps the key out of core dumps, and away from debuggers.
     protect: fn() -> nix::Result<()>,
+    /// Makes sure that nobody else is inside the state folder.
+    settle: fn(identity::Unsettled) -> Result<Folder, identity::Error>,
     /// Whether `ffmpeg` works with its limits.
     try_limits: fn(&Path) -> Trial,
     /// The same beside the music, until it is done or the function says to give up.
@@ -214,6 +220,7 @@ struct System {
 
 const SYSTEM: System = System {
     protect: || nix::sys::prctl::set_dumpable(false),
+    settle: identity::Unsettled::settle,
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
@@ -280,18 +287,20 @@ impl Log {
     }
 
     /// Whether somebody is surely inside, after one look of a running service. If nobody
-    /// knows, that is said once, until a look finds nobody again.
-    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut bool) -> bool {
+    /// knows, that is said again only for another reason, or once a look has found nobody.
+    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut Option<&str>) -> bool {
         match entered {
             Ok(entered) => {
-                *said = false;
+                *said = None;
                 return entered;
             }
-            Err(_) if *said => {}
-            Err(identity::Error::Unseen(program, number)) => self.unseen(program, number),
-            Err(error) => self.say(error.category()),
+            Err(error) if *said == Some(error.category()) => {}
+            Err(identity::Error::Unseen(program, number)) => {
+                *said = Some("state_directory_unclear");
+                self.unseen(program, number);
+            }
+            Err(error) => self.say_once(error.category(), said),
         }
-        *said = true;
         false
     }
 
@@ -311,6 +320,12 @@ impl Log {
         let (id, user) = (id.wire(), known_user(user));
         let text = format!("device_removed: home_assistant, {id}, user {user}");
         let _ = self.0.try_send(Line::Text(text));
+    }
+
+    fn say_once(&self, category: &'static str, said: &mut Option<&str>) {
+        if said.replace(category) != Some(category) {
+            self.say(category);
+        }
     }
 
     async fn flush(&self) {
@@ -723,7 +738,7 @@ impl Lan {
                         Ok(folder) => {
                             own.store(SHUT, Ordering::SeqCst);
                             keep(folder.lifeline().map_err(|_| STATE_NOT_READY)?);
-                            return folder.settle().map(Arc::new).map_err(|error| {
+                            return (system.settle)(folder).map(Arc::new).map_err(|error| {
                                 if let identity::Error::Unseen(program, number) = error {
                                     *lock(&unseen) = Some(program);
                                     log.unseen(program, number);
@@ -754,7 +769,11 @@ impl Lan {
             }
         };
         let mut claimed = pin!(on_a_thread(claim));
-        let mut result = timeout(limit + 2 * CHECK_LIMIT, &mut claimed).await;
+        let mut result = timeout(
+            limit + 2 * CHECK_LIMIT + self.timing.longer_look,
+            &mut claimed,
+        )
+        .await;
         if result.is_err() {
             // It ends at its next look, unless it has begun.
             turn(&step, TOO_LATE);
@@ -1105,7 +1124,7 @@ impl Lan {
             return std::future::pending().await;
         };
         let mut search = None;
-        let mut said = false;
+        let mut said = None;
         while folder.is_untouched() {
             sleep(self.timing.look_again).await;
             // Somebody may have come in who could not be seen before. If that cannot
@@ -1114,13 +1133,15 @@ impl Lan {
             // above must not wait for it.
             let running = search.get_or_insert_with(|| {
                 let folder = Arc::clone(&folder);
-                Box::pin(on_a_thread(move || folder.is_entered()))
+                Box::pin(on_a_thread(move || folder.is_entered(identity::LATER_LOOK)))
             });
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
             if let Ok(entered) = answer {
                 search = None;
-                if entered.is_ok_and(|entered| self.log.looked(entered, &mut said)) {
-                    return;
+                match entered {
+                    Ok(entered) if self.log.looked(entered, &mut said) => return,
+                    Ok(_) => {}
+                    Err(failed) => self.log.say_once(failed.category(), &mut said),
                 }
             }
         }
@@ -1881,13 +1902,14 @@ fn no_look_that_fails_stays_silent() {
     let (lines, said) = mpsc::sync_channel(LOG_LINES);
     let log = Log(lines);
     let told = || said.try_iter().count();
-    for error in [
+    let errors = [
         Error::Entered,
         Error::LookTooSlow,
         Error::UnsafeDirectory,
         Error::Unavailable(nix::errno::Errno::EIO),
-    ] {
-        let mut known = false;
+    ];
+    for error in errors {
+        let mut known = None;
         assert!(!log.looked(Err(error), &mut known));
         assert_eq!(told(), 1, "{error:?}");
         // Once is enough, until a look finds nobody.
@@ -1898,4 +1920,17 @@ fn no_look_that_fails_stays_silent() {
         assert_eq!(told(), 1);
         assert!(log.looked(Ok(true), &mut known));
     }
+    // Another reason is news.
+    let mut known = None;
+    for error in errors {
+        assert!(!log.looked(Err(error), &mut known));
+    }
+    assert_eq!(told(), errors.len());
+}
+
+/// The look has its whole time beside everything else that a start waits for.
+#[test]
+fn a_start_waits_for_as_long_as_the_look_may_take() {
+    let fits = Duration::from_secs(2);
+    assert_eq!(TIMING.longer_look + fits, identity::START_LOOK);
 }
