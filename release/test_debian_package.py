@@ -38,7 +38,7 @@ FILES = {
 def unit(name):
     """{key: [values]} of a unit. Every line must be one that systemd reads."""
     found = {}
-    for line in (SOURCE / "root/usr/lib/systemd/system" / name).read_text().splitlines():
+    for line in (SOURCE / "root/usr/lib/systemd/system" / name).read_text().replace("\\\n", " ").splitlines():
         if line and line[0] not in "#[":
             key, value = line.split("=", 1)
             found.setdefault(key, []).append(value)
@@ -253,6 +253,7 @@ class FileTests(unittest.TestCase):
         service = unit("cassist.service")
         self.assertEqual(len(service["ExecStart"]), 1)
         words = service["ExecStart"][0].split()
+        words = words[words.index("/" + BUILT["cassist-engine"][0]):]
         self.assertEqual("/" + BUILT["cassist-engine"][0], words[0])
         state = words[words.index("--state") + 1]
         # systemd changes the mode of its StateDirectory at each start, and makes it if it is missing.
@@ -284,6 +285,9 @@ class FileTests(unittest.TestCase):
         self.assertNotIn("RuntimeDirectory", service)
         # What ffmpeg could otherwise reach through /proc. The trial does not show which of the two does it.
         self.assertEqual((service["PrivateUsers"], service["ProtectProc"]), (["yes"], ["invisible"]))
+        # An IPC space of its own is not enough: the calls themselves are refused, as in the private installer.
+        refused = {name for line in service["SystemCallFilter"] if line[0] == "~" for name in line[1:].split()}
+        self.assertLessEqual({"shmget", "shmat", "semget", "msgget", "mq_open"}, refused)
         # Homes are closed. All else is read-only, so music below /srv, /mnt and /media can be read.
         self.assertEqual((service["ProtectHome"], service["ProtectSystem"]), (["yes"], ["strict"]))
         self.assertIn("/run/media", " ".join(service["BindReadOnlyPaths"]).split())
@@ -297,6 +301,50 @@ class FileTests(unittest.TestCase):
         """The engine reads the computer's own, for https to a music server and to the certificate authority."""
         needs = re.search(r"(?m)^Depends: (.*)$", (SOURCE / "control").read_text())[1].split(", ")
         self.assertIn("ca-certificates", needs)
+
+    @unittest.skipIf("landlock" not in subprocess.run(["setpriv", "--help"], capture_output=True, text=True).stdout
+                     or subprocess.run(["setpriv", "--landlock-access", "fs", "--landlock-rule",
+                                        "path-beneath:execute,read-file,read-dir:/", "true"],
+                                       capture_output=True).returncode
+                     or subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                                       capture_output=True).returncode, "needs Landlock and a mount namespace")
+    def test_nothing_is_written_on_a_drive_that_comes_later(self):
+        """Runs the start line of the unit, with a small program in place of the engine."""
+        words = unit("cassist.service")["ExecStart"][0].split()
+        words = words[:words.index("/" + BUILT["cassist-engine"][0])]
+        own = "var/lib/cassist/state", "var/cache/cassist", "run/cassist", "tmp", "var/tmp"
+        program = """
+            until [ -e ready ]; do sleep 0.05; done
+            t() { if sh -c "$2" 2>/dev/null; then echo "$1 yes"; else echo "$1 no"; fi; }
+            t read "cat media/drive/song"
+            t new "echo x >media/drive/new"; t change "echo x >media/drive/song"
+            t cut "truncate -s 0 media/drive/song"; t folder "mkdir media/drive/f"; t link "ln -s x media/drive/l"
+            t pipe "mkfifo media/drive/p"; t rename "mv media/drive/song media/drive/other"
+            t delete "rm -f media/drive/song"; t away "mv media/drive/song tmp/song"; t null "echo x >/dev/null"
+            for own in $OWN; do
+                t "$own" "echo x >$own/a && mkdir $own/d && mv $own/a $own/d/b &&
+                    truncate -s 0 $own/d/b && rm -r $own/d"
+            done
+            """
+        seen = {}
+        for name, before in (("with", words), ("without", [])):
+            with tempfile.TemporaryDirectory() as scratch:
+                for folder in (*own, "media"):
+                    Path(scratch, folder).mkdir(parents=True, exist_ok=True)
+                before = [re.sub(r":/(var|run|tmp)", rf":{scratch}/\1", word) for word in before]
+                script = f"""
+                    OWN="{' '.join(own)}" {' '.join(before)} sh -c '{program}' & child=$!
+                    sleep 0.3; mkdir media/drive; mount -t tmpfs -o mode=0777 trial media/drive
+                    echo x >media/drive/song; : >ready; wait $child; umount media/drive"""
+                done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-ec", script],
+                                      cwd=scratch, capture_output=True, text=True, timeout=30)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            seen[name] = dict(line.rsplit(" ", 1) for line in done.stdout.splitlines() if " " in line)
+        changes = "new", "change", "cut", "folder", "link", "pipe", "rename", "delete", "away"
+        self.assertEqual(seen["with"], {"read": "yes", "null": "yes", **dict.fromkeys(own, "yes"),
+                                        **dict.fromkeys(changes, "no")})
+        self.assertEqual({seen["without"][name] for name in ("read", "new", "change", "cut", "folder", "link", "pipe",
+                                                             "rename")}, {"yes"})
 
     def test_there_is_no_sound_card(self):
         """Decided by the owner: Cassist does not play to local speakers."""

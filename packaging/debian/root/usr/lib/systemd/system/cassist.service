@@ -11,7 +11,16 @@ Type=exec
 User=_cassist
 Group=_cassist
 ExecStartPre=/usr/lib/cassist/check-state
-ExecStart=/usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state/engine --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
+# ProtectSystem= below does not hold for a drive that is mounted later: Cassist could write on it. So
+# the engine and all its helpers may change files only in these folders, whatever is mounted when.
+ExecStart=/usr/bin/setpriv --no-new-privs --landlock-access fs:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate \
+    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/var/lib/cassist/state \
+    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/var/cache/cassist \
+    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/run/cassist \
+    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/tmp \
+    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/var/tmp \
+    --landlock-rule path-beneath:write-file:/dev \
+    /usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state/engine --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
 Restart=always
 RestartSec=1
 RestartSteps=5
@@ -68,8 +77,11 @@ RestrictNamespaces=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Not RestrictSUIDSGID: systemd then blocks openat2(), with which every music file is opened.
 SystemCallArchitectures=native
-SystemCallFilter=@system-service seccomp
+SystemCallFilter=@system-service @sandbox
 SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register @keyring @resources
+# Shared memory and queues of System V and POSIX. Not @ipc, which has the pipes too.
+SystemCallFilter=~shmget shmat shmdt shmctl semget semop semtimedop semctl msgget msgsnd msgrcv msgctl
+SystemCallFilter=~mq_open mq_unlink mq_timedsend mq_timedreceive mq_notify mq_getsetattr
 # Taken away with @resources, and needed for the priority of threads.
 SystemCallFilter=sched_setscheduler sched_setparam sched_setattr sched_setaffinity setpriority prlimit64 setrlimit
 SystemCallErrorNumber=EPERM
