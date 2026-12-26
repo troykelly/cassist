@@ -254,6 +254,10 @@ impl Fixture {
         };
         // In memory, as with systemd: a backup needs that.
         private.create(&fixture.runtime).unwrap();
+        // As if somebody had set it. Only then does the output get the samples as they are.
+        let own = fixture.runtime.join("cassist");
+        private.create(&own).unwrap();
+        fs::write(own.join("volume"), "100\n").unwrap();
         fs::create_dir(fixture.path("library")).unwrap();
         for (name, text) in [("ffmpeg", FFMPEG), ("aplay", APLAY)] {
             let path = fixture.path(name);
@@ -1319,7 +1323,7 @@ fn a_computer_that_is_busy_at_the_start_gets_network_control_later() {
     // The volume outlasts a restart of the computer also while network control waits, and
     // the player ends at once beside a trial.
     start_slowly(&mut fixture);
-    fixture.accept(&["volume", "35"]);
+    fixture.accept(&["volume", "45"]);
     if Path::new("/usr/bin/nice").exists() {
         fixture.wait("a trial with the lowest priority", |fixture| {
             let ffmpeg = fixture.path("ffmpeg").into_os_string().into_encoded_bytes();
@@ -1341,7 +1345,7 @@ fn a_computer_that_is_busy_at_the_start_gets_network_control_later() {
     assert!(ended.elapsed() < Duration::from_secs(3));
     fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
     start_slowly(&mut fixture);
-    assert_eq!(fixture.status()["volume"], 35);
+    assert_eq!(fixture.status()["volume"], 45);
     // Only then can the test tell the music from its sound.
     fixture.accept(&["volume", "100"]);
     fixture.play_long_track();
@@ -2269,7 +2273,7 @@ fn the_volume_outlasts_a_restart_of_the_computer_with_network_control() {
     assert_eq!(fixture.status()["volume"], 10);
 
     // After the next restart of the computer, the player cannot look into its folder. So it
-    // plays at 100, which must not replace the value there.
+    // is quiet, which must not replace the value there.
     running(&fixture);
     fixture.signal_server(Signal::SIGTERM);
     fs::remove_dir_all(&runtime).unwrap();
@@ -2279,12 +2283,108 @@ fn the_volume_outlasts_a_restart_of_the_computer_with_network_control() {
         .options
         .extend(["--lan-listener", "none"].map(String::from));
     fixture.start();
-    assert_eq!(fixture.status().get("volume"), None);
+    let (_, shown, said) = fixture.client(&["status"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(
+        (&shown["volume"], &shown["volumeUnread"]),
+        (&json!(35), &json!(true))
+    );
+    assert!(said.contains("does not know the volume you had set, so it starts quietly"));
     fixture.signal_server(Signal::SIGTERM);
     assert!(!noted.exists());
+    // What somebody sets counts from then on, even the same number.
+    fixture.start();
+    fixture.accept(&["volume", "35"]);
+    let shown = fixture.status();
+    assert_eq!(
+        (&shown["volume"], shown.get("volumeUnread")),
+        (&json!(35), None)
+    );
+    fixture.signal_server(Signal::SIGTERM);
+    assert_eq!(fs::read_to_string(&noted).unwrap(), "35\n");
+    fs::remove_dir_all(&runtime).unwrap();
     fixture.options = options;
     fixture.start();
     assert_eq!(fixture.status()["volume"], 10);
+}
+
+#[test]
+fn a_new_player_starts_in_the_middle_until_somebody_sets_a_volume() {
+    let mut fixture = Fixture::idle();
+    let file = fixture.runtime.join("cassist/volume");
+    fs::remove_file(&file).unwrap();
+    for _ in 0..2 {
+        fixture.start();
+        let shown = fixture.status();
+        assert_eq!(
+            (&shown["volume"], shown.get("volumeUnread")),
+            (&json!(50), None)
+        );
+        fixture.signal_server(Signal::SIGTERM);
+        assert!(!file.exists());
+    }
+    // Damaged, so somebody had set one.
+    fs::write(&file, "loud").unwrap();
+    fixture.start();
+    let shown = fixture.status();
+    assert_eq!(
+        (&shown["volume"], &shown["volumeUnread"]),
+        (&json!(35), &json!(true))
+    );
+}
+
+#[test]
+fn a_missing_state_folder_does_not_mean_that_nobody_set_a_volume() {
+    let (mut fixture, _) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
+    // As if its disk were not mounted.
+    let state = fixture.path("state");
+    fs::rename(&state, fixture.path("elsewhere")).unwrap();
+    fixture.start();
+    fixture.wait("the failure", |fixture| {
+        fixture.status()["lan"]["reason"] == "state_directory_missing"
+    });
+    let shown = fixture.status();
+    assert_eq!(
+        (&shown["volume"], &shown["volumeUnread"]),
+        (&json!(35), &json!(true))
+    );
+}
+
+/// The look at other programs fails, here since one is inside. The volume is known all the same,
+/// after a restart of the computer too.
+#[test]
+fn a_failed_look_does_not_hide_the_volume() {
+    let (mut fixture, _) = networked();
+    let network = |fixture: &Fixture, wanted: &str| {
+        fixture.wait(wanted, |fixture| fixture.status()["lan"]["state"] == wanted);
+    };
+    network(&fixture, "running");
+    fixture.accept(&["volume", "20"]);
+    fixture.signal_server(Signal::SIGTERM);
+    fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
+    let state = fixture.path("state");
+    let set = |mode| fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o700);
+    let mut inside = Command::new("/bin/sleep")
+        .arg("300")
+        .current_dir(state.join("identity"))
+        .spawn()
+        .unwrap();
+    set(0o400);
+    fixture.start();
+    network(&fixture, "failed");
+    let shown = fixture.status();
+    inside.kill().unwrap();
+    inside.wait().unwrap();
+    // On a busy computer, the time runs out before that one is found.
+    let reason = shown["lan"]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("state_directory_"), "{reason}");
+    assert_eq!(
+        (&shown["volume"], shown.get("volumeUnread")),
+        (&json!(20), None)
+    );
 }
 
 #[test]

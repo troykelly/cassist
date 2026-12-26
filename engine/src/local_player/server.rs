@@ -3,7 +3,7 @@
 //! owner turned it on, runs beside it: see `lan.rs`.
 
 use super::{
-    audio::{Changes, Command, Error, Opener, Percent, Player, Repeat, State},
+    audio::{Changes, Command, Error, Opener, Percent, Player, Repeat, State, VolumeFrom},
     confirm::{self, Challenge},
     lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
@@ -13,7 +13,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
-    volume::Memory,
+    volume::{Memory, Saved},
     ServeOptions,
 };
 use crate::lan_service::PlayerLink;
@@ -382,6 +382,8 @@ async fn serve(
     } else {
         options.audio.helpers = helpers_without_network_control(&runtime);
     }
+    // Without a folder there is nothing to read.
+    let state_volume = lan.as_ref().map_or(Saved::Never, |lan| lan.volume());
     // From here on, only `status` differs from a player without network control.
     let off = lan.as_ref().and_then(|lan| lan.off(&options.audio));
     let lan = lan.filter(|_| off.is_none());
@@ -400,16 +402,15 @@ async fn serve(
     ));
     let remembered = {
         let memory = Arc::clone(&memory);
-        spawn_blocking(move || memory.load())
+        spawn_blocking(move || memory.load(state_volume))
     };
-    // The disk of the state folder can hang.
     let remembered = timeout(IO_LIMIT, remembered).await;
-    let remembered = remembered.ok().and_then(Result::ok).flatten();
-    if let Some(found) = remembered {
-        memory.found(found);
+    let remembered = remembered.ok().and_then(Result::ok);
+    let (volume, from) = remembered.unwrap_or_else(|| Saved::Unread.start());
+    if from == VolumeFrom::Choice {
+        memory.found(volume);
     }
-    let remembered = remembered.unwrap_or(Percent::FULL);
-    if let Ok(mut set) = player.hand_over(Command::Volume(remembered)) {
+    if let Ok(mut set) = player.hand_over(Command::StartVolume(volume, from)) {
         let _ = timeout(COMMAND_LIMIT, set.finished()).await;
     }
     let changes = player.changes();
@@ -418,7 +419,7 @@ async fn serve(
         Arc::clone(&shared),
         changes,
         Arc::clone(&memory),
-        remembered,
+        (volume, from),
     ));
 
     // It still answers those that it has begun with, each within a moment.
@@ -462,11 +463,11 @@ async fn serve(
     let stop = spawn_blocking(move || {
         shared.preparing.forget();
         let player = lock_player(&shared).take();
-        let volume = player.as_ref().map(|player| player.status().volume);
+        let status = player.as_ref().map(Player::status);
         drop(player);
         // It may have changed just now.
-        if let Some(volume) = volume {
-            memory.end(volume);
+        if let Some(status) = status {
+            memory.end(status.volume, status.volume_from);
         }
     });
     match timeout_at(end, stop).await {
@@ -480,7 +481,7 @@ async fn remember_volume(
     shared: Arc<Shared>,
     mut changes: Changes,
     memory: Arc<Memory>,
-    mut noted: Percent,
+    mut noted: (Percent, VolumeFrom),
 ) {
     // When the state folder gets it. Each further change puts that off.
     let mut settled: Option<Instant> = None;
@@ -502,10 +503,8 @@ async fn remember_volume(
             }
             () = wait => false,
         };
-        let now = lock_player(&shared)
-            .as_ref()
-            .map(|player| player.status().volume);
-        let Some(now) = now else {
+        let now = lock_player(&shared).as_ref().map(Player::status);
+        let Some(now) = now.map(|status| (status.volume, status.volume_from)) else {
             return;
         };
         let memory = Arc::clone(&memory);
@@ -521,7 +520,7 @@ async fn remember_volume(
             }
         } else if now != noted {
             noted = now;
-            let noted = spawn_blocking(move || memory.note(now)).await;
+            let noted = spawn_blocking(move || memory.note(now.0)).await;
             let wait = if matches!(noted, Ok(true)) {
                 SETTLES
             } else {
@@ -959,6 +958,7 @@ fn report(player: &Player) -> StatusReport {
         error: status.error.map(str::to_owned),
         presentation: "unknown".to_owned(),
         volume: Some(status.volume).filter(|volume| *volume != Percent::FULL),
+        volume_unread: (status.volume_from == VolumeFrom::Unread).then_some(true),
         repeat: Some(status.modes.repeat).filter(|repeat| *repeat != Repeat::Off),
         shuffle: status.modes.shuffle.then_some(true),
         track_instance: status.instance,

@@ -97,11 +97,21 @@ async fn read_line(
     }
 }
 
+const VOLUME_UNREAD: &str = "\
+Cassist does not know the volume you had set, so it starts quietly.
+Set the volume again: cassist-engine player volume NUMBER, from 0 to 100.
+";
+
 fn print(request: &Request, response: &Response) -> std::io::Result<()> {
     let mut stdout = std::io::stdout().lock();
     if let Some(status) = &response.status {
         serde_json::to_writer(&mut stdout, status)?;
         writeln!(stdout)?;
+        if status.volume_unread == Some(true) {
+            stdout.flush()?;
+            // Also only for people.
+            let _ = std::io::stderr().write_all(VOLUME_UNREAD.as_bytes());
+        }
         if let Some(lan) = &status.lan {
             stdout.flush()?;
             // An extra for people. Programs read the line above, which is out.

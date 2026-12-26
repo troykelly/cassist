@@ -13,6 +13,7 @@ use super::{
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
+    volume::Saved,
     LanListener, LanOptions,
 };
 use crate::{
@@ -364,6 +365,9 @@ pub(super) struct Lan {
     barrier: Option<File>,
     /// The state folder, or why there is none. Set by `claim`, and after that only given up.
     claimed: Mutex<Option<Claimed>>,
+    /// The volume in the state folder, read as soon as that is shut. So it is also known if the
+    /// folder cannot be used after that, for example because the look at other programs failed.
+    volume: Arc<OnceLock<Saved>>,
     /// The program that could not be looked at, for `status`.
     unseen: Arc<Mutex<Option<identity::Program>>>,
     /// How `ffmpeg` runs since `claim`.
@@ -662,6 +666,7 @@ impl Lan {
             looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: Mutex::default(),
+            volume: Arc::default(),
             unseen: Arc::default(),
             limits: OnceLock::new(),
             ffmpeg: OnceLock::new(),
@@ -718,6 +723,7 @@ impl Lan {
         };
         let keep_barrier = keep.clone();
         let (unseen, log) = (Arc::clone(&self.unseen), self.log.clone());
+        let volume = Arc::clone(&self.volume);
         let claim = move || {
             let trial = (system.try_limits)(&ffmpeg);
             tried.work.store(trial == Trial::Work, Ordering::SeqCst);
@@ -748,6 +754,7 @@ impl Lan {
                         Ok(folder) => {
                             own.store(SHUT, Ordering::SeqCst);
                             keep(folder.lifeline().map_err(|_| STATE_NOT_READY)?);
+                            let _ = volume.set(Saved::from(folder.volume()));
                             return (system.settle)(folder).map(Arc::new).map_err(|error| {
                                 if let identity::Error::Unseen(program, number) = error {
                                     *lock(&unseen) = Some(program);
@@ -825,6 +832,12 @@ impl Lan {
     /// it is shut for every other. Do not keep it: network control can still give it up.
     pub(super) fn folder(&self) -> Option<Arc<Folder>> {
         self.claimed()?.ok()
+    }
+
+    /// The volume in the state folder. Call this after `claim`. A missing folder is no sign that
+    /// nobody ever set one: its disk may not be mounted.
+    pub(super) fn volume(&self) -> Saved {
+        self.volume.get().copied().unwrap_or(Saved::Unread)
     }
 
     fn claimed(&self) -> Option<Claimed> {
