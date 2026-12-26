@@ -33,6 +33,7 @@ BOOKS = {'novel': [('c1', 'track', 'Chapter 1'), ('c2', 'track', 'Chapter 2'), (
 LENGTH_MS, CHAPTER_MS = 180_000, 1_200_000
 MINUTE = 60_000
 KEEP_SECONDS = 600
+NEAR = 2  # Percent points that are only rounding. A measurement may change it.
 WAY_SECONDS, AGE_MS = 5, 10_000  # So long a request may be on its way, and so old a wish may still be carried out.
 COUNTED = {'play', 'pause', 'resume', 'stop', 'next', 'previous', 'seek', 'cancel_preparing', 'start_now', 'playHere', 'crossfade', 'route', 'unroute', 'setRoutes', 'setGroup', 'remove'}
 QUIET = {'pause', 'stop', 'cancel_preparing', 'unroute', 'remove'}
@@ -762,8 +763,9 @@ class Engine(lines.Setup, listing.Listing):
             raise Refused('unsupported', 'correctionMs', body['id'])
         if 'expect' in body and any(self._louder(id, body['percent']) for id in self._rooms(body['id'])):  # Whoever makes nobody louder needs no picture.
             self._expected(body['expect'])
-        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], **{key: body[key] for key in ('onlyDown',) if key in body}}], client, name, 'output')
-        return done(answer.get('changed', True))
+        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], **{key: body[key] for key in ('onlyDown', 'from') if key in body}}], client, name, 'output')
+        # Also when the device has not said yet what it took.
+        return {**done(answer['results'][0].get('changed', True)), **{key: answer['results'][0][key] for key in ('volumes',) if key in answer['results'][0]}}
 
     def needs(self, right):
         if RIGHTS.index(right) > RIGHTS.index(self.right):
@@ -785,7 +787,7 @@ class Engine(lines.Setup, listing.Listing):
         return self.data['groups'][id]['outputs'] if id in self.data['groups'] else [id]
 
     def _louder(self, id, percent):
-        return id in self.data['outputs'] and (self.data['outputs'][id]['volume'] or 0) < percent
+        return id in self.data['outputs'] and (Batch.wanted(self.data['outputs'][id]) or 0) < percent
 
     def _run(self, changes, client, name, operation, check=False, undo=False):
         keep = self.number, self.tracks, dict(self.made_for)
@@ -800,7 +802,7 @@ class Engine(lines.Setup, listing.Listing):
                     refused.change = place
                     raise
                 self._settle(new, place == len(changes) - 1)
-                results.append({'changed': new != before, 'id': id, 'warning': warning})
+                results.append({'changed': new != before, 'id': id, 'warning': warning, **({'volumes': batch.volumes} if batch.volumes else {})})
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
         except Refused:
@@ -863,7 +865,8 @@ class Engine(lines.Setup, listing.Listing):
         if id in data['inputs']:
             return {'state': data['inputs'][id]['state'], 'outputs': Engine._reached(data, id), 'revision': data['inputs'][id]['revision']}
         one = next(data[name][id] for name in ('outputs', 'buses', 'groups') if id in data[name])
-        return {'routes': sorted(route['id'] for route in data['routes'].values() if route['to'] == id), 'revision': one['revision']}
+        there = {'routes': sorted(route['id'] for route in data['routes'].values() if route['to'] == id), 'revision': one['revision']}
+        return {**there, 'volume': one['volume']} if id in data['outputs'] and one['volume'] is not None else there
 
     @staticmethod
     def _heard(data, id):
@@ -901,6 +904,13 @@ class Engine(lines.Setup, listing.Listing):
                     out['stillHeard'] = change['stillHeard'] and {'ms': None, **change['stillHeard']}
                 if 'volume' in change:
                     out.pop('_keep', None)  # Somebody turned the speaker itself.
+                    out['_wanted'] = None
+                if 'steps' in change:
+                    if type(change['steps']) not in (int, float) or not 0 <= change['steps'] <= 50:
+                        raise TypeError('steps')
+                    out['_steps'] = change['steps']
+                if change.get('reports') is True and out.get('_wanted') is not None:
+                    out['volume'], out['_wanted'] = min(100, round(round(out['_wanted'] / out['_steps']) * out['_steps'])), None
             else:
                 one = new['inputs'][id]
                 if 'starting' in change:
@@ -972,6 +982,7 @@ class Batch(listing.Changes):
     def __init__(self, engine, data, refs, client, name):
         self.engine, self.data, self.refs, self.client, self.name = engine, data, refs, client, name
         self.touched = []  # For the history: each player and route that a stop or pause by room touched.
+        self.volumes = None  # What a change of the volume set, for its answer.
 
     def id(self, id):
         return self.refs.get(id[4:]) if id.startswith('ref:') else id
@@ -1489,12 +1500,15 @@ class Batch(listing.Changes):
         to = self.find(change, 'output', 'outputs', 'groups')
         rooms = [self.data['outputs'][one] for one in self.outputs(to)]
         down = change.get('onlyDown', False)
+        self.seen(rooms, change)
         if to['id'] in self.data['outputs']:
             if 'volume' not in to['can']:
                 raise Refused('unsupported', 'output', to['id'])
-            if down and to['volume'] is not None and to['volume'] <= change['percent']:
+            if down and to['volume'] is not None and self.wanted(to) <= change['percent']:
+                self.volumes = {to['id']: self.wanted(to)}
                 return to['id']  # Somebody has turned it lower meanwhile.
-            to['volume'], to['_keep'], to['volumeUnread'] = change['percent'], change['percent'], False
+            self.set(to, change['percent'], change['percent'])
+            self.volumes = {to['id']: change['percent']}
             return to['id']
         known = [one for one in rooms if one['volume'] is not None and 'volume' in one['can']]
         if not known:
@@ -1502,11 +1516,36 @@ class Batch(listing.Changes):
         loudest = max(one.get('_keep', one['volume']) for one in known)
         for one in known:  # Each has one remembered value, without rounding. 0 does not replace it, so the proportion comes back.
             wanted = change['percent'] * (one.get('_keep', one['volume']) / loudest if loudest else 1)
-            if down and wanted >= one['volume']:
+            if down and wanted >= self.wanted(one):
                 continue
-            one['_keep'] = wanted if change['percent'] else one.get('_keep', one['volume'])
-            one['volume'], one['volumeUnread'] = round(wanted), False
+            self.set(one, round(wanted), wanted if change['percent'] else one.get('_keep', one['volume']))
+        self.volumes = {one['id']: self.wanted(one) for one in known}
         return to['id']
+
+    @staticmethod
+    def set(one, percent, keep):
+        """A speaker of its own mind (`steps`, for tests) says later what it took, and in its own steps."""
+        one['_keep'], one['volumeUnread'] = keep, False
+        if one.get('_steps'):
+            one['_wanted'] = percent
+        else:
+            one['volume'] = percent
+
+    @staticmethod
+    def wanted(one):
+        return one['volume'] if one.get('_wanted') is None else one['_wanted']
+
+    def seen(self, rooms, change):
+        """A step up counts from what the client was told last. Nothing is set if somebody has turned a room down since."""
+        if 'from' not in change:
+            return
+        for one in rooms:
+            if one['volume'] is None or 'volume' not in one['can']:
+                continue
+            if one['id'] not in change['from']:
+                raise Refused('invalid_request', 'from', one['id'])
+            if change['from'][one['id']] - self.wanted(one) > NEAR:
+                raise Refused('stale', 'from', one['id'], {**self.engine._now_there(self.data, one['id']), 'volume': self.wanted(one)})
 
     def rename(self, change):
         one = self.find(change, 'id', *LISTS[:4])

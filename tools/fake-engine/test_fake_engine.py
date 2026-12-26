@@ -594,13 +594,100 @@ class Rules(unittest.TestCase):
             return [self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-living')]
         self.ask('output', {'id': 'out-kitchen', 'percent': 10})
         self.ask('output', {'id': 'out-living', 'percent': 80})
-        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 60, 'onlyDown': True}), {'changed': False})
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 60, 'onlyDown': True}), {'changed': False, 'volumes': {'out-kitchen': 10}})
         self.assertEqual(volumes(), [10, 80])
         group = self.apply({'kind': 'createGroup', 'name': 'Synthetic downstairs', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
         self.ask('output', {'id': group, 'percent': 40, 'onlyDown': True})
         self.assertEqual(volumes(), [5, 40])
         self.apply({'kind': 'setVolume', 'output': group, 'percent': 90, 'onlyDown': True})
         self.assertEqual(volumes(), [5, 40])
+
+    # A step up never jumps
+
+    def volume(self, id, percent, **more):
+        return self.ask('output', {'id': id, 'percent': percent, **more})
+
+    def volumes(self, *ids):
+        return [self.state()['outputs'][id]['volume'] for id in ids or ('out-kitchen', 'out-living')]
+
+    def two(self, kitchen, living):
+        self.volume('out-kitchen', kitchen)
+        self.volume('out-living', living)
+        return self.apply({'kind': 'createGroup', 'name': 'Synthetic downstairs', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
+
+    def test_somebody_turned_it_down_meanwhile(self):
+        self.volume('out-kitchen', 40)
+        self.engine.meanwhile = [{'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 10}]
+        refused = self.volume('out-kitchen', 45, **{'from': {'out-kitchen': 40}})
+        self.assertEqual((refused['code'], refused['id'], refused['current']['volume']), ('stale', 'out-kitchen', 10))
+        self.assertEqual(self.volumes('out-kitchen'), [10])
+        self.assertEqual(self.volume('out-kitchen', 15, **{'from': {'out-kitchen': 10}}), {'volumes': {'out-kitchen': 15}})
+        for told, good in ((17, True), (18, False), (0, True)):  # 2 is rounding, and a louder room is no reason.
+            self.volume('out-kitchen', 15)
+            self.assertEqual('code' not in self.volume('out-kitchen', 20, **{'from': {'out-kitchen': told}}), good, told)
+        self.assertEqual(self.volume('out-kitchen', 90), {'volumes': {'out-kitchen': 90}}, 'an absolute value is a new wish')
+
+    def test_a_finger_goes_down_and_up_again(self):
+        self.volume('out-kitchen', 80)
+        told = self.volume('out-kitchen', 60, onlyDown=True)['volumes']
+        self.assertEqual(self.volume('out-kitchen', 70, **{'from': told})['volumes'], {'out-kitchen': 70})
+        self.engine.meanwhile = [{'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 10}]  # News that a held slider does not show.
+        self.assertEqual(self.volume('out-kitchen', 75, **{'from': {'out-kitchen': 70}})['code'], 'stale')
+        self.assertEqual(self.volumes('out-kitchen'), [10])
+
+    def test_one_room_of_a_group_was_turned_down(self):
+        group = self.two(40, 20)
+        self.assertEqual(self.volume(group, 45, **{'from': {'out-kitchen': 40}})['code'], 'invalid_request')
+        self.engine.meanwhile = [{'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 10}]
+        refused = self.volume(group, 45, **{'from': {'out-kitchen': 40, 'out-living': 20}})
+        self.assertEqual((refused['code'], refused['id'], refused['current']['volume']), ('stale', 'out-kitchen', 10))
+        self.assertEqual(self.volumes(), [10, 20], 'nothing is set, also not in the other room')
+
+    def test_a_group_comes_back_from_silence(self):
+        group = self.two(90, 3)
+        told = self.volume(group, 0, onlyDown=True)['volumes']
+        self.assertEqual(told, {'out-kitchen': 0, 'out-living': 0})
+        for percent in range(5, 95, 5):
+            told = self.volume(group, percent, **{'from': told}).get('volumes')
+            self.assertIsNotNone(told, percent)
+        self.assertEqual(self.volumes(), [90, 3])
+
+    def test_a_speaker_reports_later(self):
+        self.volume('out-kitchen', 40)
+        self.engine.pretend('out-kitchen', steps=1)
+        self.assertEqual(self.volume('out-kitchen', 45, **{'from': {'out-kitchen': 40}}), {'volumes': {'out-kitchen': 45}})
+        self.assertEqual(self.volumes('out-kitchen'), [40], 'it has not said it yet')
+        self.assertEqual(self.volume('out-kitchen', 50, **{'from': {'out-kitchen': 45}})['volumes'], {'out-kitchen': 50})
+        self.engine.pretend('out-kitchen', reports=True)
+        self.assertEqual(self.volumes('out-kitchen'), [50])
+        self.engine.pretend('out-kitchen', volume=41)
+        self.assertEqual(self.volume('out-kitchen', 55, **{'from': {'out-kitchen': 50}})['code'], 'stale')
+
+    def test_a_speaker_with_coarse_steps_is_never_stuck(self):
+        for steps in (6.25, 25):
+            self.engine.pretend('out-kitchen', steps=0)
+            self.volume('out-kitchen', 0)
+            self.engine.pretend('out-kitchen', steps=steps)
+            told, refused, percent = {'out-kitchen': 0}, 0, 0
+            for _ in range(60):
+                percent = min(100, percent + 5)
+                answer = self.volume('out-kitchen', percent, **{'from': told})
+                if answer.get('code') == 'stale':
+                    refused += 1
+                    percent = answer['current']['volume']
+                    told = {'out-kitchen': percent}
+                    continue
+                told = answer['volumes']
+                self.engine.pretend('out-kitchen', reports=True)
+                told = {'out-kitchen': self.volumes('out-kitchen')[0]}  # The news of its report, which the person sees.
+            self.assertEqual((self.volumes('out-kitchen'), refused), ([100], 0), steps)
+
+    def test_the_same_step_again(self):
+        self.volume('out-kitchen', 40)
+        body = {'from': {'out-kitchen': 40}, 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        self.assertEqual(self.volume('out-kitchen', 45, **body), {'volumes': {'out-kitchen': 45}})
+        self.assertEqual(self.volume('out-kitchen', 45, **body), {'volumes': {'out-kitchen': 45}, 'repeated': True})
+        self.assertEqual(self.apply({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 50, 'from': {'out-kitchen': 45}})['results'], [{'id': 'out-kitchen', 'volumes': {'out-kitchen': 50}}])
 
     def test_louder_only_for_what_was_seen(self):
         self.ask('output', {'id': 'out-kitchen', 'percent': 40})
@@ -1451,7 +1538,7 @@ class Lines(Rules):
         self.engine.pretend('out-kitchen', volume=35, volumeUnread=True, exactSync='cannot')
         out = self.state()['outputs']['out-kitchen']
         self.assertEqual((out['volume'], out['volumeUnread'], out['exactSync']), (35, True, 'cannot'))
-        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {})
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {'volumes': {'out-kitchen': 35}})
         self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
         self.engine.pretend('out-kitchen', volumeUnread=True)
         self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})
