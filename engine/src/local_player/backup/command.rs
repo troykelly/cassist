@@ -324,6 +324,10 @@ It cannot be seen whether another program of yours is inside the state folder.
 Log out and in again, or restart the computer. If the player starts by itself
 then, stop it again. Then run this again."
             .into(),
+        "state_directory_check_slow" => "\
+The other programs of this computer could not be checked in time. Wait until the
+computer is less busy. Then run this again."
+            .into(),
         "state_directory_not_ready" | "identity_in_use" => "\
 A program of an earlier player still runs. Restart this computer, which ends it.
 If the player starts by itself then, stop it again. Then run this again."
@@ -361,6 +365,7 @@ mod tests {
             "state_directory_missing",
             "state_directory_entered",
             "state_directory_unclear",
+            "state_directory_check_slow",
             "state_directory_not_ready",
             "state_directory_not_closed",
             "runtime_directory_missing",

@@ -87,7 +87,7 @@ await put(app,link(app,await readFile(new URL(app,import.meta.url)),{'openid-cli
 await put(exercise,link(exercise,await readFile(new URL(exercise,import.meta.url)),{}),true);
 // The test-only SQLite composition must not enter the workerd module list.
 const composition='portal-composition.test.mjs';
-for (const file of ['login-replay.mjs','portal-http.mjs','portal-session.mjs',composition]) await put(file,await readFile(new URL(file,import.meta.url)));
+for (const file of ['billing.mjs','login-replay.mjs','pages.mjs','portal-http.mjs','portal-session.mjs',composition]) await put(file,await readFile(new URL(file,import.meta.url)));
 const node=await realpath(process.execPath);
 const preflight=`if (!/^26\\.15\\.[01]$/.test(process.versions.node) || Object.keys(process.env).length ||
   !process.allowedNodeEnvironmentFlags.has('--allow-net') || !process.permission ||
@@ -105,8 +105,8 @@ console.log('portal Node SQLite composition: 1/1');
 // The same session code, and billing, on the SQLite of a real Durable Object.
 const storageExercise='portal-storage.exercise.mjs';
 const fetchExercise='portal-fetch.exercise.mjs', costExercise='portal-cost.exercise.mjs';
-for (const file of ['portal-storage.mjs','billing.mjs',storageExercise,fetchExercise,costExercise]) await put(file,await readFile(new URL(file,import.meta.url)),true);
-embedded.push('login-replay.mjs','portal-session.mjs');
+for (const file of ['portal-storage.mjs',storageExercise,fetchExercise,costExercise]) await put(file,await readFile(new URL(file,import.meta.url)),true);
+embedded.push('billing.mjs','login-replay.mjs','portal-session.mjs');
 await mkdir(join(root,'storage'),{mode:0o700}); // workerd has no SQLite for objects in memory
 await put('fixture.mjs',`import {DurableObject} from 'cloudflare:workers';
 import {exercisePortalOidc} from './${exercise}';
@@ -233,10 +233,11 @@ try {
   assert.equal(alarms,1,'one alarm for all sign-ins');
   assert.deepEqual(Object.fromEntries(Object.entries(steps).map(([name,{read,written,stripe}])=>[name,[read,written,stripe]])),{
     'sign-in':[15,6,0],'sign-in that removes four expired sessions':[29,10,0],'page view: session':[2,0,0],'sign-out':[5,1,0],
-    'buy':[5,5,2],'event that changes something':[4,1,1],'event that changes nothing':[3,0,1],
+    'buy':[5,6,2],'event that changes something':[4,1,1],'event that changes nothing':[3,0,1],
     'access, paid':[1,0,0],'page view: billing':[1,0,0],'access, once a day':[5,1,2],'access, unknown account':[0,0,0],
   });
-  assert.ok(held.rows===605 && held.bytes<=192*1024,'stored bytes');
+  // Whole pages, not always the same number. Billing has an index of logins, too.
+  assert.ok(held.rows===605 && held.bytes<=256*1024,'stored bytes');
   console.log(`portal workerd cost: ${held.rows} rows in ${held.bytes} bytes`);
 } finally {
   child.kill('SIGTERM');

@@ -14,7 +14,6 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.cassist.tests.player_fixture import (
-    APPROVAL,
     CANCEL,
     DOMAIN,
     PLAYER,
@@ -56,7 +55,7 @@ async def test_entry_device_entities_and_unload(
         assert repairs.DOMAIN in hass.config.components
 
         entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-        assert {item.entity_id for item in entities} == {PLAYER, STATUS, APPROVAL, CANCEL}
+        assert {item.entity_id for item in entities} == {PLAYER, STATUS, CANCEL}
         assert hass.states.get(PLAYER).name == "Cassist player"
         assert hass.states.get(STATUS).state == "working"
         (device,) = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)

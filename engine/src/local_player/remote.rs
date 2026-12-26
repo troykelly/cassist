@@ -620,7 +620,7 @@ impl fmt::Debug for Entry {
 
 /// As the list shows it. The name of a copy begins with a number, which only keeps the
 /// order of the server.
-fn title_of_track(path: &str) -> &str {
+pub(super) fn title_of_track(path: &str) -> &str {
     let title = title_of_file(path);
     match title.split_once(' ') {
         Some((number, rest))

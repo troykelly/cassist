@@ -563,11 +563,11 @@ client, the private socket or startup, and must not reach the wire.
 | `lan_failed`, `lan_off`, `lan_starting` | never | never | never |
 | `pairing_store_damaged`, `pairing_store_in_use`, `pairing_store_invalid_identity`, `pairing_store_other_identity`, `pairing_store_too_large` | never | never | never |
 | `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |
-| `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_save_failed` | never | never | never |
+| `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_now`, `not_first_setup`, `pairing_save_failed` | never | never | never |
 | `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
 | `certificate_renewing`, `clock_behind`, `clock_not_set`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
 | `storage_slow`, `unsaved_removal`, `owner_not_confirmed`, `state_directory_not_closed`, `lan_helpers_not_protected` | never | never | never |
-| `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `state_directory_unclear`, `lan_sound_not_direct` | never | never | never |
+| `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `state_directory_unclear`, `state_directory_check_slow`, `lan_sound_not_direct` | never | never | never |
 | `confirmation_unavailable`, `lan_lock_unavailable` | never | never | never |
 | `decoder_limits`, `lan_helpers_slow`, `lan_helpers_unclear`, `lan_key_unprotected` | never | never | never |
 | `backup_file_damaged`, `backup_file_newer`, `backup_file_unknown`, `restore_key_exists`, `restore_other_begun`, `restore_pairings_present`, `restore_unfinished` | never | never | never |
@@ -678,12 +678,23 @@ had a live watch is not retried.
   60 seconds or more.
 - Make one attempt at a time. Return to 2 seconds only after a watch has been live for
   60 seconds. The number of attempts has no limit, but their rate does.
-- Use only the same pinned origin and credential. Never fall back to cloud or HTTP.
+- A round under the [v1 contract](../v1/README.md#following-a-new-address) counts as one
+  attempt here. One with a new address may begin during a delay and does not change the
+  sequence. In such a client, a `Retry-After` or `retryAfterMs` holds only for the
+  address that gave it, and for ten minutes at most.
+- Use only the same pin and credential, at the trusted or followed origin of the v1
+  contract, or at an announced address as that contract allows. Never fall back to cloud
+  or HTTP.
 - After each successful upgrade, check the hello, register one watch, and replace all
   old state with its snapshot. Never replay a command, event, acknowledgement or cursor.
 - **Stop**, and wait for the user or trusted local administration, on: `401`; a wrong
   certificate, origin or pin; an upgrade reply or hello that breaks the base protocol;
-  a missing echo; `not_found`; or when the user disables the player.
+  a missing echo; `not_found`; or when the user disables the player. Exception: a client
+  that may follow a new address does not stop because of a wrong certificate or pin. It
+  has sent nothing, and goes on under the delays above, or less often. It tells the owner
+  that another device answers at this address, or that this Cassist has a new key and
+  must be paired again. What an answer at a followed or announced address means, and at
+  the trusted origin while there is a followed one, is said in the v1 contract.
 
 **A new engine instance is no reason to stop.** An engine gets a new `engineInstance`
 whenever it restarts, [even if the bearer survives](../v1/README.md#atomic-ordering-and-bounded-retries).
@@ -696,13 +707,16 @@ a restart. The client then:
 3. adopts the new instance for this pairing; and
 4. registers a watch as usual.
 
+Here, the origin can also be the address being tried or followed under the v1 rule for a
+new address.
+
 An engine that keeps its pairings across restarts must answer `503` with `Retry-After`,
 and **never `401`**, while it is still loading them or cannot read them. It cannot know
 then that a bearer is wrong, and `401` would make every client stop for good. A client
 that gets `503` keeps its credential and follows the delays above.
 
 The pin and the bearer prove the engine, not the instance. If either fails, the client
-stops and adopts nothing.
+adopts nothing, and stops unless the exception above applies.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and

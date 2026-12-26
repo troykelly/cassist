@@ -363,6 +363,16 @@ impl Registry {
         &self.3
     }
 
+    /// Every connection that has not been told to close.
+    pub(super) fn each_open(&self, mut open: impl FnMut(ControllerId, u64)) {
+        let Ok(entries) = self.0.lock() else { return };
+        for entry in entries.iter().flatten() {
+            if !entry.wake.invalid.load(Ordering::Acquire) {
+                open(entry.controller, entry.revision);
+            }
+        }
+    }
+
     /// Closes the affected sockets and forgets the affected identifiers. Call
     /// `identifiers().sweep()` once the authority is no longer locked.
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {

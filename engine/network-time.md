@@ -162,5 +162,5 @@ silence. Never use it for AES3.
 
 `cargo test --locked --offline --lib network_time` and `rate` use made-up clocks and networks: other
 speeds, random delays, jumps, damaged messages, other domains. One more test uses real sockets
-on one computer, and runs only with `--include-ignored`. It shows that the messages travel and
+on one computer. It is ignored in `cargo test`, and `bin/check-multicast` runs it. It shows that the messages travel and
 that the error claimed there was true. It says nothing about a real network.

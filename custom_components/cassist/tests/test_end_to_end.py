@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from homeassistant import bootstrap, loader
 from homeassistant.auth import auth_manager_from_config
@@ -32,14 +32,13 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
-from custom_components.cassist import client, config_flow, runtime
+from custom_components.cassist import client, runtime
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.tests.fake_engine import HOLD, FakeEngine
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
 
 PLAYER = "media_player.cassist_player"
 STATUS = "sensor.cassist_player_status"
-APPROVAL = "sensor.cassist_player_approval_ends"
 
 
 class WholeCase(unittest.IsolatedAsyncioTestCase):
@@ -311,7 +310,6 @@ class EndToEndTest(WholeCase):
         await self.engine.restart()
         await self.shows("reconnecting")
         self.assertEqual(self.state(), "unavailable")
-        self.assertNotEqual(self.state(APPROVAL), "unavailable")
         self.time.advance(2)
         await self.shows("working")
         self.assertEqual(self.state(), "idle")
@@ -524,33 +522,29 @@ class EndToEndTest(WholeCase):
         self.assertEqual(self.issues(), {})
         self.assertEqual(self.engine.pairings, 1)  # the code was sent once
 
-    async def test_the_reminder_leads_to_a_new_pairing(self):
+    async def test_the_first_end_date_passes_and_nothing_happens(self):
+        """The engine moves the end while the pairing is used, and tells nobody."""
         entry = await self.pair()
-        first = entry.data["pairing"]
-        self.time.advance(23 * DAY - 60)
-        self.assertEqual(self.issues(), {})
-        self.time.advance(120)
-        self.assertEqual(self.issues().keys(), {"approval_ending"})
-        result = await self.fix("approval_ending")
-        self.assertEqual(result["reason"], "pair_again")
-        window, = self.hass.config_entries.flow.async_progress()
-        self.assertEqual((result["next_flow"][1], window["step_id"]), (window["flow_id"], "reconfigure"))
-        # The new approval starts now, so the runtime's date is today's again.
-        self.time.wall -= 23 * DAY
-        result = await self.submit(window["flow_id"])
-        self.assertEqual(result["reason"], "reconfigure_successful")
+        await self.core_saves()
+        first = self.stored()["pairings"][entry.data["pairing"]]["expires"]
+        self.time.wall = first + DAY
+        self.time.advance(DAY)
+        await self.hass.async_block_till_done()
+        self.assertEqual((self.state(STATUS), self.issues(), self.hass.config_entries.flow.async_progress()), ("working", {}, []))
+        # Neither does it keep anybody from connecting again, now that it is long over.
+        await self.engine.drop()
+        await self.shows("reconnecting")
+        self.time.advance(3)
         await self.shows("working")
-        self.assertNotEqual(entry.data["pairing"], first)
-        self.assertEqual(self.issues(), {})
+        await self.call("media_stop")
+        self.assertEqual((self.issues(), self.hass.config_entries.flow.async_progress()), ({}, []))
 
-    async def test_a_renewal_that_was_begun_and_left_is_asked_for_again(self):
+    async def test_a_window_to_pair_again_that_was_left_makes_way(self):
         entry = await self.pair()
         flows = self.hass.config_entries.flow
-        self.time.advance(23 * DAY + 60)
-        await self.fix("approval_ending")
+        await flows.async_init(DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id})
         left, = flows.async_progress()
         self.assertEqual(left["step_id"], "reconfigure")  # and now nobody touches it
-        self.time.advance(7 * DAY)
         await self.pairings_are_removed()  # what the end looks like from here
         await self.shows("reconnecting")
         self.time.advance(2)
@@ -559,13 +553,11 @@ class EndToEndTest(WholeCase):
         self.time.advance(299)
         await self.hass.async_block_till_done()
         self.assertEqual([flow["flow_id"] for flow in flows.async_progress()], [left["flow_id"]])
-        # The window compares with the real clock; let it use the test's.
-        with patch.object(config_flow, "time", Mock(time=lambda: self.time.wall)):
-            self.time.advance(1)
-            await self.hass.async_block_till_done()
+        self.time.advance(1)
+        await self.hass.async_block_till_done()
         window, = flows.async_progress()
-        self.assertEqual(window["step_id"], "reauth_expired")
-        self.assertEqual(entry.runtime_data.access, runtime.Access.EXPIRED)
+        self.assertEqual(window["step_id"], "reauth_removed")
+        self.assertEqual(entry.runtime_data.access, runtime.Access.REMOVED)
 
     async def test_removing_the_player_deletes_its_token(self):
         entry = await self.pair()

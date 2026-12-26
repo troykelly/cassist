@@ -47,7 +47,7 @@ The connection broke, or the server was too slow. Nothing was kept. Run this aga
 struct Staging(Option<PathBuf>);
 
 /// Not a name that the player could play.
-pub(super) const LABEL: &str = ".cassist-label.json";
+pub(in crate::local_player) const LABEL: &str = ".cassist-label.json";
 pub(super) const INCOMPLETE: &str = ".cassist-incomplete-";
 
 impl Staging {

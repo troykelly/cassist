@@ -132,7 +132,7 @@ jobs:
           done
       - name: Check repository and run synthetic tests
         run: bin/check
-      - name: Run the RTP arrival test in a loopback-only network namespace
+      - name: Run the tests that need multicast in a loopback-only network namespace
         # Reuses the release test binary from bin/check, which cannot do this
         # itself. Replace the step shell so that cancellation reaches the script.
         timeout-minutes: 3

@@ -20,7 +20,7 @@ use crate::lan_service::PlayerLink;
 use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::{File, Permissions},
-    io,
+    io::{self, Write as _},
     net::TcpListener,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -300,7 +300,11 @@ pub(super) fn run(
 ) -> Result<(), &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
-        library = library.with_copies(&options.library, copies)?;
+        library = library.with_copies(&options.library, copies);
+        if library.copies_are_missing() {
+            // Music does not depend on it.
+            let _ = writeln!(io::stderr(), "source_cache_unavailable");
+        }
     }
     let user = current_user()?;
     let directory = socket_directory(true)?;
@@ -645,14 +649,27 @@ async fn confirmed(
     shared: &Shared,
     request: &Request,
 ) -> Result<(), &'static str> {
-    let about_pairing = matches!(
-        request,
+    // Every command is named here, so that a new one cannot be forgotten.
+    let about_pairing = match request {
         Request::Pair { .. }
-            | Request::Paired {}
-            | Request::Unpair { .. }
-            | Request::Backup { .. }
-            | Request::BackedUp { .. }
-    );
+        | Request::PairBrowser { .. }
+        | Request::Paired {}
+        | Request::Unpair { .. }
+        | Request::Backup { .. }
+        | Request::BackedUp { .. } => true,
+        Request::List { .. }
+        | Request::Play { .. }
+        | Request::Pause {}
+        | Request::Resume {}
+        | Request::Stop {}
+        | Request::Next {}
+        | Request::Previous {}
+        | Request::Status {}
+        | Request::Seek { .. }
+        | Request::Volume { .. }
+        | Request::Repeat { .. }
+        | Request::Shuffle { .. } => false,
+    };
     // Without network control, all of them are refused anyway.
     if !about_pairing || shared.lan.is_none() {
         return Ok(());
@@ -729,6 +746,10 @@ async fn execute(
             return Ok(Response {
                 status: Some(StatusReport {
                     lan,
+                    source_cache: shared
+                        .library
+                        .copies_are_missing()
+                        .then(|| "unavailable".to_owned()),
                     ..report(player.as_ref().ok_or("shutting_down")?)
                 }),
                 ..Response::default()
@@ -754,7 +775,10 @@ async fn execute(
         Request::Volume { percent } => Command::Volume(percent),
         Request::Repeat { mode } => Command::Repeat(mode),
         Request::Shuffle { on } => Command::Shuffle(on),
-        Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
+        Request::Pair { right } => return Ok(network(shared)?.pair(right)),
+        Request::PairBrowser { right, first_only } => {
+            return Ok(network(shared)?.pair_browser(right, first_only))
+        }
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
         Request::Backup { file } => return Ok(network(shared)?.backup(file).await),
@@ -888,6 +912,7 @@ fn report(player: &Player) -> StatusReport {
             error: error.to_owned(),
         }),
         lan: None,
+        source_cache: None,
     }
 }
 

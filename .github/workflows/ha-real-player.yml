@@ -60,13 +60,27 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      # Apart from the build, so that a server that is away for a moment does not look like our fault.
+      - name: Download the compiler and the crates
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0' # As in scaffold.yml.
+          RUSTUP_MAX_RETRIES: '8'
+          CARGO_NET_RETRY: '8'
+        run: |
+          failed() {
+            echo "::error title=NO TEST WAS RUN::A download failed: $1. The player was not built or tested."
+            exit 1
+          }
+          timeout --kill-after=10s 2m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal ||
+            failed 'the compiler, from static.rust-lang.org'
+          timeout --kill-after=10s 3m cargo fetch --locked --target x86_64-unknown-linux-gnu ||
+            failed 'the crates, from crates.io'
       - name: Build the engine
         id: built
         env:
           RUSTUP_TOOLCHAIN: '1.100.0' # As in scaffold.yml.
         run: |
-          timeout --kill-after=10s 1m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          timeout --kill-after=10s 10m cargo build --locked --release --package cassist-engine --bin cassist-engine
+          timeout --kill-after=10s 9m cargo build --offline --locked --release --package cassist-engine --bin cassist-engine
           sum=$(sha256sum target/release/cassist-engine)
           printf 'commit=%s\nsha256=%s\n' "$(git rev-parse HEAD)" "${sum%% *}" >> "$GITHUB_OUTPUT"
       # Not named cassist-*: in a called run, the release would take it for one of its files.

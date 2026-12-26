@@ -25,12 +25,45 @@ fi
 pool=$(realpath -e -- "${RUNNER_TEMP:-/tmp}")
 scratch=$(mktemp -d "$pool/cassist-ha-client.XXXXXXXX")
 [[ $scratch = "$pool"/cassist-ha-client.???????? && -d $scratch && ! -L $scratch ]]
-trap 'rm -rf -- "${scratch:?}"' EXIT
+# Whoever reads a failed run must see at once whether a test of ours failed or never ran.
+stage='the preparation'
+# All downloads together: the hosted run ends after 9 minutes, and needs about 3 of them itself.
+until=$((SECONDS + 300))
+finish() {
+  local result=$?
+  rm -rf -- "${scratch:?}"
+  if [[ $result != 0 && -n $stage ]]; then
+    printf '%sNo test of the integration was run. What failed is %s (exit %s).\n' \
+      "${GITHUB_ACTIONS:+::error title=NO TEST WAS RUN::}" "$stage" "$result" >&2
+  fi
+}
+trap finish EXIT
+# --foreground: otherwise the limit of the whole run would not reach the command, bash would
+# wait for it, and nobody would read that no test was run.
+in_time() {
+  local left=$((until - SECONDS))
+  [[ $left -gt 0 ]] || { printf 'The time for all downloads is over.\n' >&2; return 1; }
+  /usr/bin/timeout --foreground --kill-after=5s "${left}s" "$@"
+}
+# For what only downloads and installs, never for a test. pip gives up after about 18
+# seconds of quick errors, and docker at once.
+again() {
+  local pause
+  for pause in 10 30 ''; do
+    in_time "$@" && return
+    [[ -n $pause && $((SECONDS + pause)) -lt $until ]] || return 1
+    printf 'That failed. The next try is in %s seconds.\n' "$pause" >&2
+    sleep "$pause"
+  done
+}
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -- "$scratch/home" "$scratch/tmp"
 clean=(env -i PATH=/usr/bin:/bin HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C.UTF-8)
+stage='a test of this script itself'
 "${clean[@]}" "$python" -B "$repo/tools/ha-client/test_normalize_selection.py"
+"${clean[@]}" "$python" -B "$repo/tools/ha-client/test_downloads.py"
+stage='the preparation'
 # Validate the exact reviewed direct dependency input before pip can interpret
 # it as a URL, include, index directive, editable install, or local path.
 "${clean[@]}" "$python" -I -B - "$repo/custom_components/cassist/requirements-client.txt" "$scratch/client.txt" <<'PY'
@@ -52,48 +85,59 @@ Path(sys.argv[2]).write_text("\n".join(sorted(lines)) + "\n", encoding="ascii")
 PY
 "${clean[@]}" "$python" -I -B -m venv "$scratch/venv"
 py=$scratch/venv/bin/python
-pip=("${clean[@]}" PIP_CONFIG_FILE=/dev/null "$py" -I -B -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir --timeout 20 --retries 1)
+pip=("${clean[@]}" PIP_CONFIG_FILE=/dev/null "$py" -I -B -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir --timeout 20 --retries 6 --resume-retries 6)
 official=(--index-url https://pypi.org/simple --only-binary=:all:)
 # Match the boto3/botocore pair from each release's upstream package_constraints.txt.
 # Constraints only: this does not add AWS packages to the requested roots.
 printf 'boto3==%s\nbotocore==%s\n' "$aws" "$aws" > "$scratch/aws.txt"
+stage='a download: the constraints of Home Assistant, from raw.githubusercontent.com'
 # Home Assistant installs with the constraints that its release ships. Resolve
 # with the same file, from the tagged commit, so that the tests meet the same
 # versions. After installation it must equal the copy inside the Core wheel.
-"${clean[@]}" /usr/bin/curl -q --fail --silent --show-error --proto =https --max-filesize 65536 --max-time 40 \
+in_time "${clean[@]}" /usr/bin/curl -q --fail --silent --show-error --proto =https --max-filesize 65536 --max-time 40 \
+  --retry 5 --retry-all-errors --retry-max-time 90 \
   --output "$scratch/core.txt" \
   "https://raw.githubusercontent.com/home-assistant/core/$core_commit/homeassistant/package_constraints.txt"
 printf '%s  %s\n' "$constraints" "$scratch/core.txt" | sha256sum --check --strict --quiet
 local_wheel=
 local_hash=
-pyric_uri=$("${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
+stage='a download: the wheel PyRIC, from wheels.home-assistant.io'
+pyric_uri=$(in_time "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
 pyric_wheel=$scratch/PyRIC-0.1.6.3-py2.py3-none-any.whl
 requirements+=("pyric @ $pyric_uri")
 if [[ $1 = plugin ]]; then
+  stage='the wheel mock-open: a download from files.pythonhosted.org or its build'
   local_wheel=$scratch/mock_open-1.4.0-py3-none-any.whl
-  "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
+  in_time "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
   IFS=' ' read -r local_hash _ < <(sha256sum -- "$local_wheel")
   local_uri=$("${clean[@]}" "$python" -I -B -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$local_wheel")
   requirements+=("mock-open @ $local_uri")
 fi
+stage='a download: the resolver uv, from github.com'
 # The pip resolver reached its search limit in both profiles. Use the same
 # checksum-pinned stock uv release as scaffold for metadata-only resolution.
 # pip still independently checks the selected binary closure and reports its
 # actual selected artifact URLs and digests before installation.
-"${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_uv.py" "$repo/.devcontainer/tool-versions.sh" "$scratch"
+in_time "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_uv.py" "$repo/.devcontainer/tool-versions.sh" "$scratch"
 uv=$scratch/uv
 [[ $("${clean[@]}" "$uv" --version) = 'uv 0.13.17'* ]]
 printf '%s\n' "${requirements[@]}" >> "$scratch/client.txt"
-"${clean[@]}" UV_HTTP_TIMEOUT=20 UV_HTTP_RETRIES=1 UV_CONCURRENT_DOWNLOADS=4 \
-  timeout --kill-after=5s 150s "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
+stage='a download from pypi.org or files.pythonhosted.org, or no set of packages fits together'
+# uv tries again with growing pauses: five times bear an outage of about 40 seconds with
+# quick errors, and of over two minutes if every try has to time out.
+in_time "${clean[@]}" UV_HTTP_TIMEOUT=20 UV_HTTP_RETRIES=5 UV_CONCURRENT_DOWNLOADS=4 \
+  "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
   pip compile --python "$py" --only-binary :all: --default-index https://pypi.org/simple \
   --no-header --no-annotate --generate-hashes --no-emit-index-url --no-emit-find-links \
   -c "$scratch/aws.txt" -c "$scratch/core.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
+stage='the check of the packages that were chosen'
 # Normalize rather than pass arbitrary compiled requirements syntax to pip.
 "${clean[@]}" "$py" -I -B "$repo/tools/ha-client/normalize_selection.py" \
   "$scratch/uv.txt" "$scratch/selected.txt" "$scratch/selected.json" "$pyric_wheel" "$local_wheel" "$local_hash"
-"${pip[@]}" install "${official[@]}" --dry-run --report "$scratch/resolution.json" --require-hashes \
+stage='a download from pypi.org or files.pythonhosted.org'
+again "${pip[@]}" install "${official[@]}" --dry-run --report "$scratch/resolution.json" --require-hashes \
   -c "$scratch/aws.txt" -c "$scratch/core.txt" -r "$scratch/selected.txt"
+stage='the check of the packages that were chosen'
 # Freeze this run's binary closure. This is not a committed transitive lock;
 # a later run can select newer versions of unpinned upstream dependencies.
 "${clean[@]}" "$py" -I -B - "$scratch/resolution.json" "$scratch/resolution.txt" "$scratch/selected.json" "$expected" "$pyric_uri" "$local_wheel" "$local_hash" <<'PY'
@@ -165,10 +209,19 @@ Path(lock).write_text("".join(
     for name, (_, url, digest) in sorted(rows.items())
 ), encoding="utf-8")
 PY
+stage='a download of the packages, from files.pythonhosted.org'
 # The explicit public wheel URLs are still fetched; --no-index prevents a
 # second index resolution, not network traffic.
-"${pip[@]}" install --no-index --only-binary=:all: --require-hashes --no-deps -r "$scratch/resolution.txt"
+again "${pip[@]}" install --no-index --only-binary=:all: --require-hashes --no-deps -r "$scratch/resolution.txt"
+stage='the check of the installed packages'
 "${pip[@]}" check
+hassfest=ghcr.io/home-assistant/hassfest@sha256:64b49931106a5012aff1e03d71538719be496eec2805356a1153b876634b273c
+if [[ $1 = core && -z $engine ]]; then
+  stage="a download: Home Assistant's validator, from ghcr.io"
+  again "${clean[@]}" docker pull --quiet "$hassfest"
+fi
+# Everything is here. From now on, nothing is downloaded.
+stage='the import of Home Assistant'
 # Exercise the standalone client and real Core lifecycle on the installed
 # interpreter. All integration metadata in these tests is private and synthetic.
 cd -- "$repo"
@@ -183,6 +236,8 @@ shipped = Path(homeassistant.__file__).with_name("package_constraints.txt")
 if shipped.read_bytes() != Path(sys.argv[1]).read_bytes():
     raise SystemExit("constraints differ from the installed Core")
 PY
+# From now on, a failure is one of our tests.
+stage=
 if [[ -n $engine ]]; then
   # The program fails if a test cannot start, is skipped or is missing.
   "${clean[@]}" CASSIST_SYNTHETIC_PLAYER="$engine" CASSIST_REAL_PLAYER_RESULT="$3" \
@@ -196,10 +251,10 @@ from pathlib import Path
 # Each test file and the smallest number of its tests. Raise a number when tests
 # are added; never lower one. Both profiles run all of these.
 SUITES = (
-    ("test_local_client.py", 27), ("test_core_lifecycle.py", 8),
+    ("test_local_client.py", 28), ("test_core_lifecycle.py", 8),
     ("test_player_wire.py", 17), ("test_player_link.py", 96),
-    ("test_texts.py", 10), ("test_media_player.py", 38), ("test_sensor.py", 9),
-    ("test_guard.py", 13), ("test_runtime.py", 110), ("test_repairs.py", 58),
+    ("test_texts.py", 10), ("test_media_player.py", 38), ("test_sensor.py", 8),
+    ("test_guard.py", 13), ("test_runtime.py", 110), ("test_repairs.py", 52),
     ("test_storage.py", 77), ("test_config_flow.py", 58), ("test_end_to_end.py", 23),
     ("test_interruptions.py", 17), ("test_pairing_again.py", 9),
     ("test_unreadable_file.py", 4), ("test_orphaned_key.py", 10),
@@ -258,7 +313,7 @@ if [[ $1 = core ]]; then
   "${clean[@]}" "$scratch/venv/bin/ruff" check --no-cache --isolated custom_components/cassist
   # Home Assistant's own validator for this Core release. The digest names the
   # official x86-64 image; it runs without network and cannot change the checkout.
-  "${clean[@]}" timeout --kill-after=5s 120s docker run --rm --pull always --network none --cap-drop ALL \
+  "${clean[@]}" timeout --kill-after=5s 120s docker run --rm --pull never --network none --cap-drop ALL \
     --volume "$repo/custom_components:/github/workspace/custom_components:ro" \
-    ghcr.io/home-assistant/hassfest@sha256:64b49931106a5012aff1e03d71538719be496eec2805356a1153b876634b273c
+    "$hassfest"
 fi

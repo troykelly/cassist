@@ -17,8 +17,8 @@ use super::{
 };
 use crate::{
     lan::{
-        AccessList, ClockSample, GrantId, PairedController, PairingError, Permission, RedeemError,
-        GRANT_SECS, MAX_PAIRINGS,
+        AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused, GrantId,
+        PairedController, PairingError, Permission, RedeemError, GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -88,6 +88,8 @@ const QUIET_PAUSE: Duration = Duration::from_millis(100);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
+pub(super) const NOT_FIRST: &str = "not_first_setup";
+const PAIRING_NOW: &str = "pairing_now";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
 
@@ -269,6 +271,35 @@ impl Log {
         let _ = self.0.try_send(Line::Text(text));
     }
 
+    /// Whether somebody is surely inside, after one look of a running service. If nobody
+    /// knows, that is said once, until a look finds nobody again.
+    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut bool) -> bool {
+        match entered {
+            Ok(entered) => {
+                *said = false;
+                return entered;
+            }
+            Err(_) if *said => {}
+            Err(identity::Error::Unseen(program, number)) => self.unseen(program, number),
+            Err(error) => self.say(error.category()),
+        }
+        *said = true;
+        false
+    }
+
+    /// Home Assistant's page made a code that can change everything. Never the code.
+    fn setup_code(&self, reason: AccessReason, user: &str) {
+        // It comes from outside, so it is written only in the form that it has there.
+        let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
+        let user = if known { user } else { "unknown" };
+        let reason = match reason {
+            AccessReason::First => "first",
+            AccessReason::Lost => "lost",
+        };
+        let text = format!("setup_code_made: home_assistant, {reason}, user {user}");
+        let _ = self.0.try_send(Line::Text(text));
+    }
+
     async fn flush(&self) {
         let (done, written) = oneshot::channel();
         if self.0.try_send(Line::Flush(done)).is_ok() {
@@ -411,6 +442,48 @@ impl Refusal {
         Self {
             error: "lan_failed",
             reason: Some(reason),
+        }
+    }
+}
+
+/// As the page in Home Assistant shows it, `XXXX-XXXX`.
+#[allow(dead_code, reason = "that page is not in the engine yet")]
+pub(crate) struct AccessCode {
+    /// Tells this code from every other one. Not a secret, and not to be shown.
+    pub(crate) id: GrantId,
+    pub(crate) code: Zeroizing<String>,
+    pub(crate) life: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessCodeRefused {
+    /// Another reason holds than the one that the person saw.
+    Changed,
+    /// A code lives that must not be ended.
+    Living,
+    Unavailable(AccessTrouble),
+}
+
+/// Why this page can offer no code now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessTrouble {
+    Starting,
+    /// A device is being paired just now. Try again in a moment.
+    Saving,
+    Clock,
+    /// The pairings cannot be used, or network control failed.
+    Pairings,
+    /// No place for another device.
+    Full,
+}
+
+impl From<Refusal> for AccessTrouble {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.error {
+            "lan_starting" => Self::Starting,
+            "clock_not_set" | "clock_behind" | "certificate_renewing" => Self::Clock,
+            "pairing_no_place" => Self::Full,
+            _ => Self::Pairings,
         }
     }
 }
@@ -1003,14 +1076,8 @@ impl Lan {
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
             if let Ok(entered) = answer {
                 search = None;
-                match entered {
-                    Ok(Ok(true)) => return,
-                    Ok(Ok(false)) => said = false,
-                    Ok(Err(identity::Error::Unseen(program, number))) if !said => {
-                        said = true;
-                        self.log.unseen(program, number);
-                    }
-                    _ => {}
+                if entered.is_ok_and(|entered| self.log.looked(entered, &mut said)) {
+                    return;
                 }
             }
         }
@@ -1116,11 +1183,79 @@ impl Lan {
         }
     }
 
-    pub(super) fn pair(&self, view_only: bool) -> Response {
-        respond(self.with_service(|running| self.issue(running, view_only)))
+    pub(super) fn pair(&self, right: Permission) -> Response {
+        respond(self.with_service(|running| self.issue(running, right)))
     }
 
-    fn issue(&self, running: &Running, view_only: bool) -> Result<LanAnswer, Refusal> {
+    pub(super) fn pair_browser(&self, right: Permission, first_only: bool) -> Response {
+        respond(self.with_service(|running| {
+            // Before all other reasons, so that a repeated installation is told this one.
+            if first_only && running.service.ever_paired().map_err(refusal)? {
+                return Err(NOT_FIRST.into());
+            }
+            self.may_pair(running)?;
+            let full = Self::is_full(running)?;
+            let made = running.service.issue_browser_code(right, first_only);
+            let made = made.map_err(|refused| match refused {
+                CodeRefused::NotFirst => NOT_FIRST.into(),
+                CodeRefused::Saving => PAIRING_NOW.into(),
+                CodeRefused::Pairing(error) => refusal(error),
+            })?;
+            let code = PairCode::new(made.code).ok_or(Refusal::failed(UNAVAILABLE))?;
+            *self.latest_code() = Some(made.id);
+            Ok(LanAnswer::PairBrowser {
+                address: running.origin.clone(),
+                code,
+                expires_in_seconds: GRANT_SECS,
+                fingerprint: running.service.certificate_fingerprint(),
+                full,
+            })
+        }))
+    }
+
+    /// For the page for administrators in Home Assistant: why it offers a code, and
+    /// which one lives that it must not end. Never waits for the disk.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn access(&self) -> Result<AccessState, AccessTrouble> {
+        self.with_service(|running| {
+            self.may_pair(running)?;
+            Self::has_place(running)?;
+            running.service.access().map_err(refusal)
+        })
+        .map_err(AccessTrouble::from)
+    }
+
+    /// Makes the code that this page shows. `reason` is what the person saw there.
+    /// `user` is Home Assistant's id of that person: only a claim, for the log.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn make_access_code(
+        &self,
+        reason: AccessReason,
+        user: &str,
+    ) -> Result<AccessCode, AccessCodeRefused> {
+        let made = self.with_service(|running| {
+            self.may_pair(running)?;
+            Self::has_place(running)?;
+            Ok(running.service.issue_access_code(reason))
+        });
+        let made = made.map_err(|refusal| AccessCodeRefused::Unavailable(refusal.into()))?;
+        let made = made.map_err(|refused| match refused {
+            AccessRefused::Changed => AccessCodeRefused::Changed,
+            AccessRefused::Living => AccessCodeRefused::Living,
+            AccessRefused::Saving => AccessCodeRefused::Unavailable(AccessTrouble::Saving),
+            AccessRefused::Pairing(error) => AccessCodeRefused::Unavailable(refusal(error).into()),
+        })?;
+        *self.latest_code() = Some(made.id);
+        self.log.setup_code(reason, user);
+        Ok(AccessCode {
+            id: made.id,
+            code: made.code,
+            life: Duration::from_secs(GRANT_SECS),
+        })
+    }
+
+    /// Whether a code could be used now.
+    fn may_pair(&self, running: &Running) -> Result<(), Refusal> {
         let service = &running.service;
         if !service.offers_player() {
             return Err(NOT_OFFERED.into());
@@ -1138,17 +1273,29 @@ impl Lan {
         if service.pairing_health().map_err(refusal)?.clock_behind {
             return Err("clock_behind".into());
         }
-        if service.paired_controllers().map_err(refusal)?.len() >= MAX_PAIRINGS {
-            return Err("pairing_no_place".into());
+        Ok(())
+    }
+
+    /// Then only a browser that is paired already can use a code: it takes its own place.
+    fn is_full(running: &Running) -> Result<bool, Refusal> {
+        let paired = running.service.paired_controllers().map_err(refusal)?;
+        Ok(paired.len() >= MAX_PAIRINGS)
+    }
+
+    fn has_place(running: &Running) -> Result<(), Refusal> {
+        match Self::is_full(running)? {
+            true => Err("pairing_no_place".into()),
+            false => Ok(()),
         }
+    }
+
+    fn issue(&self, running: &Running, right: Permission) -> Result<LanAnswer, Refusal> {
+        self.may_pair(running)?;
+        Self::has_place(running)?;
+        let service = &running.service;
         let new_key = service.last_pairing_number().map_err(refusal)? == 0;
-        let permission = if view_only {
-            Permission::Read
-        } else {
-            Permission::Control
-        };
         let handoff = service
-            .issue_grant(permission, AccessList::for_local_player())
+            .issue_grant(right, AccessList::for_local_player())
             .map_err(refusal)?;
         let code = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*handoff.envelope));
         let code = PairCode::new(code).ok_or(Refusal::failed(UNAVAILABLE))?;
@@ -1201,7 +1348,10 @@ impl Lan {
                     .iter()
                     .map(|controller| PairingEntry {
                         number: controller.number,
-                        control: controller.permission == Permission::Control,
+                        right: controller.permission,
+                        name: controller.name.clone(),
+                        claims: controller.claims,
+                        used: controller.used,
                         paired_at: controller.paired_at_unix_seconds,
                         expires_at: controller.expires_at_unix_seconds,
                         latest_code: latest == Some(controller.grant_id),
@@ -1610,4 +1760,30 @@ async fn on_a_thread<T: Send + 'static>(
         .spawn(move || drop(answer.send(work())))
         .map_err(|_| NoAnswer::NotStarted)?;
     answered.await.map_err(|_| NoAnswer::Panicked)
+}
+
+/// Above all, not even that somebody was seen in an earlier part of a look.
+#[test]
+fn no_look_that_fails_stays_silent() {
+    use identity::Error;
+    let (lines, said) = mpsc::sync_channel(LOG_LINES);
+    let log = Log(lines);
+    let told = || said.try_iter().count();
+    for error in [
+        Error::Entered,
+        Error::LookTooSlow,
+        Error::UnsafeDirectory,
+        Error::Unavailable(nix::errno::Errno::EIO),
+    ] {
+        let mut known = false;
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 1, "{error:?}");
+        // Once is enough, until a look finds nobody.
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 0);
+        assert!(!log.looked(Ok(false), &mut known));
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 1);
+        assert!(log.looked(Ok(true), &mut known));
+    }
 }
