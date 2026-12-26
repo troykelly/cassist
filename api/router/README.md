@@ -498,11 +498,13 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     player that a `playHere` needs are still made, with ids that need no disk. The answer then has
     `saved: "not_on_disk"`, once for the whole list: it holds now, and is gone after a restart, also
     if the disk works again before that. Such a player is `temporary`, but it is not removed while
-    the engine runs only because it has ended. A client says so once: "Not saved. This is gone after
-    Cassist restarts." No client can see it by the form of an `id`. Only lasting set-up is refused
-    with `settings_not_kept`: a `createInput` that is not temporary, `createBus`, `createGroup`, and
-    what section 13 changes. Every client says so as long as it lasts; it can come and go while the
-    engine runs.
+    the engine runs only because it has ended. A client says so once, and again only if saving has
+    worked in between, so once for each time that `settingsKept` is there: "This works now, but
+    Cassist could not save it. After a restart of Cassist it is gone." For an input that was asked
+    for as `temporary` it says nothing. No client can see it by the form of an `id`. Only lasting
+    set-up is refused with `settings_not_kept`: a `createInput` that is not temporary, `createBus`,
+    `createGroup`, and what section 13 changes. Every client says so as long as it lasts; it can
+    come and go while the engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
