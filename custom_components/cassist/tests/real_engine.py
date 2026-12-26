@@ -320,6 +320,11 @@ class SoundEngine(RealEngine):
         (("artist", "Synthetic second artist"),), (), (),
     )
     _WINDOW = 2400  # frames, 50 ms
+    # The highest sample of a piece of these files at full volume, least and most.
+    _LEVELS = (2000, 6000)
+    # Of the player. One that nobody has set starts at 50. A test that sets it says so here, before
+    # it plays: a tone that is too quiet or too loud for the volume is not taken for a tone.
+    volume = 50
 
     def _fill(self, album):
         self.decoder = self.FFMPEG
@@ -360,8 +365,10 @@ class SoundEngine(RealEngine):
             raise AssertionError("left and right differ")
         if not any(left):
             return 0
-        # Quieter than this is no tone but the rest of a coder.
-        if max(map(abs, left)) <= 1000:
+        # The player's slider: half way is an eighth of the level. Quieter than this is the rest of a
+        # coder, or music that nobody hears; louder is a volume that nobody has set.
+        least, most = (level * (self.volume / 100) ** 3 for level in self._LEVELS)
+        if not least < max(map(abs, left)) < most:
             return None
         # A tone must fill the whole piece. To count its waves is not enough: a piece that
         # is partly silent has as many as a full one of a lower tone. So each half wave must
