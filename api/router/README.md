@@ -434,7 +434,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   ...), and the last events as `{time, event, listener, reason, value}`. Whole numbers only, with
   the unit in the key. It stays on this computer; reports to us are a separate choice of the owner,
   off by default. For "what is wrong with this speaker?". No names, titles or addresses, except
-  `refused` (section 6).
+  `refused` (section 6), and for whoever has `setup`: `hearing`, the sender that an input listens to
+  now, and `others`, up to four devices that also send there and are not heard, each `{address,
+  known, name}`. An address is no proof of who sends. Everybody sees only the word `other_sender` in
+  `health`. To change it, a person sets `source` of the line.
 - **`state`:** everything at one moment: `{engineInstance, at, setupAt, inputs, buses, outputs,
   groups, routes}`, in pages that belong together, each at most 64 KiB. `at` is opaque. The engine
   keeps the moment for 30 seconds after the last page, for 4 readers of each client; then
@@ -1458,6 +1461,12 @@ here.
 
 - **All or nothing:** the engine checks the new settings as a whole before it changes anything. A
   key that is left out stays as it is; `null` means the default and, for a secret, "none".
+- **`settings` has only what somebody chose.** What nobody chose is left out, also an ordinary
+  default, and is never `null`. What the engine picked for it stands in `show`, as text: "48 kHz (as
+  the programme)". So a client that reads the settings and sends them back changes nothing, and what
+  the engine picks can still follow a new name or a new description. A client shows a missing key as
+  "Automatic" or with its default, and below it what is in force; it sends only what the person
+  changed.
 - **Any older `revision` is refused** with `stale` and the whole line in `current`. A client shows
   it, keeps what the person has typed, and asks. It never sends the change again by itself.
 - **Switched off** (`enabled: false`): its sockets are closed; settings, name and routes stay. In
@@ -1501,7 +1510,8 @@ here.
     there "Stopped here. It no longer begins by itself.", with one button that sends an ordinary
     `route` of this input to this output. The end is news like any other; no client counts the 10
     minutes.
-- `show` is what has to be typed into the other device. Never a secret.
+- `show` is what has to be typed into the other device, and what the engine has picked itself. Never
+  a secret.
 - An address at home is checked again at each connection, because a name can point somewhere else
   later.
 - `withoutExactSync` at a Cast speaker: play there anyway, though not in exact sync. Nobody is asked

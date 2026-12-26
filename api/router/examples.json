@@ -191,7 +191,8 @@
   "answer": {
    "valid": [
     {"note": "A speaker that loses sound", "body": {"id": "out-kitchen", "health": {"state": "gaps", "forMs": 60000, "message": "This speaker loses sound again and again. Check its Wi-Fi."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume_percent", "listener": null, "reason": null, "value": 40, "time": 1000}], "refused": null}},
-    {"note": "A redirect led to an address that is not allowed", "body": {"id": "in-bell", "health": {"state": "unknown", "forMs": null, "message": null}, "counters": [], "events": [], "refused": {"host": "other.example.invalid", "port": 8000}}}
+    {"note": "A redirect led to an address that is not allowed", "body": {"id": "in-bell", "health": {"state": "unknown", "forMs": null, "message": null}, "counters": [], "events": [], "refused": {"host": "other.example.invalid", "port": 8000}}},
+    {"note": "Two devices send here, seen with the right setup", "body": {"id": "in-vban-1", "health": {"state": "other_sender", "message": "Another device also sends to this input. You do not hear it."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume_percent", "listener": null, "reason": null, "value": 40, "time": 1000}], "refused": null, "hearing": {"address": "192.0.2.40", "known": "description"}, "others": [{"address": "192.0.2.41", "name": "Synthetic mixer"}]}}
    ],
    "invalid": [
     {"note": "No fractions", "rule": "schema", "body": {"id": "out-kitchen", "health": {"state": "ok", "forMs": null, "message": null}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 0.5}], "events": [], "refused": null}}

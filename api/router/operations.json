@@ -916,6 +916,89 @@
        }
       ],
       "description": "If a redirect was not allowed: where it led. Only for the client that made this input, and with the right setup; null for others."
+     },
+     "hearing": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "address": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f.:]+(?![\\s\\S])"
+         },
+         "known": {
+          "anyOf": [
+           {
+            "$ref": "#/defs/word"
+           },
+           {
+            "type": "null"
+           }
+          ],
+          "description": "Who named it: owner, description, discovery or controller. Null: it was only the first one."
+         },
+         "name": {
+          "anyOf": [
+           {
+            "$ref": "#/defs/name"
+           },
+           {
+            "type": "null"
+           }
+          ]
+         }
+        },
+        "required": [
+         "address"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "The sender that this input listens to now. Only with the right setup; null for others."
+     },
+     "others": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "address": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64,
+         "pattern": "^[0-9a-f.:]+(?![\\s\\S])"
+        },
+        "known": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/word"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Who named it: owner, description, discovery or controller. Null: it was only the first one."
+        },
+        "name": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/name"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "address"
+       ]
+      },
+      "maxItems": 4,
+      "description": "Other devices that also send here and are not heard. Only with the right setup; left out for others."
      }
     },
     "required": [
@@ -6145,7 +6228,8 @@
    "engine_late",
    "gaps",
    "clock_unsteady",
-   "unreachable"
+   "unreachable",
+   "other_sender"
   ],
   "lead.setBy": [
    "learned",
@@ -6344,11 +6428,18 @@
    "word",
    "contains",
    "related"
+  ],
+  "sender.known": [
+   "owner",
+   "description",
+   "discovery",
+   "controller"
   ]
  },
  "health": {
   "gaps": "This speaker loses sound again and again. Check its Wi-Fi.",
-  "engine_late": "The computer does not have the sound ready in time. Let it do less at once."
+  "engine_late": "The computer does not have the sound ready in time. Let it do less at once.",
+  "other_sender": "Another device also sends to this input. You do not hear it."
  },
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
@@ -10035,7 +10126,7 @@
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}(?![\\s\\S])"
      },
      "maxProperties": 100,
-     "description": "Never a secret."
+     "description": "Only what somebody chose. What nobody chose is left out, and stands in show if the engine picked it. Never a secret, never null."
     },
     "secrets": {
      "type": "array",
@@ -10103,7 +10194,7 @@
       ]
      },
      "maxItems": 100,
-     "description": "What has to be typed into the other device. Never a secret."
+     "description": "What has to be typed into the other device, and what the engine has picked itself. Never a secret."
     },
     "waitingFor": {
      "anyOf": [

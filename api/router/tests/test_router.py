@@ -531,6 +531,25 @@ class Router(unittest.TestCase):
                 for line in [*body.get('lines', []), *([body['line']] if 'line' in body else [])]:
                     self.assertFalse(set(line['settings']) & {*line.get('secrets', []), *made}, case['note'])
 
+    def test_who_sends_is_told_only_to_setup(self):
+        details = DOC['operations']['details']['answer']['properties']
+        for name in ('hearing', 'others'):
+            self.assertIn('Only with the right setup', details[name]['description'])
+        for name, one in DOC['operations'].items():
+            if name != 'details' and one['right'] != 'setup':
+                self.assertNotIn('hearing', json.dumps(one['answer']), name)
+        self.assertIn('other_sender', DOC['health'])
+        self.assertNotRegex(DOC['health']['other_sender'], r'\d')  # Everybody sees this sentence.
+
+    def test_a_setting_is_never_null(self):
+        """What nobody chose is left out, so whoever sends the settings back changes nothing."""
+        for name in LINES:
+            for case in EXAMPLES[name]['answer']['valid']:
+                for line in [*case['body'].get('lines', []), *([case['body']['line']] if 'line' in case['body'] else [])]:
+                    self.assertNotIn(None, line['settings'].values(), case['note'])
+        with self.assertRaises(ValidationError):
+            schema({'$ref': '#/defs/line'}, {'id': 'a', 'direction': 'input', 'kind': 'vban', 'name': 'A', 'settings': {'delay': None}, 'revision': 'v'})
+
     def test_only_a_person_says_yes(self):
         for name in ('add_line', 'change_line'):
             confirm = DOC['operations'][name]['request']['properties']['confirm']
