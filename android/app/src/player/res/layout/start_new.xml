@@ -198,18 +198,8 @@
         android:text="@string/new_owner_home_assistant" />
 
     <Button
-        android:id="@+id/simulation"
-        style="@style/Pill"
-        android:layout_marginTop="28dp"
-        android:text="@string/simulation_open" />
-
-    <Button
-        android:id="@+id/privacy"
+        android:id="@+id/about"
         style="@style/Pill.Quiet"
-        android:text="@string/privacy_title" />
-
-    <Button
-        android:id="@+id/licences"
-        style="@style/Pill.Quiet"
-        android:text="@string/licences_title" />
+        android:layout_marginTop="16dp"
+        android:text="@string/about_title" />
 </LinearLayout>

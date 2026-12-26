@@ -1,12 +1,10 @@
 # Simulated player
 
-> **To be changed:** the [requirements](../docs/README.md#audio-mvp) want this mode hidden from
-> ordinary use, with the way to open it in the review instructions. Today it still stands on the
-> start screen for everybody, as described here.
-
-People without a player can try the app: **Connection > Try Cassist without a player > Start
-simulation**. It is there for everybody, also for the reviewers of Google Play. It needs no
-player, network, account or permission, and makes no sound.
+It is for the reviewers of Google Play, who have no Cassist: **New to Cassist? Start here > About this app >
+Demonstration without Cassist > Start the demonstration**. The [requirements](../docs/README.md#audio-mvp) want it
+out of ordinary use, so no start page shows it. But it is no secret: Google Play allows no "hidden, dormant, or
+undocumented features" ([policy](https://support.google.com/googleplay/android-developer/answer/17006354)), so whoever
+looks finds it, and the store text names it. It needs no player, network, account or permission, and makes no sound.
 
 - `SimulatedPlayer` takes the place of the connection to a player. The screens and the rules
   around it are those of the real app, so what people see is what they get.
@@ -29,8 +27,9 @@ folder, **Back to the player** leads there.
 
 ## Draft Play App Access instructions — do not submit yet
 
-> Open Cassist and choose **Try Cassist without a player**, then **Start simulation**. No sign-in, music
-> player, permission or internet connection is needed. Choose **Choose music**, open **Early tide**
+> Open Cassist and choose **New to Cassist? Start here**. At the end of that page choose **About this app**, then
+> **Demonstration without Cassist** and **Start the demonstration**. No sign-in, music player, permission or internet
+> connection is needed. Choose **Choose music**, open **Early tide**
 > and choose **Play these tracks**. **Back to the player** shows the controls. The label "Simulated
 > player. No sound." marks sample data. This mode makes no sound and controls no device.
 

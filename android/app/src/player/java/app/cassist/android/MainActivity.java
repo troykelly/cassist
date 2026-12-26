@@ -165,6 +165,18 @@ public class MainActivity extends Activity {
             screen.primary(R.string.back, home::back);
             return;
         }
+        if (home.page == Home.Page.ABOUT) {
+            if (!fresh("about", R.layout.message, R.string.about_title)) return;
+            var page = new MessageScreen(findViewById(android.R.id.content), R.string.about_title, getString(R.string.about_text, version()))
+                    .primary(R.string.back, home::back)
+                    .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY))
+                    .other(R.string.licences_title, () -> home.go(Home.Page.LICENCES));
+            // For whoever has no Cassist, such as the reviewers of Google Play. A paired app has the real one.
+            if (view == null) page.other(R.string.simulation_open, () -> home.go(Home.Page.SIMULATION));
+            screen = page;
+            findViewById(R.id.reach).setVisibility(View.INVISIBLE);
+            return;
+        }
         if (home.page == Home.Page.LICENCES) {
             var screen = message("licences", R.string.licences_title, R.string.licences_text);
             if (screen == null) return;
@@ -195,6 +207,11 @@ public class MainActivity extends Activity {
             }
             default -> player(view);
         }
+    }
+
+    private String version() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (PackageManager.NameNotFoundException never) { throw new IllegalStateException(never); }
     }
 
     private String licence() {
@@ -252,8 +269,7 @@ public class MainActivity extends Activity {
                 .primary(R.string.back_to_player, home::back)
                 .other(R.string.pair_again, () -> home.go(Home.Page.PAIR))
                 .other(R.string.remove, () -> home.go(Home.Page.REMOVE))
-                .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY))
-                .other(R.string.licences_title, () -> home.go(Home.Page.LICENCES));
+                .other(R.string.about_title, () -> home.go(Home.Page.ABOUT));
     }
 
     /** Null if this very message is shown already. */

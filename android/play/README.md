@@ -32,7 +32,8 @@ builds it with a made-up name and a throwaway key.
 app with [the public one](../../docs/privacy-policy.md).
 
 The screenshots show the [simulated player](../simulation.md) in the release build, on an Android 16 emulator at 1080 x 1920 in
-airplane mode, with Android's demo mode for the status bar. Never cut off the label of the simulation. The plan was
+airplane mode, with Android's demo mode for the status bar. Never cut off the label of the simulation. **Before publication they are replaced
+by screens of the app with a real Cassist, wherever one can show them.** The plan was
 to take them on a real phone; that is still open.
 
 ## Answers for the forms
@@ -41,7 +42,7 @@ These are drafts from the source code and Google's help pages of December 2026. 
 
 | Form | Answer | Reason |
 | --- | --- | --- |
-| Privacy policy | Address of the public page | Google also wants the text or a link in the app. It is on the start screen and in the player settings. |
+| Privacy policy | Address of the public page | Google also wants the text or a link in the app. It is on the page "About this app", which "New to Cassist?" and the settings open. |
 | Ads | No | The app has none. |
 | Sign-in details | Nothing is behind an account. Give the [instructions for the simulated player](../simulation.md#draft-play-app-access-instructions--do-not-submit-yet). | A reviewer has no player. Say openly that pairing needs one. |
 | Account deletion | The app has no accounts | |

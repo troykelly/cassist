@@ -13,8 +13,8 @@ What you need
 
 You pair the phone once, with an address and a code from the player. The code works once. After that the app recognises your player and uses an encrypted connection.
 
-Try it without a player
-The app has a simulated player with made-up music. It shows how Cassist works. It makes no sound and needs no network.
+A demonstration without Cassist
+Under "New to Cassist? Start here", "About this app", there is a simulated player with made-up music. It makes no sound and needs no network.
 
 Privacy
 No account, no advertising, no tracking. The app sends your data only to your own player, and nothing to us.

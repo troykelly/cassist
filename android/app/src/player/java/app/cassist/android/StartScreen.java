@@ -127,9 +127,7 @@ final class StartScreen {
                 click(R.id.wifi, this::wifi);
             }
             case NEW -> {
-                click(R.id.simulation, () -> home.go(Home.Page.SIMULATION));
-                click(R.id.privacy, () -> home.go(Home.Page.PRIVACY));
-                click(R.id.licences, () -> home.go(Home.Page.LICENCES));
+                click(R.id.about, () -> home.go(Home.Page.ABOUT));
             }
             case ADDRESS -> {
                 Texts.show(activity.findViewById(R.id.address_label), words(R.string.address_label));

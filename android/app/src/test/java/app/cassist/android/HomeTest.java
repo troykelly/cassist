@@ -158,9 +158,12 @@ public final class HomeTest extends PlayerFixture {
         home.go(Home.Page.PRIVACY);
         assertTrue(home.canGoBack());
         home.back();
+        assertEquals(Home.Page.ABOUT, home.page);
+        home.back();
         assertEquals("nothing is paired", Home.Page.PLAYER, home.page);
         play();
         home.go(Home.Page.PRIVACY);
+        home.back();
         home.back();
         assertEquals(Home.Page.OPTIONS, home.page);
     }
@@ -310,7 +313,9 @@ public final class HomeTest extends PlayerFixture {
         assertTrue(home.starting());
         assertFalse("Back leaves the app", home.canGoBack());
         assertEquals(1, searches);
-        home.go(Home.Page.PRIVACY);
+        home.go(Home.Page.SIMULATION);
+        home.back();
+        assertEquals("the demonstration is a page of the app's own", Home.Page.ABOUT, home.page);
         assertEquals(0, searches);
         home.back();
         assertEquals(1, searches);
