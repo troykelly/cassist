@@ -6133,12 +6133,12 @@
   },
   "clock_changed": {
    "status": 503,
-   "message": "Cassist is checking the computer's clock. This takes up to ten minutes.",
+   "message": "No code can be made yet. Cassist is checking the clock of the computer it runs on. This usually takes up to ten minutes.",
    "next": "Wait for retryAfterMs, then ask again. It can grow in the meantime."
   },
   "clock_jumps": {
    "status": 503,
-   "message": "The clock of the computer Cassist runs on keeps jumping.",
+   "message": "No code can be made now. The clock of the computer Cassist runs on keeps jumping.",
    "next": "Check its time setting: its time server and its battery. Then ask again."
   },
   "no_access_now": {

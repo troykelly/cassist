@@ -1304,15 +1304,16 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
   always given, and ends the one of a device, so that a stolen device cannot block the owner.
 - **While the engine doubts the clock of its computer, it makes no code:** 503 `clock_changed`, with
-  the time left in `retryAfterMs`, at most 10 minutes. A page says "Cassist is checking the
-  computer's clock. This takes up to ten minutes." and below it "about 7 minutes left". The time can
-  grow again if the clock moves once more. So at the end the page asks once more, as long as
-  somebody looks, and never takes a code for granted. If that happens more than twice in an hour, a
-  count helps nobody: then the code is `clock_jumps`, without a time to count down, and
-  `Retry-After: 60` only says when to ask again. A page says "The clock of this computer keeps
-  jumping. Check its time setting (time server, battery)." An ordinary start gives neither answer. A
-  code that was made before the doubt is not used up by it: pairing answers 503 `unavailable`
-  meanwhile, and the code still ends after its 5 minutes.
+  the time left in `retryAfterMs`, at most 10 minutes. A page says "No code can be made yet. Cassist
+  is checking the clock of the computer it runs on. This usually takes up to ten minutes." and below
+  it "about 7 minutes left". The time can grow again if the clock moves once more. So at the end the
+  page asks once more, as long as somebody looks, and never takes a code for granted. If that
+  happens more than twice in an hour, a count helps nobody: then the code is `clock_jumps`, without
+  a time to count down, and `Retry-After: 60` only says when to ask again. A page says "No code can
+  be made now. The clock of the computer Cassist runs on keeps jumping. Check its time setting (time
+  server, battery)." An ordinary start gives neither answer. A code that was made before the doubt
+  is not used up by it: pairing answers 503 `unavailable` meanwhile, and the code still ends after
+  its 5 minutes.
 - The code is in this one answer only, with `Cache-Control: no-store`, never in the `log`. A lost
   answer is not repeated: make another. A page shows the long code only after a click, as text and
   as a QR code that holds just this text, and takes it away when it was used, cancelled or has
