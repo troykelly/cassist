@@ -367,6 +367,7 @@
     {"note": "The end of a slider, sent again", "body": {"id": "out-kitchen", "percent": 30, "requestId": "req-1", "engineInstance": "engine-1", "ageMs": 1200}}
    ],
    "invalid": [
+    {"note": "A step up says both: what was seen, and how loud it was", "rule": "schema", "body": {"id": "out-kitchen", "percent": 45, "expect": {"out-kitchen": "k-1"}}},
     {"note": "One thing at a time", "rule": "schema", "body": {"id": "out-kitchen", "percent": 60, "correctionMs": 5}},
     {"note": "Above 100", "rule": "schema", "body": {"id": "out-kitchen", "percent": 101}}
    ]

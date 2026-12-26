@@ -525,7 +525,8 @@ class Router(unittest.TestCase):
     def test_a_step_up_never_jumps(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         for rule in ('never the number that it asked for', 'News counts only once the client shows it to the person', 'quieter now by more than 2',
-                     'at most one step up under way for each output', 'they drop the steps up that still wait'):
+                     'at most one step up under way for each output', 'they drop the steps up that still wait',
+                     'quieter than was asked, by more than 2', 'the next press asks for one step more than the last one did', 'An answer to an older step no longer counts'):
             self.assertIn(rule, text)
         for name in ('from', 'onlyDown', 'expect'):
             self.assertIn(name, DOC['operations']['output']['request']['properties'])
