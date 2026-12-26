@@ -690,14 +690,16 @@ the others:
    the tries of the owner's known devices. Of these, one address has at most 4 a second. Tests hold
    both. **Said openly: somebody at home with many addresses can keep out a new device while he
    guesses, and after a restart also a known one.** A browser on the computer Cassist runs on has
-   its own tries. One more gets `rate_limited`, also with the right code; the engine does not look
-   at the code, and the page tries again by itself. **Every 429 means that the code was not used;**
-   after a 503 it may have been, and the same code and nonce find out. The rights
-   belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner asks
-   for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if the
-   engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
-   `--after-restore` does the same, only while nobody has `setup`. Wrong, used and ended get the
-   same answer. It is never in an address, a log or an error.
+   its own tries. One more gets `rate_limited`, also with the right code: the engine does not check
+   whether it is right, and the page tries again by itself. **The same code and nonce are looked for
+   before the tries are counted:** a browser whose answer was lost gets it within the 60 seconds of
+   point 3, also if no try is left. **So a 429 says only that this try did nothing;** an earlier one
+   with the same nonce may have worked. After a 429 or a 503 a page keeps code and nonce, and asks
+   again with both. The rights belong to the code: `control`, or `view` with `--view-only`, or
+   `setup` only if the owner asks for it with `--setup`. The very first set-up uses `--first-setup`:
+   also `setup`, but only if the engine has never had a pairing, otherwise `not_first_setup` and no
+   code. After a restore, `--after-restore` does the same, only while nobody has `setup`. Wrong,
+   used and ended get the same answer. It is never in an address, a log or an error.
 3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
    session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
    nothing; for that time the engine keeps the value in memory, and never gives it out again once
