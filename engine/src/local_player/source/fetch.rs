@@ -50,12 +50,16 @@ struct Staging(Option<PathBuf>);
 pub(in crate::local_player) const LABEL: &str = ".cassist-label.json";
 pub(super) const INCOMPLETE: &str = ".cassist-incomplete-";
 
+/// For a folder that is not a copy yet, or none any more.
+pub(super) fn incomplete_name() -> Option<String> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).ok()?;
+    Some(format!("{INCOMPLETE}{:016x}", u64::from_ne_bytes(random)))
+}
+
 impl Staging {
     fn new(parent: &Path) -> Result<Self, Problem> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).map_err(|_| NO_FOLDER)?;
-        let name = format!("{INCOMPLETE}{:016x}", u64::from_ne_bytes(random));
-        let path = parent.join(name);
+        let path = parent.join(incomplete_name().ok_or(NO_FOLDER)?);
         std::fs::create_dir(&path).map_err(|_| NO_FOLDER)?;
         Ok(Self(Some(path)))
     }

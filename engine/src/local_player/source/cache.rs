@@ -6,7 +6,13 @@
 //! folder, and nothing here removes a folder without the exclusive one.
 
 pub(in crate::local_player) use super::fetch::LABEL;
-use super::{fetch, place::lock_in, removal, service::UNREACHABLE, shelf, Problem};
+use super::{
+    fetch,
+    place::{lock_in, Others},
+    removal::{self, Removal},
+    service::UNREACHABLE,
+    shelf, Problem,
+};
 use crate::{
     audiobookshelf::{Id, Originals, Target, Track},
     local_player::{audio::Origin, library::MAX_NAME},
@@ -154,18 +160,11 @@ impl Cache {
         if !folder.is_dir() {
             return Err(UNUSABLE);
         }
-        let lock = lock_in(&folder).map_err(|_| UNUSABLE)?;
+        // Before anything is made in it, and again once nobody else does.
+        has_only_copies(&folder)?;
+        let lock = lock_in(&folder, Others::MayOpen).map_err(|_| UNUSABLE)?;
         lock.try_lock().map_err(|_| IN_USE)?;
-        // Copies come and go, so this must not be a folder in which somebody keeps music. Hidden
-        // files, and what a disk has of its own, are no reason.
-        for entry in std::fs::read_dir(&folder).map_err(|_| UNUSABLE)? {
-            let name = entry.map_err(|_| UNUSABLE)?.file_name();
-            let is_known =
-                |name: &str| is_name(name) || name.starts_with('.') || name == "lost+found";
-            if !name.to_str().is_some_and(is_known) {
-                return Err(NOT_EMPTY);
-            }
-        }
+        has_only_copies(&folder)?;
         let cache = Self {
             folder,
             limit,
@@ -412,6 +411,19 @@ impl Room {
     }
 }
 
+/// Copies come and go, so this must not be a folder in which somebody keeps music. Hidden
+/// files, and what a disk has of its own, are no reason.
+fn has_only_copies(folder: &Path) -> Result<(), Problem> {
+    for entry in std::fs::read_dir(folder).map_err(|_| UNUSABLE)? {
+        let name = entry.map_err(|_| UNUSABLE)?.file_name();
+        let is_known = |name: &str| is_name(name) || name.starts_with('.') || name == "lost+found";
+        if !name.to_str().is_some_and(is_known) {
+            return Err(NOT_EMPTY);
+        }
+    }
+    Ok(())
+}
+
 /// `None` if the player uses it.
 fn lock(path: &Path) -> Option<File> {
     let copy = File::open(path).ok()?;
@@ -421,25 +433,34 @@ fn lock(path: &Path) -> Option<File> {
 
 /// `false` if the player uses it, or it cannot be removed.
 fn remove(path: &Path, folder: &Path) -> bool {
+    remove_with(path, folder, removal::remove)
+}
+
+fn remove_with(path: &Path, folder: &Path, how: impl FnOnce(&Path, &str) -> Removal) -> bool {
     let Some(_copy) = lock(path) else {
         return false;
     };
     // Nobody finds half of it, also if this is killed now.
     let name = path.file_name().and_then(|name| name.to_str());
-    let Some(name) = name.filter(|name| removal::is_ours(folder, name)) else {
+    if !name.is_some_and(|name| removal::is_ours(folder, name)) {
+        return false;
+    }
+    // Drawn anew, since a rest of an earlier one with this name can still be there.
+    let Some(gone) = fetch::incomplete_name() else {
         return false;
     };
-    let gone = format!("{}{name}", fetch::INCOMPLETE);
     let hidden = folder.join(&gone);
     if std::fs::rename(path, &hidden).is_err() {
         return false;
     }
-    let is_removed = removal::remove(folder, &gone);
-    if !is_removed {
+    let removed = how(folder, &gone);
+    if removed == Removal::Untouched {
         // Something came just now. It is a copy again, so that it is counted and found.
         let _ = std::fs::rename(&hidden, path);
     }
-    is_removed
+    // One with missing files never gets its name back, or it would count as complete. The next
+    // start tries again to remove it.
+    removed == Removal::Gone
 }
 
 #[cfg(test)]
@@ -481,6 +502,49 @@ mod tests {
         assert!(remove(&copy, &scratch.0));
     }
 
+    /// What is left of one that could not be removed whole never counts as a copy again, and does
+    /// not keep the next one with this name from being removed.
+    #[test]
+    fn half_a_copy_is_none() {
+        let scratch = Scratch::new();
+        let copy = scratch.0.join("a".repeat(NAME));
+        let make = || {
+            fs::create_dir(&copy).unwrap();
+            fs::write(copy.join("1.flac"), "x").unwrap();
+        };
+        let left = || fs::read_dir(&scratch.0).unwrap().count();
+        for number in 1..=2 {
+            make();
+            let late = |hidden: &Path| fs::write(hidden.join("late.txt"), "own").unwrap();
+            assert!(!remove_with(&copy, &scratch.0, |folder, name| {
+                removal::remove_after(folder, name, |_| late(&folder.join(name)))
+            }));
+            assert!(!copy.exists());
+            assert_eq!(left(), number);
+        }
+        // If nothing is missing, it is a copy as before.
+        make();
+        assert!(!remove_with(&copy, &scratch.0, |_, _| Removal::Untouched));
+        assert!(copy.join("1.flac").exists());
+        assert!(remove(&copy, &scratch.0) && !copy.exists());
+        // A start leaves what somebody has put there.
+        drop(Cache::open(&scratch.0, 10).unwrap());
+        assert_eq!(left(), 3);
+    }
+
+    /// A disk can show another mode than the one that was asked for.
+    #[test]
+    fn the_lock_may_have_another_mode_here() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        fs::write(scratch.0.join(".lock"), "").unwrap();
+        let open = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(scratch.0.join(".lock"), open).unwrap();
+        assert!(lock_in(&scratch.0, Others::MustNot).is_err());
+        let _cache = Cache::open(&scratch.0, 10).unwrap();
+        assert_eq!(Cache::open(&scratch.0, 10).err(), Some(IN_USE));
+    }
+
     #[test]
     fn a_start_removes_only_what_is_incomplete() {
         let scratch = Scratch::new();
@@ -505,8 +569,9 @@ mod tests {
         fs::create_dir(scratch.0.join("Music")).unwrap();
         let half = scratch.0.join(&half);
         fs::create_dir(&half).unwrap();
+        fs::remove_file(scratch.0.join(".lock")).unwrap();
         assert_eq!(Cache::open(&scratch.0, 1).err(), Some(NOT_EMPTY));
-        assert!(half.exists());
+        assert!(half.exists() && !scratch.0.join(".lock").exists());
     }
 
     #[test]

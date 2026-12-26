@@ -113,15 +113,25 @@ fn number_in(table: &str, name: &str) -> Option<u32> {
     found.next()
 }
 
-/// A file for the lock of one service, which nobody else can open. It stays, and holds nothing.
-pub(super) fn lock_in(folder: &Path) -> std::io::Result<File> {
+/// Whether others may be able to open the file of a lock, and so to hold it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Others {
+    MustNot,
+    /// Some disks know no modes. Then the worst is that the service does not start.
+    MayOpen,
+}
+
+/// A file for the lock of one service. It stays, and holds nothing. Nobody else can open it, if
+/// the disk can do that.
+pub(super) fn lock_in(folder: &Path, others: Others) -> std::io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
     options.mode(0o600).custom_flags(OFlag::O_NOFOLLOW.bits());
     let lock = options.open(folder.join(LOCK))?;
     // One that somebody else had put there would be his.
     let found = lock.metadata()?;
-    let is_own = found.is_file() && found.mode() & 0o077 == 0;
+    let is_closed = found.mode() & 0o077 == 0 || others == Others::MayOpen;
+    let is_own = found.is_file() && is_closed;
     is_own
         .then_some(lock)
         .ok_or(ErrorKind::PermissionDenied.into())
@@ -149,7 +159,7 @@ impl Place {
             }
             _ => {}
         }
-        let lock = lock_in(folder).map_err(|_| NO_RUNTIME)?;
+        let lock = lock_in(folder, Others::MustNot).map_err(|_| NO_RUNTIME)?;
         lock.try_lock().map_err(|_| RUNNING)?;
         Ok(Self {
             socket,
@@ -171,7 +181,7 @@ impl Place {
         if !found.is_dir() || found.uid() != own || found.mode() & 0o022 != 0 {
             return Err(BAD_FOLDER);
         }
-        let lock = lock_in(folder).map_err(|_| BAD_FOLDER)?;
+        let lock = lock_in(folder, Others::MustNot).map_err(|_| BAD_FOLDER)?;
         lock.try_lock().map_err(|_| RUNNING)?;
         Ok(Self {
             socket: socket.to_owned(),

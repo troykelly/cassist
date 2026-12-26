@@ -26,26 +26,46 @@ use std::{
 /// A label that was being written when the service ended.
 const NEW_LABEL: &str = ".cassist-label.json.new";
 
-/// `name` is a folder in `parent`. `false` if it is still there, or a part of it.
-pub(super) fn remove(parent: &Path, name: &str) -> bool {
-    told(name, carry_out(parent, name))
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Removal {
+    Gone,
+    /// All of it is still there.
+    Untouched,
+    /// The folder is still there, but it is no copy any more: files are missing.
+    Partly,
+}
+
+/// `name` is a folder in `parent`.
+pub(super) fn remove(parent: &Path, name: &str) -> Removal {
+    remove_after(parent, name, |_| {})
+}
+
+/// The same, with something that happens at the worst moment, once all was found to be ours.
+pub(super) fn remove_after(
+    parent: &Path,
+    name: &str,
+    meanwhile: impl FnOnce(&[String]),
+) -> Removal {
+    let removed = carry_out(parent, name, meanwhile);
+    told(name, removed == Removal::Gone);
+    removed
 }
 
 /// Whether [`remove`] would find only what is ours. Asked before a copy gets another name.
 pub(super) fn is_ours(parent: &Path, name: &str) -> bool {
     let looked = open_parent(parent).and_then(|parent| look(&parent, name));
-    told(name, looked.map(drop))
+    told(name, looked.is_ok())
 }
 
-fn told(name: &str, result: Result<(), Errno>) -> bool {
-    if result.is_err() {
+fn told(name: &str, is_good: bool) -> bool {
+    if !is_good {
         // The name is ours, and holds no title. Nobody may be listening.
         let _ = writeln!(
             std::io::stderr(),
             "source_copy_left {name}: it cannot be removed, or something in it is not from this service"
         );
     }
-    result.is_ok()
+    is_good
 }
 
 const FOLDER: OFlag = OFlag::O_DIRECTORY
@@ -86,16 +106,28 @@ fn look(parent: &File, name: &str) -> Result<(File, Vec<String>), Errno> {
     }
 }
 
-fn carry_out(parent: &Path, name: &str) -> Result<(), Errno> {
-    let parent = open_parent(parent)?;
-    let (folder, names) = look(&parent, name)?;
+fn carry_out(parent: &Path, name: &str, meanwhile: impl FnOnce(&[String])) -> Removal {
+    let Ok(parent) = open_parent(parent) else {
+        return Removal::Untouched;
+    };
+    let Ok((folder, names)) = look(&parent, name) else {
+        return Removal::Untouched;
+    };
+    meanwhile(&names);
+    let mut left = Removal::Untouched;
     for file in &names {
         // This takes a name away and follows nothing. A disk mounted on it just now refuses.
-        unlinkat(&folder, file.as_str(), UnlinkatFlags::NoRemoveDir)?;
+        if unlinkat(&folder, file.as_str(), UnlinkatFlags::NoRemoveDir).is_err() {
+            return left;
+        }
+        left = Removal::Partly;
     }
     drop(folder);
     // Refuses if anything has come since, or if a disk is mounted on it.
-    unlinkat(&parent, name, UnlinkatFlags::RemoveDir)
+    match unlinkat(&parent, name, UnlinkatFlags::RemoveDir) {
+        Ok(()) => Removal::Gone,
+        Err(_) => left,
+    }
 }
 
 /// How many sound files the label names, if there is one that can be read.
@@ -163,7 +195,8 @@ mod tests {
         fs::create_dir(&own).unwrap();
         fs::write(own.join("1 song.flac"), "music").unwrap();
         let gone = copy(&scratch, "a");
-        assert!(remove(&scratch.0, "a") && !gone.exists());
+        assert_eq!(remove(&scratch.0, "a"), Removal::Gone);
+        assert!(!gone.exists());
         type Put = fn(&Path, &Path);
         let foreign: [Put; 8] = [
             // Named like ours, but beyond what the label counts, or a second one.
@@ -180,13 +213,35 @@ mod tests {
             let name = format!("b{number}");
             let copy = copy(&scratch, &name);
             put(&copy, &own);
-            assert!(!is_ours(&scratch.0, &name) && !remove(&scratch.0, &name));
+            assert!(!is_ours(&scratch.0, &name));
+            assert_eq!(remove(&scratch.0, &name), Removal::Untouched);
             assert_eq!(fs::read_dir(&copy).unwrap().count(), 5, "{number}");
         }
         // A link in the place of a copy.
         symlink(&own, scratch.0.join("c")).unwrap();
-        assert!(!remove(&scratch.0, "c"));
+        assert_eq!(remove(&scratch.0, "c"), Removal::Untouched);
         assert_eq!(fs::read(own.join("1 song.flac")).unwrap(), b"music");
+    }
+
+    #[test]
+    fn says_whether_files_are_missing_already() {
+        let scratch = Scratch::new();
+        // Something comes at the last moment. Then the folder itself stays.
+        let a = copy(&scratch, "a");
+        let late = |_: &[String]| fs::write(a.join("late.txt"), "own").unwrap();
+        assert_eq!(remove_after(&scratch.0, "a", late), Removal::Partly);
+        assert_eq!(fs::read(a.join("late.txt")).unwrap(), b"own");
+        assert_eq!(fs::read_dir(&a).unwrap().count(), 1);
+        // The first or the second file cannot be removed: here, because it is a folder now.
+        for (name, index, expected) in [("b", 0, Removal::Untouched), ("c", 1, Removal::Partly)] {
+            let folder = copy(&scratch, name);
+            let blocked = |names: &[String]| {
+                fs::remove_file(folder.join(&names[index])).unwrap();
+                fs::create_dir(folder.join(&names[index])).unwrap();
+            };
+            assert_eq!(remove_after(&scratch.0, name, blocked), expected);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 4 - index);
+        }
     }
 
     #[test]
@@ -250,7 +305,8 @@ mod tests {
         fs::create_dir(&c).unwrap();
         mount(&own, &c);
         for name in ["a", "b", "c"] {
-            assert!(!is_ours(&scratch.0, name) && !remove(&scratch.0, name));
+            assert!(!is_ours(&scratch.0, name));
+            assert_eq!(remove(&scratch.0, name), Removal::Untouched);
         }
         assert_eq!(fs::read(own.join("1 song.flac")).unwrap(), b"music");
         assert!(a.join("01 one.flac").exists() && b.join("01 one.flac").exists());
