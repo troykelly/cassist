@@ -2493,6 +2493,273 @@ os.{0} = broken
         self.assertEqual(self.record()['active']['commit'], self.commits['one'])
         self.assertIn('runs, but without network control', '\n'.join(tool.output))
 
+    def with_old_list(self, **changes):
+        """Before an update from a version with an old list of paired devices. The new player only refuses it."""
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        (folder / 'pairings').mkdir(mode=0o700)
+        (folder / 'pairings/controllers.json').write_text('{"version":3,"body":{"records":["Kitchen"]}}\n')
+        folder.chmod(0o400)
+        real, test = Installer.probe, self
+
+        def probe(tool, entry, timeout):
+            good, text, report = real(tool, entry, timeout)
+            if entry['commit'] == test.commits['three'] and entry['lan'] and report:
+                with tool.opened(folder) as fd:
+                    is_old = os.path.exists(f'/proc/self/fd/{fd}/pairings/controllers.json')
+                report = {**report, 'lan': {'state': 'failed', 'reason': 'pairing_store_old_version'} if is_old else
+                          changes or {'state': 'running'}}
+            return good, text, report
+        for patch in (unittest.mock.patch.object(Installer, 'probe', probe),
+                      unittest.mock.patch.object(Installer, 'knows_lan', return_value=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return folder
+
+    def lists(self, folder):
+        """The names in the state folder, and what the old list says, wherever it is. The folder is closed again."""
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o400)
+        with self.installer().opened(folder) as fd:
+            place = Path(f'/proc/self/fd/{fd}')
+            found = [path.read_text() for path in place.glob('pairings*/controllers.json')]
+            self.assertEqual((place / 'identity/key.der').read_text(), 'key')
+            return sorted(path.name for path in place.iterdir()), found
+
+    @staticmethod
+    def once(name, wanted, error):
+        """This function of the system does its work, and then the first wanted call fails."""
+        real, left = getattr(os, name), [1]
+
+        def call(*args, **options):
+            is_it = left and wanted(*args, **options)
+            answer = real(*args, **options)
+            if is_it:
+                left.clear()
+                raise error
+            return answer
+        return unittest.mock.patch.object(os, name, call)
+
+    def not_begun_anew(self, folder):
+        before = self.lists(folder), self.record(), (self.state / 'pid').read_text()
+        with self.assertRaisesRegex(Refused, 'not from an earlier version'):
+            self.installer().begin_anew()
+        self.assertEqual((self.lists(folder), self.record(), (self.state / 'pid').read_text()), before)
+
+    OLD_ONE = ['{"version":3,"body":{"records":["Kitchen"]}}\n']
+
+    def test_an_update_that_cannot_read_the_old_list_stays_and_names_one_command(self):
+        folder = self.with_old_list()
+        said = '\n'.join(self.upgrade_to('three').output)
+        self.assertEqual(self.record()['active']['commit'], self.commits['three'])
+        self.assertTrue(self.record()['active']['lan'])
+        self.assertIn('this one cannot read it. It was not changed, and the music plays. To begin a new list, run '
+                      'begin-anew. Then pair every device again.', said)
+        self.assertEqual(self.lists(folder), (['identity', 'pairings'], self.OLD_ONE))
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        self.assertIn('run begin-anew.', '\n'.join(tool.output))
+        with unittest.mock.patch.object(Installer, 'address_problems', return_value=[]):
+            with self.assertRaisesRegex(Failed, 'run begin-anew.* After that, run this command again'):
+                self.turn_on(port=9443)
+
+        tool = self.installer()
+        self.assertIsNone(tool.begin_anew())
+        day = time.strftime('%Y%m%d', time.gmtime())
+        aside = f'pairings-old-{day}-1'
+        self.assertEqual(self.lists(folder), (['identity', aside], self.OLD_ONE))
+        said = '\n'.join(tool.output)
+        self.assertIn(f'put aside as {folder}/{aside}. Nothing in it was changed. Do not put it back', said)
+        self.assertIn('no device is paired. To pair one, run: cassist-engine player pair', said)
+        self.assertEqual((self.record()['pending'], self.record()['active']['commit']), (None, self.commits['three']))
+        self.assertTrue(self.installer().status())
+        # Not a second time: this list is good.
+        self.not_begun_anew(folder)
+        # What it has made is in the way of nothing, whether it is from this command or from the player's own steps.
+        with self.installer().opened(folder) as fd:
+            os.mkdir('pairings-old', dir_fd=fd)
+        with unittest.mock.patch.object(Installer, 'address_problems', return_value=[]):
+            self.turn_on(port=9443)
+        self.assertEqual(self.record()['active']['lan']['port'], 9443)
+        tool = self.installer()
+        tool.uninstall(delete_pairings=True)
+        self.assertFalse(folder.exists())
+        self.assertIn('Deleted the key and the paired devices of network control.', tool.output)
+
+    def test_begin_anew_without_network_control(self):
+        folder = self.with_old_list()
+        self.installer().lan('off')
+        self.upgrade_to('three')
+        real, state = Installer.opened, self.state
+
+        def opened(tool, place):
+            self.assertFalse((state / 'active').exists(), 'the folder with the key was opened while the player runs')
+            return real(tool, place)
+        guard = unittest.mock.patch.object(Installer, 'opened', opened)
+        engine = self.root / 'current/cassist-engine'
+        self.not_begun_anew(folder)  # This player reads it.
+        engine.chmod(0o700)
+        with engine.open('a') as stream:
+            stream.write('# pairing_store_old_version\n')
+        manifest = engine.with_name('manifest.json')
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
+        folder.chmod(0o700)
+        self.save_world('off, old list')
+        for text in ('{"version":4}', '{"version":true}', '[]', 'x', '{"version":0}'):
+            self.load_world('off, old list')
+            folder.chmod(0o400)
+            with self.installer().opened(folder) as fd:
+                Path(f'/proc/self/fd/{fd}/pairings/controllers.json').write_text(text)
+            before = self.lists(folder)
+            with self.subTest(text), guard:
+                tool = self.installer()
+                with self.assertRaisesRegex(Failed, 'No new list was begun: .* not from an earlier version'):
+                    tool.begin_anew()
+                self.assertIn('The player runs as before.', tool.output[-1])
+            self.assertEqual((self.lists(folder), self.record()['pending']), (before, None))
+            folder.chmod(0o700)
+        self.load_world('off, old list')
+        folder.chmod(0o400)
+        tool = self.installer()
+        with guard:
+            tool.begin_anew()
+        self.assertEqual(self.lists(folder)[1], self.OLD_ONE)
+        self.assertNotIn('pairings', self.lists(folder)[0])
+        self.assertIn('Network control is off. To turn it on', tool.output[-1])
+        self.assertIsNone(self.record()['active']['lan'])
+
+    def test_begin_anew_that_fails_puts_everything_back(self):
+        folder = self.with_old_list(state='failed', reason='lan_port_in_use')
+        self.upgrade_to('three')
+        folder.chmod(0o700)
+        self.save_world('to begin')
+
+        def stop():
+            raise KeyboardInterrupt
+        for name, at, action, error in (
+                ('network control does not run', None, None, Failed),
+                ('stopped by its owner before', 'begin-anew started', stop, KeyboardInterrupt),
+                ('stopped by its owner after', 'list put aside', stop, KeyboardInterrupt),
+                ('while it waits for network control', None, 'lan_failure', KeyboardInterrupt),
+                ('right after the renaming', None, 'rename', KeyboardInterrupt),
+                ('the disk fails after the renaming', None, 'fsync', Failed),
+                ('the player does not start', 'list put aside',
+                 lambda: setattr(tool, 'healthy', unittest.mock.Mock(side_effect=['it hangs', ''])), Failed)):
+            with self.subTest(name):
+                self.load_world('to begin')
+                folder.chmod(0o400)
+                tool = self.at(at, action)
+                patch = contextlib.nullcontext()
+                if action == 'lan_failure':
+                    tool.lan_failure = unittest.mock.Mock(side_effect=KeyboardInterrupt)
+                elif action == 'rename':
+                    patch = self.once('rename', lambda *names, **_: names[0] == 'pairings', KeyboardInterrupt)
+                elif action == 'fsync':
+                    patch = self.once('fsync', lambda fd: any(
+                        name.startswith('pairings-old') for name in os.listdir(fd)) if os.path.isdir(
+                            f'/proc/self/fd/{fd}') else False, OSError(errno.EIO, 'Input/output error'))
+                with patch, self.assertRaises(error):
+                    tool.begin_anew()
+                self.assertEqual(self.lists(folder), (['identity', 'pairings'], self.OLD_ONE))
+                self.assertIn('was undone. The old list is where it was. The player runs as before.', tool.output[-1])
+                self.assertIsNone(self.record()['pending'])
+                self.assertTrue((self.state / 'active').exists() and (self.state / 'socket-active').exists())
+        # It cannot be undone: something foreign is in the new list. Then it says where the old one is.
+        self.load_world('to begin')
+        folder.chmod(0o400)
+
+        def foreign():
+            with self.installer().opened(folder) as fd:
+                os.mkdir('pairings', dir_fd=fd)
+                os.mkdir('pairings/mine', dir_fd=fd)
+        tool = self.at('list put aside', foreign)
+        with self.assertRaises(Failed):
+            tool.begin_anew()
+        aside = f'pairings-old-{time.strftime("%Y%m%d", time.gmtime())}-1'
+        self.assertEqual(self.lists(folder), (['identity', 'pairings', aside], self.OLD_ONE))
+        self.assertIn('could not be undone: The new list holds something that is not from the player.', tool.output[-1])
+        self.assertIn(f'still at {folder}/{aside}. Its name was "pairings". The player runs.', tool.output[-1])
+        self.assertTrue((self.state / 'active').exists())  # The music goes on.
+        self.assertIsNone(self.record()['pending'])
+        # The new player has made a list of its own meanwhile, and nobody is in it.
+        self.load_world('to begin')
+        folder.chmod(0o400)
+
+        def made():
+            with self.installer().opened(folder) as fd:
+                os.mkdir('pairings', dir_fd=fd)
+        with self.assertRaisesRegex(Failed, 'No new list was begun: network control does not run .lan_port_in_use'):
+            self.at('list put aside', made).begin_anew()
+        self.assertEqual(self.lists(folder), (['identity', 'pairings'], self.OLD_ONE))
+
+    def test_begin_anew_that_was_killed_goes_on(self):
+        folder = self.with_old_list()
+        self.upgrade_to('three')
+        folder.chmod(0o700)
+        self.save_world('to be killed')
+        for at in ('begin-anew started', 'list put aside', 'systemctl restart', 'check health'):
+            with self.subTest(at):
+                self.load_world('to be killed')
+                folder.chmod(0o400)
+                child = os.fork()
+                if not child:  # Nothing of this run is tidied up, as after kill -9 or a power cut.
+                    try:
+                        self.at(at, lambda: os._exit(9)).begin_anew()
+                    finally:
+                        os._exit(1)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 9)
+                self.assertEqual(self.lists(folder)[1], self.OLD_ONE)
+                tool = self.installer()
+                self.assertFalse(tool.status())
+                self.assertIn('was interrupted', '\n'.join(tool.output))
+                tool = self.installer()
+                tool.begin_anew()
+                self.assertIn('To pair', tool.output[-1])
+                names, found = self.lists(folder)
+                self.assertEqual((len(names), 'pairings' in names, found), (2, False, self.OLD_ONE))
+                self.assertIsNone(self.record()['pending'])
+                self.assertTrue(self.installer().status())
+
+    def test_begin_anew_that_was_killed_while_it_put_things_back_goes_on(self):
+        folder = self.with_old_list(state='failed', reason='lan_port_in_use')
+        self.upgrade_to('three')
+        child = os.fork()
+        if not child:
+            try:
+                self.at('list goes back', lambda: os._exit(9)).begin_anew()
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 9)
+        self.assertFalse((self.state / 'active').exists())  # The player is stopped, and the record says so.
+        tool = self.installer()
+        self.assertFalse(tool.status())
+        self.assertIn('was interrupted', '\n'.join(tool.output))
+        tool = self.installer()
+        tool.begin_anew()
+        self.assertTrue((self.state / 'active').exists())
+        self.assertIsNone(self.record()['pending'])
+        self.assertEqual(self.lists(folder)[1], self.OLD_ONE)
+        self.assertRegex(tool.output[-1], f'put aside already, as {re.escape(str(folder))}/pairings-old-[0-9]+-1[.] '
+                         'Run status to see whether network control runs')
+
+    def test_the_state_folder_is_never_opened_while_somebody_uses_it(self):
+        folder = self.with_old_list()
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            with self.assertRaisesRegex(Failed, 'is in use'), self.installer().opened(folder):
+                self.fail('opened')
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o400)
+        finally:
+            os.close(fd)
+
+    def test_an_update_that_fails_goes_back_to_the_old_list_as_it_was(self):
+        folder = self.with_old_list()
+        self.use('unhealthy')
+        with self.assertRaises(Failed):
+            self.installer().upgrade()
+        self.assertEqual(self.record()['active']['commit'], self.commits['two'])
+        self.assertEqual(self.lists(folder), (['identity', 'pairings'], self.OLD_ONE))
+
     def test_only_a_version_that_knows_the_options_gets_them(self):
         folder = self.checkout / 'engine/src/local_player'
         folder.mkdir(parents=True)
@@ -2591,7 +2858,8 @@ os.{0} = broken
                     readers.setdefault(word, set()).add(function.name)
         self.assertEqual(readers["['lan']"], {'recorded_lan', 'valid_entry', 'newer'})
         # But for the first: the player's.
-        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'say_key', 'lan_failure'})
+        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'say_key', 'lan_failure',
+                                                      'may_be_old'})
         self.assertEqual(readers['LAN_OFFERED'], {'lan_verdict', 'lan_on', 'status'})
         self.assertIn('lan, why = self.lan_verdict(entry)', ast.get_source_segment(source, next(
             node for node in ast.walk(ast.parse(source)) if getattr(node, 'name', '') == 'apply')))
@@ -2728,10 +2996,19 @@ os.{0} = broken
         with unittest.mock.patch.object(private_install.Installer, 'list_limit', 30):
             for number in range(40):
                 (folder / f'identity/photo{number:02}').write_text('mine')
-            self.assertEqual(len(self.installer().lowest(folder)), 30)
+            self.assertEqual((len(self.installer().lowest(folder)[0]), self.installer().lowest(folder)[1]), (30, False))
             said, *truth = words()
-        self.assertEqual(truth, [True, False])
-        self.assertIn('    and many more', said)
+            self.assertEqual(truth, [False, True])  # It has not looked at all of it.
+            self.assertIn('    and many more', said)
+            # A link for the key among so many.
+            for number in range(40):
+                (folder / f'identity/photo{number:02}').write_text('mine')
+            (folder / 'identity/key.der').rename(folder / 'identity/zzz')
+            (folder / 'identity/key.der').symlink_to('zzz')
+            self.assertEqual(words()[1:], (False, True))
+        # An owner's own copy, under a name of his.
+        shutil.copytree(folder / 'identity', folder / 'identity-mine')
+        self.assertEqual(words()[1:], (False, True))
         (folder / 'identity/key.der').rename(folder / 'identity/old')
         (folder / 'identity/key.der').symlink_to('old')
         said, *truth = words()
