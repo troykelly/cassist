@@ -29,8 +29,8 @@ use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     speakers::Speakers,
-    Config, Error, Folder, Format, Modes, Opener, Percent, QueueStatus, Repeat, Sink, State,
-    Status, Tags, Track,
+    Config, Error, Folder, Format, Modes, Opener, Origin, Percent, QueueStatus, Repeat, Sink,
+    State, Status, Tags, Track, VolumeFrom,
 };
 use crate::{
     session::{Limits, Session},
@@ -615,6 +615,18 @@ impl Owner {
         waits || self.opening.is_some()
     }
 
+    fn set_volume(&mut self, percent: Percent, from: VolumeFrom) {
+        self.block.set_volume(percent);
+        if self.active.is_none() {
+            // Nothing is heard that could click.
+            self.block.gain = self.block.wanted;
+        }
+        self.board.update(|shown| {
+            shown.view.volume = percent;
+            shown.view.volume_from = from;
+        });
+    }
+
     fn handle(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Play(track) => {
@@ -638,12 +650,11 @@ impl Owner {
                 instance,
             } => self.seek(position_ms, instance),
             Command::Volume(percent) => {
-                self.block.set_volume(percent);
-                if self.active.is_none() {
-                    // Nothing is heard that could click.
-                    self.block.gain = self.block.wanted;
-                }
-                self.board.update(|shown| shown.view.volume = percent);
+                self.set_volume(percent, VolumeFrom::Choice);
+                Ok(())
+            }
+            Command::StartVolume(percent, from) => {
+                self.set_volume(percent, from);
                 Ok(())
             }
             Command::Repeat(repeat) => {
@@ -709,6 +720,7 @@ impl Owner {
                 instance,
                 seeks: shown.view.seeks,
                 volume: shown.view.volume,
+                volume_from: shown.view.volume_from,
                 modes: shown.view.modes,
                 clock_breaks: shown.view.clock_breaks,
                 queue,
@@ -990,11 +1002,12 @@ impl Owner {
         // From here on, a failure only leaves the length unknown.
         self.measured = self.instances;
         if let Ok(file) = source.track.file.try_clone() {
-            self.spawn_measurer(file, source.track.format, self.instances);
+            let origin = source.track.origin.clone();
+            self.spawn_measurer(file, source.track.format, origin, self.instances);
         }
     }
 
-    fn spawn_measurer(&self, file: File, format: Format, instance: u64) {
+    fn spawn_measurer(&self, file: File, format: Format, origin: Option<Origin>, instance: u64) {
         let measuring = Measuring {
             slot: Some(Arc::clone(&self.measurers)),
             wake: Arc::clone(&self.wake),
@@ -1015,7 +1028,10 @@ impl Owner {
                 if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
                     board.set_duration(instance, duration);
                 }
-                let tags = length::tags(&file, format);
+                let mut tags = length::tags(&file, format);
+                if let Some(origin) = origin {
+                    tags = origin.complete(tags);
+                }
                 if let Some(board) = board.upgrade() {
                     board.set_tags(instance, tags);
                 }
@@ -1348,6 +1364,7 @@ impl Owner {
                 last_skipped: shown.view.last_skipped.take(),
                 seeks: shown.view.seeks,
                 volume: shown.view.volume,
+                volume_from: shown.view.volume_from,
                 modes: shown.view.modes,
                 clock_breaks: shown.view.clock_breaks,
                 ..View::STOPPED

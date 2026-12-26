@@ -100,7 +100,7 @@ public final class RouterLinkTest {
             var reply = begun.get(PATIENCE_MS, TimeUnit.MILLISECONDS);
             assertEquals(RouterLink.Outcome.DONE, reply.outcome());
             assertEquals("view", reply.body().get("right"));
-            assertEquals("{\"type\":\"watchAck\",\"sequence\":0}", read());
+            acknowledged(0, read());
             return this;
         }
 
@@ -167,13 +167,15 @@ public final class RouterLinkTest {
 
     private static RouterLink.Outcome outcome(CompletableFuture<RouterLink.Reply> asked) throws Exception { return asked.get(PATIENCE_MS, TimeUnit.MILLISECONDS).outcome(); }
 
+    private static void acknowledged(int sequence, String raw) { assertTrue(raw, raw.matches("\\{\"type\":\"watchAck\",\"sequence\":" + sequence + ",\"sentMs\":[0-9]{1,6}}")); }
+
     @Test public void oneConfirmationForUpToFourMessages() throws Exception {
         var pair = new Pair().watching();
         pair.volumes(1, 4);
-        assertEquals("{\"type\":\"watchAck\",\"sequence\":4}", pair.read());
+        acknowledged(4, pair.read());
         long since = System.nanoTime();
         pair.volumes(5, 6);
-        assertEquals("{\"type\":\"watchAck\",\"sequence\":6}", pair.read());
+        acknowledged(6, pair.read());
         assertTrue("it waits for more", System.nanoTime() - since > TimeUnit.MILLISECONDS.toNanos(800));
         pair.expect("changed 2", "changed 3", "changed 4", "changed 5", "changed 6", "changed 7");
         pair.quiet();
@@ -186,6 +188,7 @@ public final class RouterLinkTest {
         var asked = pair.volume(40);
         var request = pair.asked("router.output");
         assertEquals(new WatchJson.Num("1"), request.get("seen"));
+        assertTrue("since the greeting", Long.parseLong(((WatchJson.Num) request.get("sentMs")).token()) < 60_000);
         assertEquals(Map.of("id", "o1", "percent", new WatchJson.Num("40")), request.get("body"));
         pair.answer(request, "{}");
         assertEquals(RouterLink.Outcome.DONE, outcome(asked));

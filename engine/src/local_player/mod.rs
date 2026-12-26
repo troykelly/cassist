@@ -3,26 +3,21 @@
 //!
 //! See `docs/local-player.md`. Output is not synchronised with any broadcast.
 
-mod audio;
-mod backup;
+pub(crate) mod audio;
+pub(crate) mod backup;
 mod capabilities;
-mod client;
-mod confine;
-mod confirm;
+pub(crate) mod client;
 #[cfg(test)]
 pub(crate) mod fixture;
-mod identity;
-mod lan;
 mod library;
-mod listener;
-mod owner;
 pub(crate) mod preparing;
-mod protocol;
+pub(crate) mod protocol;
 pub(crate) mod remote;
-mod server;
+pub(crate) mod server;
 mod source;
-mod volume;
+pub(crate) mod volume;
 
+use crate::guard::{announce, confine, confirm, identity, lan, listener, owner};
 use crate::speaker_stream::Address;
 use std::{
     borrow::Cow,
@@ -176,14 +171,16 @@ struct ServeOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LanOptions {
+pub(crate) struct LanOptions {
     /// Where the key, the certificate and the pairings are kept.
-    state: PathBuf,
-    listener: LanListener,
+    pub(crate) state: PathBuf,
+    pub(crate) listener: LanListener,
+    /// Tell the network that this player is here. A first step for tests.
+    pub(crate) announce: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum LanListener {
+pub(crate) enum LanListener {
     Address(SocketAddr),
     /// Already open, and passed by systemd. It decides the address.
     Systemd,
@@ -197,6 +194,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
     let mut speakers = None;
     let mut copies = None;
     let (mut state, mut lan_address, mut lan_listener) = (None, None, None);
+    let mut announce = false;
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
             Some("--library") => &mut library,
@@ -208,6 +206,10 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             Some("--state") => &mut state,
             Some("--lan-address") => &mut lan_address,
             Some("--lan-listener") => &mut lan_listener,
+            Some("--announce") if !announce => {
+                announce = true;
+                continue;
+            }
             _ => return Err(USAGE),
         };
         let value = args.next().ok_or(USAGE)?;
@@ -240,7 +242,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             sink,
             helpers: audio::Helpers::default(),
         },
-        lan: lan_options(state, lan_address, lan_listener)?,
+        lan: lan_options(state, lan_address, lan_listener, announce)?,
     })
 }
 
@@ -266,7 +268,11 @@ fn lan_options(
     state: Option<OsString>,
     address: Option<OsString>,
     listener: Option<OsString>,
+    announce: bool,
 ) -> Result<Option<LanOptions>, &'static str> {
+    if announce && address.is_none() {
+        return Err(announce::Refused::NeedsAddress.category());
+    }
     let listener = match (address, listener) {
         (None, None) if state.is_none() => return Ok(None),
         (None, None) => return Err("lan_listener_missing"),
@@ -280,20 +286,40 @@ fn lan_options(
     if !state.is_absolute() {
         return Err("state_directory_refused");
     }
-    Ok(Some(LanOptions { state, listener }))
+    if let (true, LanListener::Address(address)) = (announce, &listener) {
+        // The certificate and the announcement know one address.
+        if address.ip().is_unspecified() {
+            return Err(announce::Refused::NeedsAddress.category());
+        }
+        announce::check(address.ip()).map_err(announce::Refused::category)?;
+    }
+    Ok(Some(LanOptions {
+        state,
+        listener,
+        announce,
+    }))
 }
 
 fn lan_address(value: &OsStr) -> Result<SocketAddr, &'static str> {
-    let address = value
-        .to_str()
-        .and_then(|value| value.parse().ok())
-        .ok_or("lan_address_invalid")?;
+    let address = value.to_str().and_then(|value| value.parse().ok());
+    let address: SocketAddr = address.ok_or("lan_address_invalid")?;
+    if address.ip().is_unspecified() {
+        return listens_everywhere(address);
+    }
     private_address(address)
+}
+
+/// All addresses of this computer. The service then lets in only who is at home.
+pub(crate) fn listens_everywhere(address: SocketAddr) -> Result<SocketAddr, &'static str> {
+    match address.port() {
+        ..1024 => Err("lan_port_refused"),
+        _ => Ok(address),
+    }
 }
 
 /// One address that the LAN service can listen on, and that a certificate can
 /// name. It accepts the same ones, and refuses all others later.
-fn private_address(address: SocketAddr) -> Result<SocketAddr, &'static str> {
+pub(crate) fn private_address(address: SocketAddr) -> Result<SocketAddr, &'static str> {
     let private = match address.ip() {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         // A link-local one means nothing without the name of an interface.
@@ -320,7 +346,7 @@ impl Scratch {
     }
 
     /// As the runtime folder of a user is.
-    fn in_memory() -> Self {
+    pub(crate) fn in_memory() -> Self {
         Self::below(std::path::Path::new("/dev/shm"))
     }
 
@@ -410,12 +436,15 @@ mod tests {
             "127.0.0.1:8443",
             "[fd00::1]:8443",
             "[::1]:8443",
+            "[::]:8443",
+            "0.0.0.0:8443",
         ] {
             assert_eq!(
                 lan(&["--state", "/state", "--lan-address", address]),
                 Ok(Some(LanOptions {
                     state: "/state".into(),
                     listener: LanListener::Address(address.parse().unwrap()),
+                    announce: false,
                 })),
                 "{address}"
             );
@@ -425,6 +454,7 @@ mod tests {
             Ok(Some(LanOptions {
                 state: "/state".into(),
                 listener: LanListener::Systemd,
+                announce: false,
             }))
         );
         assert_eq!(
@@ -432,8 +462,42 @@ mod tests {
             Ok(Some(LanOptions {
                 state: "/state".into(),
                 listener: LanListener::None,
+                announce: false,
             }))
         );
+    }
+
+    /// A first step for tests: only with an own address, and only if it is the only one of
+    /// its card.
+    #[test]
+    fn announces_only_when_told_and_where_it_can() {
+        let with = |more: &[&str]| lan(&[&["--state", "/state", "--announce"], more].concat());
+        // Not an address of this computer: the player waits for it, as without this.
+        let away = ["--lan-address", "192.0.2.1:8443"];
+        assert_eq!(with(&away), Err("lan_address_not_private"));
+        let away = ["--lan-address", "10.254.253.252:8443"];
+        assert!(with(&away).unwrap().unwrap().announce);
+        for (more, category) in [
+            (&[][..], "announce_needs_lan_address"),
+            (&["--lan-listener", "systemd"], "announce_needs_lan_address"),
+            (&["--lan-listener", "none"], "announce_needs_lan_address"),
+            (
+                &["--lan-address", "127.0.0.1:8443"],
+                "announce_not_on_loopback",
+            ),
+            (&["--lan-address", "[fd00::1]:8443"], "announce_needs_ipv4"),
+            (
+                &["--lan-address", "[::]:8443"],
+                "announce_needs_lan_address",
+            ),
+            (
+                &["--lan-address", "0.0.0.0:8443"],
+                "announce_needs_lan_address",
+            ),
+            (&["--lan-address", "10.0.0.2:8443", "--announce"], USAGE),
+        ] {
+            assert_eq!(with(more), Err(category), "{more:?}");
+        }
     }
 
     #[test]
@@ -446,8 +510,8 @@ mod tests {
             ("192.168.001.20:8443", "lan_address_invalid"),
             ("player.invalid:8443", "lan_address_invalid"),
             ("fd00::1:8443", "lan_address_invalid"),
-            ("0.0.0.0:8443", "lan_address_not_private"),
-            ("[::]:8443", "lan_address_not_private"),
+            ("[::]:443", "lan_port_refused"),
+            ("0.0.0.0:0", "lan_port_refused"),
             ("192.0.2.1:8443", "lan_address_not_private"),
             ("224.0.0.1:8443", "lan_address_not_private"),
             ("255.255.255.255:8443", "lan_address_not_private"),

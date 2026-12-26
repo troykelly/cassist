@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.util import dt as dt_util
 
 from ._player_types import Snapshot
 from .entity import PlayerEntry
@@ -28,7 +27,6 @@ async def async_get_config_entry_diagnostics(
         "access": str(runtime.access),
         "status": status(runtime),
         "unconfirmed": runtime.unconfirmed,
-        "approval_days_left": (runtime.expires - dt_util.utcnow()).days,
         "player": _player(runtime.snapshot),
     }
 

@@ -229,6 +229,9 @@ fn a_socket_gets_only_its_stream_or_only_control() {
         let next = || socket.receive(&mut into).unwrap().map(|_| into[0]);
         std::iter::from_fn(next).collect::<Vec<_>>()
     };
+    // Both have the last one, so none is on its way any more, and `three` cannot hear it.
+    assert_eq!(hear(&one), [2, 0xfc]);
+    assert_eq!(hear(&two), [0xfa, 0xfc]);
     let both = Frames {
         destination: Some(GROUP),
         ..control
@@ -240,8 +243,8 @@ fn a_socket_gets_only_its_stream_or_only_control() {
         sender.send(&whole).unwrap();
     }
     assert_eq!(hear(&three), [0xfb]);
-    assert_eq!(hear(&one), [2, 0xfc, 2, 0xfb]);
-    assert_eq!(hear(&two), [0xfa, 0xfc, 0xfa, 0xfb]);
+    assert_eq!(hear(&one), [2, 0xfb]);
+    assert_eq!(hear(&two), [0xfa, 0xfb]);
     // The check tells them apart too.
     let interface = one.interface();
     let copy = || one.as_fd().try_clone_to_owned().unwrap();
@@ -340,14 +343,14 @@ fn the_shortest_time_limit_ends() {
     let socket = Socket::open("raw-b", 0x88bd).unwrap();
     // Would wait for ever.
     socket.set_timeout(Duration::ZERO).unwrap();
-    assert_eq!(socket.receive_now(&mut [0; 100]).unwrap(), None);
+    assert_eq!(socket.receive_now(&mut [0; 100]).unwrap(), Next::Nothing);
     socket.set_timeout(Duration::from_nanos(1)).unwrap();
     assert_eq!(socket.receive(&mut [0; 100]).unwrap(), None);
 }
 
 #[test]
 #[ignore = "needs a network namespace with raw-a and raw-b"]
-fn a_lost_frame_does_not_hide_the_ones_behind_it() {
+fn each_call_takes_one_frame_and_tells_a_lost_one() {
     let sender = Socket::open("raw-a", 0x88be).unwrap();
     let receiver = Socket::open("raw-b", 0x88be).unwrap();
     for (length, first) in [(200, 1), (50, 2), (200, 3), (200, 4), (50, 5)] {
@@ -356,8 +359,14 @@ fn a_lost_frame_does_not_hide_the_ones_behind_it() {
     }
     std::thread::sleep(Duration::from_millis(50));
     let mut into = [0; 100];
-    let next = || receiver.receive_now(&mut into).unwrap().map(|_| into[0]);
-    assert_eq!(std::iter::from_fn(next).collect::<Vec<_>>(), [2, 5]);
+    let mut next = || match receiver.receive_now(&mut into).unwrap() {
+        Next::Frame(frame) => Some((frame.length, into[0])),
+        Next::Lost => Some((0, 0)),
+        Next::Nothing => None,
+    };
+    let lost = Some((0, 0));
+    let expected = [lost, Some((50, 2)), lost, lost, Some((50, 5)), None, None];
+    assert_eq!(expected.map(|_| next()), expected);
 }
 
 /// Opens a socket with its right, hands it over standard input, and ends.
@@ -390,4 +399,36 @@ fn a_socket_outlives_the_process_that_opened_it() {
         from.send(&whole).unwrap();
         assert_eq!(to.receive(&mut into).unwrap().unwrap().length, 50);
     }
+}
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn what_nobody_reads_is_kept_or_counted() {
+    let sender = Socket::open("raw-a", 0x88f8).unwrap();
+    let receiver = Socket::open("raw-b", 0x88f8).unwrap();
+    let whole = frame(receiver.mac(), sender.mac(), &[0x88, 0xf8], &[1; 216]);
+    let mut into = [0; 216];
+    // Few frames: another test hears all that is on these interfaces, and keeps only 240.
+    let mut fill = |frames: u32| {
+        for _ in 0..frames {
+            sender.send(&whole).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut kept = 0;
+        while receiver.receive_now(&mut into).unwrap() != Next::Nothing {
+            kept += 1;
+        }
+        (kept, receiver.dropped().unwrap())
+    };
+    let small = receiver.set_room(10).unwrap();
+    assert!((10..30).contains(&small), "{small}");
+    let (kept, dropped) = fill(40);
+    assert!(kept as usize >= small, "{kept}");
+    assert!(dropped > 0);
+    assert_eq!((kept + dropped, receiver.dropped().unwrap()), (40, 0));
+    assert!(receiver.set_room(100).unwrap() >= 100);
+    assert_eq!(fill(40), (40, 0));
+    // More than the kernel allows is no error, but the answer says what there is.
+    let most = receiver.set_room(usize::MAX).unwrap();
+    assert!((100..usize::MAX).contains(&most), "{most}");
 }

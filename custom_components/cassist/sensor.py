@@ -1,4 +1,4 @@
-"""Status and the end of the approval. Both stay available without the player."""
+"""Status. It stays available without the player."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.util import dt as dt_util
 
 from ._player_types import PlayerState
 from .entity import CassistEntity, PlayerEntry
@@ -50,7 +49,6 @@ STATUSES = [
     "failed_unexpected",
 ]
 _ENDED = {
-    Access.EXPIRED: "pair_again",
     Access.REMOVED: "pair_again",
     Access.NOT_CONFIRMED: "not_confirmed",
     Access.UPDATE_NEEDED: "update_needed",
@@ -92,8 +90,8 @@ async def async_setup_entry(
     entry: PlayerEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Add both sensors."""
-    async_add_entities([StatusSensor(entry), ApprovalSensor(entry)])
+    """Add the sensor."""
+    async_add_entities([StatusSensor(entry)])
 
 
 class StatusSensor(CassistEntity, SensorEntity):
@@ -108,18 +106,4 @@ class StatusSensor(CassistEntity, SensorEntity):
 
     def _read(self) -> Hashable:
         self._attr_native_value = status(self._runtime)
-        return self._attr_native_value
-
-
-class ApprovalSensor(CassistEntity, SensorEntity):
-    """The day the approval ends. For a time, Home Assistant shows only "Next month"."""
-
-    _attr_device_class = SensorDeviceClass.DATE
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, entry: PlayerEntry) -> None:
-        super().__init__(entry, "approval_ends")
-
-    def _read(self) -> Hashable:
-        self._attr_native_value = dt_util.as_local(self._runtime.expires).date()
         return self._attr_native_value

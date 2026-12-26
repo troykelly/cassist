@@ -36,12 +36,15 @@ def main():
         raise SystemExit("expected private HA scratch")
     wheel = scratch / FILENAME
     # No redirects, index, generic artifact selection, build, or install.
-    with wheel.open("xb") as output:
-        subprocess.run([
-            "/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--proto", "=https",
-            "--max-time", "30", "--max-filesize", str(SIZE),
-            f"https://wheels.home-assistant.io/musllinux-index/{FILENAME}",
-        ], stdout=output, check=True)
+    if wheel.exists():
+        raise SystemExit("expected fresh HA scratch")
+    # Tried again after a short outage. With --output, curl then begins the file anew.
+    subprocess.run([
+        "/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--proto", "=https",
+        "--max-time", "30", "--max-filesize", str(SIZE),
+        "--retry", "5", "--retry-all-errors", "--retry-max-time", "90", "--output", str(wheel),
+        f"https://wheels.home-assistant.io/musllinux-index/{FILENAME}",
+    ], check=True)
     verify(wheel)
     print(wheel.as_uri())
 

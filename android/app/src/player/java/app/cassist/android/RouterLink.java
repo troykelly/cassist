@@ -147,6 +147,9 @@ final class RouterLink implements RouterConnection {
         final CompletableFuture<Reply> result = new CompletableFuture<>();
         long due;
         ScheduledFuture<?> timer;
+        /** Its requestId, and whether it is only the question about another one. */
+        Object about;
+        boolean free;
         Request(boolean watch) { this.watch = watch; }
         void end(Outcome outcome) { result.complete(new Reply(outcome, null, null)); }
     }
@@ -157,6 +160,7 @@ final class RouterLink implements RouterConnection {
     private final Events events;
     private final Executor lane;
     private final LongSupplier nanos;
+    private final long greeted;
     private final ExecutorService writer = Executors.newSingleThreadExecutor(thread("Cassist router writer"));
     /** The reading thread waits until the lane has handled a message, so that a flood cannot pile up. */
     private final Semaphore handled = new Semaphore(0);
@@ -182,7 +186,10 @@ final class RouterLink implements RouterConnection {
         this.events = events;
         this.lane = lane;
         this.nanos = nanos;
+        greeted = nanos.getAsLong();
     }
+
+    private long sentMs() { return TimeUnit.NANOSECONDS.toMillis(nanos.getAsLong() - greeted); }
 
     /** A new one after each start of the engine. */
     @Override public String instance() { return instance; }
@@ -203,9 +210,15 @@ final class RouterLink implements RouterConnection {
      */
     @Override public CompletableFuture<Reply> ask(String operation, Map<String, Object> body) {
         boolean stop = operation.equals("transport") && "stop".equals(body.get("action"));
-        if (!over && (requests.size() >= (stop ? PLACES + 1 : PLACES) || !stop && busy()))
+        // The question about a request that is still open takes no place; the caller asks once at a time.
+        boolean free = body.containsKey("ask") && requests.values().stream().anyMatch(one -> one.about != null && one.about.equals(body.get("requestId")));
+        long taken = requests.values().stream().filter(one -> !one.free).count();
+        if (!over && (!free && taken >= (stop ? PLACES + 1 : PLACES) || !stop && busy()))
             return CompletableFuture.completedFuture(new Reply(Outcome.REFUSED, null, new RouterWire.Refusal("rate_limited", -1, null, null, 1000)));
-        return start(operation, body, new Request(false));
+        var request = new Request(false);
+        request.free = free;
+        request.about = body.get("requestId");
+        return start(operation, body, request);
     }
 
     /** For good. Completes when the engine has ended the connection too, or after 2 seconds. */
@@ -230,7 +243,7 @@ final class RouterLink implements RouterConnection {
         long id = nextId;
         // A request confirms what was read of the watch, so no message of its own is needed for that.
         long read = watching == Watching.LIVE ? seen.take() : -1;
-        String text = over || id > LAST_ID ? null : RouterWire.request(id, operation, RouterWire.REQUEST_MS, read, body);
+        String text = over || id > LAST_ID ? null : RouterWire.request(id, operation, RouterWire.REQUEST_MS, sentMs(), read, body);
         if (text == null || !send(text)) {
             if (read >= 0) confirm(read);
             request.end(Outcome.NOT_SENT);
@@ -259,7 +272,7 @@ final class RouterLink implements RouterConnection {
     }
 
     private void confirm(long read) {
-        if (send(RouterWire.ack(read))) confirmed = read;
+        if (send(RouterWire.ack(read, sentMs()))) confirmed = read;
     }
 
     /** At once after 4 messages, otherwise a second after the first that is not confirmed. */

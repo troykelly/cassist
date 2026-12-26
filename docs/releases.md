@@ -26,7 +26,7 @@ commit of the record. Earlier, the tag had to be at the tip of `main`. That woul
 stopped every merge from the build until the owner's answer, and any merge in between
 would have voided his approval. The source commit must be on `main`, have its own green
 checks there, and contain every earlier release. [`release/authority`](../release/authority/README.md)
-checks this. [`release/flow`](../release/flow/README.md#two-test-jobs) also demands that two
+checks this. [`release/flow`](../release/flow/README.md#three-test-jobs) also demands that three
 test jobs with the real player ran on exactly this commit, with no test skipped. A job
 that did not run counts as failed.
 

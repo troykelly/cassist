@@ -1,23 +1,18 @@
-"""Status, the end of approval, and what diagnostics may contain."""
+"""Status, and what diagnostics may contain."""
 
 import json
 import unittest
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 from homeassistant.const import EntityCategory
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.json import ExtendedJSONEncoder
-from homeassistant.util import dt as dt_util
 
 from custom_components.cassist._player_types import PlayerState
 from custom_components.cassist.diagnostics import async_get_config_entry_diagnostics
-from custom_components.cassist.runtime import LAST_DATE
 from custom_components.cassist.sensor import STATUSES
 from custom_components.cassist.tests.player_fixture import (
-    APPROVAL,
     INSTANCE,
     SKIPPED_TITLE,
     SKIPS,
@@ -39,8 +34,7 @@ class SensorTest(PlayerCase):
         worst = {"control_allowed": False, "skipped": SKIPS}
         failed = snapshot(PlayerState.FAILED, error="output_unavailable", **worst)
         for changes, expected in (
-            ({"access": Access.EXPIRED, "snapshot": None, "unconfirmed": True}, "pair_again"),
-            ({"access": Access.REMOVED}, "pair_again"),
+            ({"access": Access.REMOVED, "snapshot": None, "unconfirmed": True}, "pair_again"),
             ({"access": Access.NOT_CONFIRMED}, "not_confirmed"),
             ({"access": Access.UPDATE_NEEDED}, "update_needed"),
             ({"access": Access.NO_ANSWER}, "no_answer"),
@@ -78,11 +72,10 @@ class SensorTest(PlayerCase):
         self.runtime.publish(access=Access.WAITING)  # the snapshot is still there
         self.assertEqual(self.state(STATUS).state, "reconnecting")
 
-    async def test_both_are_diagnostic(self):
+    async def test_it_is_diagnostic(self):
         await self.add_sensors()
         registry = er.async_get(self.hass)
-        for entity_id in (STATUS, APPROVAL):
-            self.assertIs(registry.async_get(entity_id).entity_category, EntityCategory.DIAGNOSTIC)
+        self.assertIs(registry.async_get(STATUS).entity_category, EntityCategory.DIAGNOSTIC)
 
     async def test_status_options_and_icons_match_the_texts(self):
         strings = json.loads((HERE / "strings.json").read_text(encoding="utf-8"))
@@ -91,34 +84,24 @@ class SensorTest(PlayerCase):
         self.assertEqual(STATUSES, list(states))
         self.assertLessEqual(set(icons["entity"]["sensor"]["status"]["state"]), set(states))
 
-    async def test_approval_stays_without_the_player(self):
+    async def test_it_stays_without_the_player(self):
         self.runtime.publish(access=Access.WAITING, snapshot=None)
         await self.add_sensors()
-        self.assertEqual(self.state(APPROVAL).state, "2027-01-21")
         self.assertEqual(self.state(STATUS).state, "reconnecting")
-
-    async def test_the_day_is_that_of_home_assistant(self):
-        self.enterContext(patch.object(dt_util, "DEFAULT_TIME_ZONE", dt_util.get_time_zone("Pacific/Kiritimati")))
-        self.runtime.expires = datetime(2027, 1, 21, 12, tzinfo=UTC)
-        await self.add_sensors()
-        self.assertEqual(self.state(APPROVAL).state, "2027-01-22")
-        self.runtime.publish(expires=datetime.fromtimestamp(LAST_DATE, UTC))
-        self.assertEqual(self.state(APPROVAL).state[:4], "9999")
 
     async def test_only_changes_are_written(self):
         await self.add_sensors()
-        before = self.state(STATUS).last_reported, self.state(APPROVAL).last_reported
+        before = self.state(STATUS).last_reported
         self.runtime.publish(snapshot=snapshot(PlayerState.PAUSED))
-        after = self.state(STATUS).last_reported, self.state(APPROVAL).last_reported
+        after = self.state(STATUS).last_reported
         self.assertEqual(before, after)
 
     async def test_diagnostics_hold_only_allowed_values(self):
-        self.runtime.expires = dt_util.utcnow() + timedelta(days=9, hours=1)
         self.runtime.snapshot = snapshot(PlayerState.FAILED, error="library_io", skipped=SKIPS)
         data = await async_get_config_entry_diagnostics(self.hass, self.entry)
         self.assertEqual(data, {
             "loaded": True, "access": "live", "status": "failed_storage",
-            "unconfirmed": False, "approval_days_left": 9,
+            "unconfirmed": False,
             "player": {
                 "state": "failed", "control_allowed": True, "volume": None, "repeat": None, "shuffle": None,
                 "failure": "failed_storage",

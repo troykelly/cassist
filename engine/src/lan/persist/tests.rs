@@ -153,6 +153,20 @@ const FAULTS: [Fault; 6] = [
 /// Splits every file here into several reads and writes.
 const SHORT: usize = 300;
 const GOLDEN: &str = concat!(
+    r#"{"version":3,"checksum":"2197ba10ae48c26c3c27201bfc020f3b"#,
+    r#"8d19d8927a4da48405436a0816be5850","#,
+    r#""body":{"origin":"https://engine.example:8443","#,
+    r#""pin":"0707070707070707070707070707070707070707070707070707070707070707","#,
+    r#""wallHighWater":10,"nextNumber":100,"everPaired":true,"records":["#,
+    r#"{"number":2,"name":"Kitchen","#,
+    r#""controllerId":"AQEBAQEBAQEBAQEBAQEBAQ","grantId":"ZWVlZWVlZWVlZWVlZWVlZQ","#,
+    r#""tokenDigest":"ababababababababababababababababababababababababababababababab01","#,
+    r#""right":"control","outputs":"all","browserAt":null,"claims":"home_assistant","#,
+    r#""codeFrom":"engine","used":true,"movedAt":null,"pairedAt":501,"expiresAt":1001}]}}"#,
+    "\n"
+);
+/// A complete file of version 2. Only our own trials ever wrote one.
+const VERSION_2: &str = concat!(
     r#"{"version":2,"checksum":"c4c3f93be8336529c0c01eed2019dab9"#,
     r#"288b143f7aa6ffcc7ea483a72ecd1269","#,
     r#""body":{"origin":"https://engine.example:8443","#,
@@ -264,7 +278,23 @@ fn record(number: u8) -> Record {
         controller_id: URL_SAFE_NO_PAD.encode([number; 16]),
         grant_id: URL_SAFE_NO_PAD.encode([number + 100; 16]),
         token_digest,
-        control: number % 2 == 1,
+        right: [Permission::Setup, Permission::Control, Permission::Read][usize::from(number % 3)],
+        made_for: MadeFor {
+            kind: if number % 2 == 1 {
+                Kind::Client
+            } else {
+                let at = "https://192.0.2.1:8443".to_owned();
+                Kind::Browser { at }
+            },
+            code_from: match number % 4 {
+                1 => CodeFrom::Engine,
+                2 => CodeFrom::HomeAssistant,
+                // Nobody has this ID, as after a removal.
+                _ => CodeFrom::Client(ControllerId([200; 16])),
+            },
+        },
+        claims: [Some(Claim::Other), Some(Claim::HomeAssistant), None][usize::from(number % 3)],
+        used: number % 2 == 1,
         paired_at: 500 + u64::from(number),
         expires_at: 1_000 + u64::from(number),
     }
@@ -276,6 +306,7 @@ fn content(numbers: &[u8], wall_high_water: u64) -> Loaded {
         records: numbers.iter().copied().map(record).collect(),
         wall_high_water,
         next_number: if wall_high_water == 0 { 1 } else { NEXT },
+        ever_paired: !numbers.is_empty(),
         moved: false,
     }
 }
@@ -289,6 +320,7 @@ fn save(store: &mut Store, content: &Loaded) -> Result<(), Error> {
         &content.records,
         content.wall_high_water,
         content.next_number,
+        content.ever_paired,
     )
 }
 
@@ -333,7 +365,7 @@ fn round_trip_keeps_every_field_and_the_file_is_private() {
 #[test]
 fn the_format_is_fixed() {
     assert_eq!(decoded(GOLDEN.as_bytes()), Ok(old()));
-    let bytes = encode(&identity(), &old().records, 10, NEXT).unwrap();
+    let bytes = encode(&identity(), &old().records, 10, NEXT, true).unwrap();
     assert_eq!(std::str::from_utf8(&bytes).unwrap(), GOLDEN);
     assert_eq!(sealed(golden_body()), GOLDEN.as_bytes());
 }
@@ -349,13 +381,21 @@ fn the_largest_content_fits_without_growing_a_buffer() {
             number: u32::MAX - 1 - u32::try_from(number).unwrap(),
             // JSON escapes each of these.
             name: "\"".repeat(MAX_NAME),
-            control: false,
+            right: Permission::Control,
+            made_for: MadeFor {
+                kind: Kind::Browser {
+                    at: format!("https://{}", "o".repeat(MAX_ORIGIN - 8)),
+                },
+                code_from: CodeFrom::Client(ControllerId([255; 16])),
+            },
+            claims: Some(Claim::HomeAssistant),
+            used: false,
             paired_at: MAX_WIRE_INTEGER - 1,
             expires_at: MAX_WIRE_INTEGER,
             ..record(u8::try_from(number).unwrap())
         })
         .collect();
-    let bytes = encode(&identity, &records, MAX_WIRE_INTEGER, u32::MAX).unwrap();
+    let bytes = encode(&identity, &records, MAX_WIRE_INTEGER, u32::MAX, true).unwrap();
     assert!(bytes.len() <= ENCODED_CAPACITY);
     assert_eq!(decode(&bytes, &identity).unwrap().records, records);
 }
@@ -619,7 +659,7 @@ fn opening_does_not_settle_what_an_earlier_store_left_unknown() {
         assert_eq!(loaded, content(&[2], 10));
         assert_eq!(fail_at(&mut store, Step::CreateTemporary, &[3]), unknown);
         assert_eq!(
-            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT),
+            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false),
             failed(Cause::Invalid, Durable::Unknown)
         );
         save(&mut store, &loaded).unwrap();
@@ -636,14 +676,17 @@ fn a_reset_empties_any_file_that_is_ours() {
         pin: [8; 32],
         ..identity()
     };
-    let foreign = encode(&other, &old().records, 10, NEXT).unwrap().to_vec();
+    let foreign = encode(&other, &old().records, 10, NEXT, true)
+        .unwrap()
+        .to_vec();
     for (name, bytes) in [
         ("missing", None),
         ("intact", Some(GOLDEN.as_bytes().to_vec())),
         ("damaged", Some(b"{".to_vec())),
         ("oversized", Some(vec![b' '; MAX_FILE + 1])),
         ("version 1", Some(VERSION_1.as_bytes().to_vec())),
-        ("later version", Some(br#"{"version":3}"#.to_vec())),
+        ("version 2", Some(VERSION_2.as_bytes().to_vec())),
+        ("later version", Some(br#"{"version":4}"#.to_vec())),
         ("other identity", Some(foreign)),
     ] {
         let directory = Directory::new();
@@ -655,7 +698,7 @@ fn a_reset_empties_any_file_that_is_ours() {
         assert_eq!(directory.open().unwrap_err(), Error::InUse, "{name}");
         assert_eq!(directory.names(), [FILE], "{name}");
         assert_eq!(
-            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT),
+            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false),
             failed(Cause::Invalid, Durable::Old),
             "{name}"
         );
@@ -752,7 +795,7 @@ fn any_truncation_or_flipped_bit_is_an_error() {
     for length in 0..good.len() {
         assert_eq!(decoded(&good[..length]), Err(Error::Damaged), "{length}");
     }
-    let version = GOLDEN.find('2').unwrap();
+    let version = GOLDEN.find('3').unwrap();
     for index in 0..good.len() {
         for bit in 0..8 {
             let mut bytes = good.to_vec();
@@ -811,12 +854,12 @@ fn a_refused_file_is_reported_and_left_alone() {
         ),
         (
             "unknown record field",
-            body(r#""control":"#, r#""extra":1,"control":"#),
+            body(r#""right":"#, r#""extra":1,"right":"#),
             Error::Damaged,
         ),
         (
             "duplicate version",
-            text(r#""version":2"#, r#""version":2,"version":2"#),
+            text(r#""version":3"#, r#""version":3,"version":3"#),
             Error::Damaged,
         ),
         (
@@ -829,7 +872,85 @@ fn a_refused_file_is_reported_and_left_alone() {
         ),
         (
             "duplicate record field",
-            body(r#""control":true"#, r#""control":true,"control":true"#),
+            body(r#""used":true"#, r#""used":true,"used":true"#),
+            Error::Damaged,
+        ),
+        // A right that this version does not know is never taken for another one.
+        (
+            "a pairing where nobody was ever paired",
+            body(r#""everPaired":true"#, r#""everPaired":false"#),
+            Error::Damaged,
+        ),
+        (
+            "nothing about whether anybody was paired",
+            body(r#""everPaired":true,"#, ""),
+            Error::Damaged,
+        ),
+        (
+            "unknown right",
+            body(r#""right":"control""#, r#""right":"owner""#),
+            Error::Damaged,
+        ),
+        (
+            "no right",
+            body(r#""right":"control","#, ""),
+            Error::Damaged,
+        ),
+        (
+            "unknown outputs",
+            body(r#""outputs":"all""#, r#""outputs":[]"#),
+            Error::Damaged,
+        ),
+        (
+            "unknown claim",
+            body(r#""claims":"home_assistant""#, r#""claims":"fridge""#),
+            Error::Damaged,
+        ),
+        (
+            "unknown maker of a code",
+            body(r#""codeFrom":"engine""#, r#""codeFrom":"2""#),
+            Error::Damaged,
+        ),
+        (
+            "nothing about a browser",
+            body(r#""browserAt":null,"#, ""),
+            Error::Damaged,
+        ),
+        (
+            "nothing about claims",
+            body(r#""claims":"home_assistant","#, ""),
+            Error::Damaged,
+        ),
+        (
+            "a move, which this version does not know",
+            body(r#""movedAt":null"#, r#""movedAt":600"#),
+            Error::Damaged,
+        ),
+        (
+            "nothing about a move",
+            body(r#""movedAt":null,"#, ""),
+            Error::Damaged,
+        ),
+        (
+            "somebody was paired, but no number was given out",
+            sealed(
+                &golden_body()
+                    .replace(entry, "")
+                    .replace(r#""nextNumber":100"#, r#""nextNumber":1"#),
+            ),
+            Error::Damaged,
+        ),
+        (
+            "browser at no address",
+            body(r#""browserAt":null"#, r#""browserAt":"""#),
+            Error::Damaged,
+        ),
+        (
+            "browser without TLS",
+            body(
+                r#""browserAt":null"#,
+                r#""browserAt":"http://192.0.2.1:8443""#,
+            ),
             Error::Damaged,
         ),
         (
@@ -919,8 +1040,13 @@ fn a_refused_file_is_reported_and_left_alone() {
             Error::UnsupportedVersion,
         ),
         (
+            "version 2",
+            VERSION_2.as_bytes().to_vec(),
+            Error::UnsupportedVersion,
+        ),
+        (
             "next version",
-            text(r#""version":2"#, r#""version":3"#),
+            text(r#""version":3"#, r#""version":4"#),
             Error::UnsupportedVersion,
         ),
         (
@@ -1104,7 +1230,7 @@ fn a_second_opener_is_told_that_the_store_is_in_use() {
 fn the_wall_high_water_never_decreases() {
     let directory = Directory::seeded();
     let (mut store, _) = directory.open().unwrap();
-    store.save(&[], 5, NEXT).unwrap();
+    store.save(&[], 5, NEXT, false).unwrap();
     drop(store);
     let (mut store, loaded) = directory.open().unwrap();
     assert_eq!(loaded, content(&[], 10));
@@ -1112,10 +1238,10 @@ fn the_wall_high_water_never_decreases() {
     // A time seen by a failed save counts. One that was refused does not.
     let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
     fault::start(Some(plan), usize::MAX);
-    assert!(store.save(&[], 50, NEXT).is_err());
+    assert!(store.save(&[], 50, NEXT, false).is_err());
     fault::finish();
-    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, NEXT).is_err());
-    store.save(&[], 20, NEXT).unwrap();
+    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false).is_err());
+    store.save(&[], 20, NEXT, false).unwrap();
     drop(store);
     assert_eq!(directory.loaded(), content(&[], 50));
 }
@@ -1128,10 +1254,10 @@ fn the_next_number_never_decreases() {
     // One seen by a failed save counts. One that was refused does not.
     let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
     fault::start(Some(plan), usize::MAX);
-    assert!(store.save(&[], 5, 7).is_err());
+    assert!(store.save(&[], 5, 7, false).is_err());
     fault::finish();
-    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, 50).is_err());
-    store.save(&[], 5, 3).unwrap();
+    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, 50, false).is_err());
+    store.save(&[], 5, 3, false).unwrap();
     drop(store);
     assert_eq!(directory.loaded().next_number, 7);
 
@@ -1159,7 +1285,7 @@ fn every_valid_name_can_be_loaded_again() {
             ..record(number)
         })
         .collect();
-    store.save(&records, 20, NEXT).unwrap();
+    store.save(&records, 20, NEXT, true).unwrap();
     drop(store);
     assert_eq!(directory.loaded().records, records);
 }
@@ -1173,12 +1299,13 @@ fn content_that_could_not_be_loaded_is_not_saved() {
         .map(|number| record(u8::try_from(number).unwrap()))
         .collect();
     assert_eq!(
-        store.save(&many, 20, NEXT),
+        store.save(&many, 20, NEXT, true),
         failed(Cause::TooLarge, Durable::Old)
     );
 
     type Change = fn(&mut Record);
-    let changes: [Change; 15] = [
+    let changes: [Change; 16] = [
+        |r| r.made_for.kind = Kind::Browser { at: String::new() },
         |r| r.number = 0,
         |r| r.number = NEXT,
         |r| r.number = record(1).number,
@@ -1199,7 +1326,7 @@ fn content_that_could_not_be_loaded_is_not_saved() {
         let mut records = [record(1), record(2)];
         change(&mut records[1]);
         assert_eq!(
-            store.save(&records, 20, NEXT),
+            store.save(&records, 20, NEXT, true),
             failed(Cause::Invalid, Durable::Old),
             "{index}"
         );

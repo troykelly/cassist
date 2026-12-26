@@ -19,7 +19,7 @@ before starting the next effect. `Lease` has no transferable authority.
 
 | Phase | Permitted route effect |
 | --- | --- |
-| PROBE (local) | Credential-free, LAN-bound probe of the paired authority; exact provisioned origin, valid TLS SAN and SPKI pin. Discovery is only a hint. |
+| PROBE (local) | Credential-free, LAN-bound probe of the paired authority; exact provisioned origin (or the address being tried or followed under the v1 rule for a new address), valid TLS SAN and SPKI pin. Discovery is only a hint. |
 | CONNECT | Upgrade the verified local transport, or the separately authorized remote WSS transport. Authenticate with its own credential only. |
 | SNAPSHOT | Authenticate engine identity/instance and read a fresh authorized snapshot; never reuse previous-route evidence. |
 | READY | Permit new route-local reads and eligible writes, independently checked against live ACLs. |
@@ -38,7 +38,9 @@ transport absence AND the network is positively classified off-network.
 Inconclusive, timeout, untrusted discovery, DNS/identity/protocol failures,
 permission denial and ACL rejection must not be treated as absence. Map
 authentication, trust and scope rejection to DENIED or REVOKED; terminal local
-blocking requires trusted repair, not a timer or network change. Scope-specific
+blocking requires trusted repair, not a timer or network change. Following a
+new address under the v1 rule is an exception: a wrong certificate or pin does
+not block it. Scope-specific
 ACL rejection can remain a route-local operation error; never retry via cloud.
 
 When remote is READY, `State.localReprobe()` can identify one separate,

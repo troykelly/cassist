@@ -11,6 +11,10 @@ both reviews at different commits: see [review points](#review-points). The revi
 in fresh contexts but came from the same vendor as the author. This was **not** a
 cross-vendor review.
 
+**Changed since, 24 December 2026:** a pairing stays valid while it is used. So there is
+no reminder and no end date any more, and one text after access has ended, whatever
+the reason. Boards 03A, 03D and the entity "Approval ends" show the old plan.
+
 Still to be checked in a real Home Assistant: how the screens really look, a screen
 reader, and the texts [without a board](#texts-without-a-board) at phone width.
 `config.abort.no_player_again` and `issues.pairing_uncertain_again` have been reviewed for

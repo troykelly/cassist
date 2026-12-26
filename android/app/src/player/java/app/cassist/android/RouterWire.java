@@ -45,15 +45,16 @@ final class RouterWire {
     /**
      * Null if it is too long to be sent.
      *
+     * @param sentMs since the greeting, by a clock that also counts sleep: so the engine notices what was stuck on its way
      * @param seen the last sequence of the watch that was read, which this confirms too, or -1
      */
-    static String request(long id, String operation, long leftMs, long seen, Map<String, Object> body) {
+    static String request(long id, String operation, long leftMs, long sentMs, long seen, Map<String, Object> body) {
         String text = "{\"type\":\"request\",\"id\":" + id + ",\"op\":\"router." + operation + "\",\"timeoutMs\":"
-                + Math.min(REQUEST_MS, Math.max(1, leftMs)) + (seen < 0 ? "" : ",\"seen\":" + seen) + ",\"body\":" + json(body) + "}";
+                + Math.min(REQUEST_MS, Math.max(1, leftMs)) + (sentMs < 0 ? "" : ",\"sentMs\":" + sentMs) + (seen < 0 ? "" : ",\"seen\":" + seen) + ",\"body\":" + json(body) + "}";
         return size(text) > REQUEST_LIMIT ? null : text;
     }
 
-    static String ack(long sequence) { return "{\"type\":\"watchAck\",\"sequence\":" + sequence + "}"; }
+    static String ack(long sequence, long sentMs) { return "{\"type\":\"watchAck\",\"sequence\":" + sequence + ",\"sentMs\":" + sentMs + "}"; }
 
     static String json(Object value) {
         var out = new StringBuilder();

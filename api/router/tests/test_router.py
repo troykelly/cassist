@@ -11,6 +11,8 @@ ROOT = Path(__file__).parents[1]
 DOC = json.loads((ROOT / 'operations.json').read_text())
 EXAMPLES = json.loads((ROOT / 'examples.json').read_text())
 LISTS = ('inputs', 'buses', 'outputs', 'groups', 'routes')
+LINES = {'line_kinds': 'lines/kinds', 'lines': 'lines', 'offers': 'offers', 'leave_offer': 'offers/leave', 'add_line': 'lines/add', 'change_line': 'lines/change', 'remove_line': 'lines/remove',
+         'folders': 'folders', 'look_in_folder': 'folders/look', 'add_folder': 'folders/add', 'change_folder': 'folders/change', 'remove_folder': 'folders/remove'}
 
 
 def schema(part, value):
@@ -64,7 +66,12 @@ def rules(value, page=False):
 class Router(unittest.TestCase):
     def parts(self):
         for operation, sides in EXAMPLES.items():
-            if operation == 'sequences':
+            if operation in ('sequences', 'repeats'):
+                continue
+            if operation == 'browser':
+                for name, parts in sides.items():
+                    for side, cases in parts.items():
+                        yield f'browser.{name}', side, DOC['browser'][name][side], cases
                 continue
             for side, cases in sides.items():
                 yield operation, side, self.part(operation, side), cases
@@ -82,7 +89,8 @@ class Router(unittest.TestCase):
     def test_the_description_itself(self):
         for _, _, part, _ in self.parts():
             Draft202012Validator.check_schema({'defs': DOC['defs'], **part})
-        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'sequences'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'browser', 'sequences', 'repeats'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['browser']), set(EXAMPLES['browser']))
 
     def test_every_example(self):
         for operation, side, part, cases in self.parts():
@@ -112,14 +120,14 @@ class Router(unittest.TestCase):
         self.assertEqual(DOC['words']['can.input'], DOC['operations']['transport']['request']['properties']['action']['enum'])
 
     def test_each_operation_names_its_errors(self):
-        self.assertEqual({code for one in DOC['operations'].values() for code in one['errors']}, set(DOC['errors']))
+        self.assertEqual({code for part in ('operations', 'browser') for one in DOC[part].values() for code in one['errors']}, set(DOC['errors']))
 
     def test_a_tool_can_do_without_the_rules_between_fields(self):
         """AI agents get no such rules, so each of these fields must say it in words."""
         for change in DOC['defs']['change']['oneOf']:
             self.assertTrue(change['title'] and change['description'])
-        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'trackInstance', 'mode', 'on'), 'output': ('percent', 'correctionMs'),
-                             'apply': ('expect', 'check', 'ask')}.items():
+        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'byMs', 'placeMs', 'back', 'trackInstance', 'steps', 'item', 'afterMs', 'mode', 'on', 'ask', 'ageMs', 'byHand'),
+                             'output': ('percent', 'correctionMs'), 'apply': ('expect', 'check', 'ask', 'ageMs', 'byHand')}.items():
             for field in fields:
                 self.assertIn('description', DOC['operations'][name]['request']['properties'][field], field)
 
@@ -130,8 +138,8 @@ class Router(unittest.TestCase):
         self.assertLess(len(json.dumps(group)), 15 * 1024)
 
     def test_who_may_do_what(self):
-        rights = {'view': {'state', 'changes', 'watch', 'browse', 'details', 'log', 'leave'}, 'control': {'apply', 'transport', 'output'},
-                  'setup': {'addresses', 'allow_address', 'remove_address', 'pairings', 'remove_pairing', 'make_code', 'cancel_code', 'notices', 'confirm_notice', 'networks', 'add_network', 'remove_network',
+        rights = {'view': {'state', 'changes', 'watch', 'browse', 'search', 'queue', 'details', 'log', 'leave'}, 'control': {'apply', 'transport', 'output', 'notices', 'confirm_notice'},
+                  'setup': {'addresses', 'allow_address', 'remove_address', 'pairings', 'remove_pairing', 'make_code', 'cancel_code', 'networks', 'add_network', 'remove_network', *LINES,
                             'certificate', 'set_certificate', 'try_certificate', 'remove_certificate', 'dismiss_record'}}
         self.assertEqual({name: {one for one, operation in DOC['operations'].items() if operation['right'] == name} for name in rights}, rights)
         changes = {one['properties']['kind']['const']: one['properties'] for one in DOC['defs']['change']['oneOf']}
@@ -165,7 +173,7 @@ class Router(unittest.TestCase):
 
     def test_no_agent_gets_a_tool_for_the_setup(self):
         tools = {name for name, one in DOC['operations'].items() if one['agents']}
-        self.assertEqual(tools, {'state', 'changes', 'browse', 'details', 'log', 'apply', 'transport', 'output'})
+        self.assertEqual(tools, {'state', 'changes', 'browse', 'search', 'queue', 'details', 'log', 'apply', 'transport', 'output'})
         self.assertFalse([name for name in tools if DOC['operations'][name]['right'] == 'setup'])
 
     def test_nobody_removes_himself_or_gives_setup_by_mistake(self):
@@ -189,7 +197,7 @@ class Router(unittest.TestCase):
             for one in [*part.get('anyOf', []), *([part['items']] if isinstance(part.get('items'), dict) else [])]:
                 yield from texts(one, path)
         ours = {'message', 'next', 'warning', 'secrets', 'range'}  # Written by the engine.
-        for name in ('pairings', 'notices', 'networks', 'certificate'):
+        for name in ('pairings', 'notices', 'networks', 'certificate', 'search', 'queue', *LINES):
             for path, bounded in texts(DOC['operations'][name]['answer'], name):
                 if path.rsplit('.', 1)[-1] not in ours:
                     self.assertTrue(bounded, path)
@@ -198,6 +206,46 @@ class Router(unittest.TestCase):
                 schema({'$ref': '#/defs/webUrl'}, url)
         for url in ('https://cassist.example.invalid', 'https://192.0.2.1:8443/', 'https://[2001:db8::1]:8443/a?b#c', 'https://ca.example.invalid?terms'):
             schema({'$ref': '#/defs/webUrl'}, url)
+
+    def test_the_way_in_for_browsers(self):
+        browser = DOC['browser']
+        self.assertEqual(set(browser), {'pair', 'session', 'leave', 'move', 'arrive', 'watch', 'request'})
+        for name, one in browser.items():
+            self.assertFalse(one['request']['additionalProperties'], name)
+        # The exact fields: a page never says what it may do or where it goes, and no answer shows a secret beside the ticket.
+        asked = {'pair': {'code', 'name', 'retryNonce'}, 'session': set(), 'leave': set(), 'move': {'to'}, 'arrive': {'ticket'},
+                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body', 'stream', 'sentMs'}}
+        self.assertEqual({name: set(one['request']['properties']) for name, one in browser.items()}, asked)
+        told = {'pair': {'paired', 'right'}, 'move': {'url', 'ticket', 'leftMs'}, 'arrive': {'moved'}, 'request': {'body', 'change'}}
+        self.assertEqual({name: set(browser[name]['answer']['properties']) for name in told}, told)
+        self.assertEqual([set(one['properties']) for one in browser['session']['answer']['oneOf']], [{'paired', 'leaving'}, {'paired', 'right', 'saved'}])
+        self.assertEqual(browser['move']['request']['properties']['to']['enum'], ['name', 'number'])
+        for name in ('watch', 'move', 'request'):
+            self.assertIn('not_paired', browser[name]['errors'], name)
+        self.assertEqual(DOC['errors']['not_paired']['status'], 401)
+        self.assertEqual(set(DOC['words']['browser.watchEnd']), {'taken_over', 'replaced', 'resync_required', 'removed', 'moved', 'right_changed'})
+        event, alive, end = browser['watch']['line']['oneOf']
+        for part in (browser['watch']['answer'], event):
+            self.assertIn('change', part['required'])
+            self.assertNotIn('sequence', part['properties'])
+        self.assertEqual(set(event['properties']) - {'change'}, set(DOC['messages']['watchEvent']['properties']) - {'sequence'})
+        self.assertEqual((set(alive['properties']), set(end['properties'])), ({'type'}, {'type', 'code'}))
+        self.assertNotIn('change', browser['request']['answer']['required'])
+        apart = {'router.watch', 'router.changes', 'router.leave'}  # They have ways of their own here.
+        self.assertEqual(set(browser['request']['request']['properties']['op']['enum']), set(DOC['messages']['request']['properties']['op']['enum']) - apart)
+
+    def test_the_limits_for_a_code_are_those_of_the_text(self):
+        limits, text = DOC['browser']['pair']['limits'], ' '.join((ROOT / 'README.md').read_text().split())
+        for name, sentence in {'triesPerSecond': 'at most {} tries a second', 'triesPerAddress': 'one address has at most {} a second', 'repeatSeconds': 'the same session for {} seconds',
+                               'nameBytes': 'a name of at most {} bytes'}.items():
+            self.assertIn(sentence.format(limits[name]), text)
+        self.assertEqual(limits['codeSeconds'], 5 * 60)
+        self.assertIn('It lives 5 minutes and works once.', text)
+
+    def test_each_line_of_a_stream_has_one_meaning(self):
+        for case in EXAMPLES['browser']['watch']['line']['valid']:
+            self.assertEqual(sum(not list(Draft202012Validator({'defs': DOC['defs'], **one}).iter_errors(case['body'])) for one in DOC['browser']['watch']['line']['oneOf']), 1, case['note'])
+            self.assertNotIn('\n', json.dumps(case['body']))
 
     def test_a_secret_goes_only_in(self):
         def fields(part, path=''):
@@ -235,7 +283,7 @@ class Router(unittest.TestCase):
     def test_only_pause_and_stop_know_a_room(self):
         for part, more in ((DOC['operations']['transport']['request'], {}), ({'$ref': '#/defs/change'}, {'kind': 'transport'})):
             for action in DOC['words']['can.input']:
-                fields = {'seek': {'positionMs': 1, 'trackInstance': 1}, 'repeat': {'mode': 'all'}, 'shuffle': {'on': True}}.get(action, {})
+                fields = {'seek': {'positionMs': 1, 'trackInstance': 1}, 'repeat': {'mode': 'all'}, 'shuffle': {'on': True}, 'sleep': {'afterMs': 60000}}.get(action, {})
                 with self.subTest(action, alone=not more):
                     schema(part, {**more, 'action': action, 'input': 'i1', **fields})
                     if action in ('pause', 'stop'):
@@ -246,6 +294,94 @@ class Router(unittest.TestCase):
                     for ends in ({}, {'input': 'i1', 'output': 'o1'}):
                         with self.assertRaises(ValidationError):
                             schema(part, {**more, 'action': action, **ends, **fields})
+
+    def test_a_jump_goes_to_one_place(self):
+        ways = {'positionMs': 1, 'byMs': -30000, 'placeMs': 1, 'back': True}
+        for part, more in ((DOC['operations']['transport']['request'], {}), ({'$ref': '#/defs/change'}, {'kind': 'transport'})):
+            seek = {**more, 'action': 'seek', 'input': 'i1'}
+            for name, value in ways.items():
+                with self.subTest(name, alone=not more):
+                    schema(part, {**seek, 'trackInstance': 1, name: value})
+                    for bad in ({name: value}, {'trackInstance': 1, **dict(list(ways.items())[:2]), name: value}, {'trackInstance': 1, name: value, 'steps': 1}):
+                        if len(set(bad) & set(ways)) == 2 or 'steps' in bad or 'trackInstance' not in bad:
+                            with self.assertRaises(ValidationError, msg=bad):
+                                schema(part, {**seek, **bad})
+                    with self.assertRaises(ValidationError):
+                        schema(part, {**more, 'action': 'pause', 'input': 'i1', name: value})
+            for action in ('next', 'previous'):
+                schema(part, {**more, 'action': action, 'input': 'i1', 'trackInstance': 1, 'steps': 20})
+                for bad in ({'steps': 1}, {'trackInstance': 1, 'steps': 0}, {'trackInstance': 1, 'steps': 21}):
+                    with self.assertRaises(ValidationError, msg=bad):
+                        schema(part, {**more, 'action': action, 'input': 'i1', **bad})
+
+    def test_when_it_was_sent(self):
+        for name in ('request', 'watchAck'):
+            self.assertIn('sentMs', DOC['messages'][name]['properties'])
+            self.assertNotIn('sentMs', DOC['messages'][name]['required'])
+        stop = {'op': 'router.transport', 'body': {'output': 'o1', 'action': 'stop'}}
+        for more, good in (({}, True), ({'stream': 'a', 'sentMs': 0}, True), ({'stream': 'a'}, False), ({'sentMs': 0}, False), ({'stream': 'a', 'sentMs': -1}, False), ({'tab': 'a'}, False)):
+            if good:
+                schema(DOC['browser']['request']['request'], {**stop, **more})
+            else:
+                with self.assertRaises(ValidationError, msg=more):
+                    schema(DOC['browser']['request']['request'], {**stop, **more})
+
+    def test_every_example_of_a_question_has_its_age(self):
+        """The forms do not ask for it, but the text does: without it, an engine could not order a repeat after the question."""
+        def questions(value):
+            if isinstance(value, dict):
+                if value.get('ask') is True:
+                    yield value
+                for one in value.values():
+                    yield from questions(one)
+            elif isinstance(value, list):
+                for one in value:
+                    yield from questions(one)
+        # A wrong example keeps its one fault, so it is left out here.
+        found = [one for _, _, _, cases in self.parts() for one in questions(cases['valid'])] + [one for one in questions(EXAMPLES['repeats'])]
+        self.assertGreater(len(found), 5)
+        for one in found:
+            self.assertGreater(one.get('ageMs', 0), 0, one)
+
+    def test_an_age_belongs_to_an_id(self):
+        id = {'requestId': 'r', 'engineInstance': 'e'}
+        for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
+            part = DOC['operations'][operation]['request']
+            schema(part, {**body, **id, 'ageMs': 1})
+            schema(part, {**body, **id, 'ageMs': 1, 'ask': True})
+            with self.assertRaises(ValidationError):
+                schema(part, {**body, 'ageMs': 1})
+        for more in ('ask', 'ageMs'):
+            with self.assertRaises(ValidationError):
+                schema(DOC['operations']['apply']['request'], {'changes': [{'kind': 'unroute', 'route': 'r1'}], **id, more: True if more == 'ask' else 1, 'check': True})
+
+    def test_the_repeats_can_be_played(self):
+        """Their form, not their truth: that is for each engine and each client, who fill in what begins with @."""
+        outcomes = {'done', 'unchanged', 'repeated'}
+        for case in EXAMPLES['repeats']['engine']:
+            with self.subTest(case['note']):
+                self.assertIn(case['begins'], ('stopped', 'playing', 'paused', 'third', 'slow'))
+                times = [step['atMs'] for step in case['steps']]
+                self.assertEqual(times, sorted(times))
+                for step in case['steps']:
+                    fill = {'@player': 'i1', '@kitchen': 'o1', '@engine': 'engine-1', '@album': 'tide', '@track': 7, '@other': 'o2', '@all': 'g1'}
+                    body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
+                    schema(DOC['operations'][step['op']]['request'], body)
+                    self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
+                self.assertIn(case['then']['state'], DOC['words']['input.state'])
+                self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms', 'volume'})
+        for case in EXAMPLES['repeats']['client']:
+            with self.subTest(case['note']):
+                self.assertEqual([step for step in case['steps'] if 'says' in step], case['steps'][-1:])
+                self.assertIn(case['steps'][-1]['says'], ('done', 'refused', 'not_done', 'unsure'))
+                for step in case['steps'][:-1]:
+                    kind, = set(step) - {'atMs'}
+                    self.assertIn(kind, ('sends', 'hears', 'lost', 'connected', 'then', 'nothing'))
+                    if kind == 'sends' and step['atMs'] and 'ask' not in step['sends']:
+                        self.assertEqual(step['sends'], {'ageMs': step['atMs']})
+                        self.assertLess(step['atMs'], 10_000)
+                    if kind == 'hears':
+                        self.assertIn(step['hears'], outcomes | set(DOC['errors']))
 
     def test_a_change_has_the_fields_of_the_whole(self):
         for name in ('input', 'bus', 'output', 'group', 'route'):
@@ -260,20 +396,20 @@ class Router(unittest.TestCase):
         self.assertEqual(DOC['defs']['health']['required'], ['state'])
 
     def test_the_paths_and_the_limits(self):
-        paths = {'state': 'state', 'changes': 'changes', 'watch': None, 'browse': 'library', 'details': 'details', 'log': 'log', 'apply': 'apply', 'transport': 'transport', 'output': 'output',
+        paths = {'state': 'state', 'changes': 'changes', 'watch': None, 'browse': 'library', 'search': 'search', 'queue': 'queue', 'details': 'details', 'log': 'log', 'apply': 'apply', 'transport': 'transport', 'output': 'output',
                  'addresses': 'addresses', 'allow_address': 'addresses/allow', 'remove_address': 'addresses/remove', 'pairings': 'pairings', 'remove_pairing': 'pairings/remove', 'leave': 'pairings/leave',
                  'make_code': 'codes/make', 'cancel_code': 'codes/cancel',
                  'notices': 'notices', 'confirm_notice': 'notices/confirm', 'networks': 'networks', 'add_network': 'networks/add', 'remove_network': 'networks/remove',
-                 'certificate': 'certificate', 'set_certificate': 'certificate/set', 'try_certificate': 'certificate/try', 'remove_certificate': 'certificate/remove', 'dismiss_record': 'certificate/dismiss'}
+                 'certificate': 'certificate', 'set_certificate': 'certificate/set', 'try_certificate': 'certificate/try', 'remove_certificate': 'certificate/remove', 'dismiss_record': 'certificate/dismiss', **LINES}
         self.assertEqual({name: one['http'] and one['http']['path'].removeprefix('/v1/router/') for name, one in DOC['operations'].items()}, paths)
         self.assertEqual({name for name, one in DOC['operations'].items() if (one['http'] or {}).get('method') == 'get'},
-                         {'state', 'changes', 'browse', 'details', 'log', 'addresses', 'pairings', 'notices', 'networks', 'certificate'})
+                         {'state', 'changes', 'browse', 'queue', 'details', 'log', 'addresses', 'pairings', 'notices', 'networks', 'certificate', 'line_kinds', 'lines', 'folders'})
         self.assertEqual((DOC['operations']['changes']['request']['properties']['timeoutMs']['maximum'], DOC['messages']['request']['properties']['timeoutMs']['maximum']), (55000, 60000))
         for one in DOC['defs']['change']['oneOf']:
             for field in ('outputs', 'add', 'take'):
                 self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
         for name in ('apply', 'transport', 'output'):
-            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId']})
+            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
         self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):
@@ -333,6 +469,113 @@ class Router(unittest.TestCase):
                         if one.get('whenUnheard') == 'pause' and one['state'] == 'playing':
                             self.assertIn(one['id'], heard, case['note'])
 
+    def test_a_kind_says_enough_to_draw_its_form(self):
+        types = DOC['words']['field.type']
+        for case in EXAMPLES['line_kinds']['answer']['valid']:
+            for kind in case['body']['kinds']:
+                fields = {one['key']: one for one in kind['fields']}
+                self.assertEqual(len(fields), len(kind['fields']), case['note'])
+                if 'nobody knows' in case['note']:
+                    continue
+                self.assertIn(kind['direction'], DOC['words']['line.direction'])
+                self.assertIn(kind['group'], DOC['words']['line.group'])
+                self.assertLessEqual(set(kind.get('warnings', [])), set(DOC['words']['line.warnings']))
+                for key, field in fields.items():
+                    with self.subTest(kind['kind'], key=key):
+                        self.assertIn(field['type'], types)
+                        self.assertEqual('choices' in field, field['type'] == 'choice')
+                        self.assertLessEqual({'form', 'example'} & set(field), {'form', 'example'} if field['type'] == 'address' else {'example'})
+                        self.assertFalse('make' in field and field['type'] != 'secret')
+                        self.assertFalse('default' in field and field['type'] == 'secret')
+                        if field.get('keepsSecret'):
+                            self.assertIn(field['type'], ('number', 'yes_no', 'choice'))
+                        if 'onlyIf' in field:
+                            other = fields[field['onlyIf']['key']]
+                            self.assertNotIn('onlyIf', other)
+                            self.assertLessEqual(set(field['onlyIf']['values']), {one['value'] for one in other['choices']})
+
+    def test_which_secret_is_set_is_told_only_to_setup(self):
+        words = {'secret_needed', 'secret_not_readable', 'secret_not_kept', 'secrets'}
+        def refs(part):
+            if isinstance(part, dict):
+                for key, one in part.items():
+                    if key == '$ref':
+                        yield one.rsplit('/', 1)[1]
+                    yield from refs(one)
+            elif isinstance(part, list):
+                for one in part:
+                    yield from refs(one)
+        for name, one in DOC['operations'].items():
+            if one['right'] == 'setup':
+                continue
+            seen, new = set(), set(refs([one['answer'], one.get('event', {})]))
+            while new:
+                seen |= new
+                new = {deep for part in new for deep in refs(DOC['defs'][part])} - seen
+            self.assertFalse(seen & {'line', 'field', 'fieldError'}, name)
+            self.assertFalse(words & set(one['errors']), name)
+            for case in EXAMPLES[name]['answer']['valid']:
+                self.assertFalse([word for word in words if word in json.dumps(case['body'])], case['note'])
+        self.assertFalse(words & set(DOC['words']['reason']))
+        self.assertIn('settings_missing', DOC['words']['reason'])
+
+    def test_a_line_shows_no_secret(self):
+        for name, part in (('add_line', 'settings'), ('change_line', 'settings')):
+            self.assertTrue(DOC['operations'][name]['request']['properties'][part]['writeOnly'], name)
+            self.assertIn('made', DOC['operations'][name]['answer']['properties'])
+        for name in LINES:
+            for case in EXAMPLES[name]['answer']['valid']:
+                body = dict(case['body'])
+                made = set(body.pop('made', {}))
+                self.assertNotIn('SYNTHETIC-NOT-A-PASSWORD', json.dumps(body))
+                for line in [*body.get('lines', []), *([body['line']] if 'line' in body else [])]:
+                    self.assertFalse(set(line['settings']) & {*line.get('secrets', []), *made}, case['note'])
+
+    def test_only_a_person_says_yes(self):
+        for name in ('add_line', 'change_line'):
+            confirm = DOC['operations'][name]['request']['properties']['confirm']
+            self.assertIn('by yourself', confirm['description'])
+            self.assertNotIn('confirm', DOC['operations'][name]['request'].get('required', []))
+        asked = {field['confirm'] for case in EXAMPLES['errors']['answer']['valid'] for field in case['body'].get('fields', []) if 'confirm' in field}
+        self.assertEqual(asked, set(DOC['words']['field.confirm']))
+        self.assertLessEqual(asked, set(DOC['words']['line.warnings']))
+
+    def test_the_fields_of_an_error_stand_only_there(self):
+        for case in EXAMPLES['errors']['answer']['valid']:
+            self.assertEqual('fields' in case['body'], case['body']['code'] == 'fields_invalid', case['note'])
+            for field in case['body'].get('fields', []):
+                self.assertIn(field['code'], DOC['words']['field.error'])
+        for name in ('add_line', 'change_line'):
+            self.assertIn('fields_invalid', DOC['operations'][name]['errors'])
+
+    def test_with_control_only_one_kind_of_notice(self):
+        """The text and the descriptions say it; that an engine does it is for its own tests."""
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('word for word as for an `id` that does not exist', text)
+        for name in ('notices', 'confirm_notice'):
+            self.assertEqual(DOC['operations'][name]['right'], 'control')
+            self.assertIn('update_went_back', DOC['operations'][name]['description'])
+
+    def test_whoever_removes_says_which_one_he_saw(self):
+        for name in ('change_line', 'remove_line'):
+            self.assertLessEqual({'id', 'revision'}, set(DOC['operations'][name]['request']['required']))
+            self.assertIn('stale', DOC['operations'][name]['errors'])
+
+    def test_the_order_of_a_search(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        places = [text.index(f'`{word}`', text.index('one order for all sources')) for word in DOC['words']['search.match']]
+        self.assertEqual(places, sorted(places))
+        item = DOC['operations']['search']['answer']['properties']['sources']['items']['properties']['items']['items']
+        browse = DOC['operations']['browse']['answer']['properties']['items']['items']
+        self.assertEqual({name: item['properties'][name] for name in browse['properties']}, browse['properties'])
+        self.assertEqual(set(item['properties']) - set(browse['properties']), {'in', 'match'})
+        self.assertEqual(DOC['operations']['search']['http']['method'], 'post')  # Its text is never in an address.
+
+    def test_a_place_in_the_list_is_never_a_number(self):
+        changes = {one['properties']['kind']['const']: one['properties'] for one in DOC['defs']['change']['oneOf']}
+        for name in ('enqueue', 'moveQueued', 'dequeue'):
+            self.assertFalse([field for field, one in changes[name].items() if one.get('type') == 'integer'], name)
+
     def test_requests_are_closed_and_answers_open(self):
         for name, operation in DOC['operations'].items():
             self.assertIs(operation['request']['additionalProperties'], False, name)
@@ -342,7 +585,7 @@ class Router(unittest.TestCase):
     def test_the_sentences_of_the_errors_hold_no_place_for_a_name(self):
         for code, texts in DOC['errors'].items():
             schema({'$ref': '#/defs/word'}, code)
-            self.assertIn(texts['status'], (400, 403, 404, 409, 410, 412, 413, 429, 503, 504, 507))
+            self.assertIn(texts['status'], (400, 401, 403, 404, 409, 410, 412, 413, 429, 503, 504, 507))
             for text in (texts['message'], texts['next']):
                 self.assertRegex(text, r'^[A-Z][^{}%<>]+[.]$')
 

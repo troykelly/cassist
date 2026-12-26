@@ -40,6 +40,25 @@ group. Never infer equality across environments or groups, match by email, or
 create a separate account-linking mechanism. Do not activate shared identity
 until cross-client behaviour has been verified for the registered group.
 
+**A `sub` is a login, not the customer.** Each customer of the portal has a random
+account identifier of Cassist's own. Plans, engines and all else belong to that,
+also at Stripe. One login leads to it: a digest of environment, RP group, issuer
+and `sub`. The environment label is exactly `production` or `staging`, and the RP
+group label exactly `cassist`. They are Cassist's own names, not Identity's, and
+never change. A missing part refuses the login.
+
+Identity's answer of 24 December 2026: a `sub` is a random value, stored once for
+each relying party and person. Signing out, consent, a new e-mail address, a new
+client secret or signing key, and a second client in the same relying party do not
+change it. These give a new one: another relying party; a person who deletes the
+Aperim account and makes a new one, or uses another one; and a database of
+Identity that goes back to before the first sign-in (aperim/identity#1136). So:
+
+- Never register Cassist as another relying party once it has customers.
+- Do not move the portal to another domain before Identity has a design for it.
+- A plan never ends because its login no longer comes. The way for its owner to come
+  back is designed in [the portal's billing](../cloud/customer/billing.md#a-customer-who-comes-back-with-another-login).
+
 Provider tokens are for the sign-in exchange, not Cassist API credentials, LAN
 grants or [native WebSocket upgrade leases](../api/app-wire/README.md). Cassist
 authorises tenant membership, roles, billing, device and engine registration,

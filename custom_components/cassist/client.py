@@ -12,7 +12,6 @@ import ipaddress
 import json
 import re
 import secrets
-import time
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -56,7 +55,7 @@ class PairingUncertain(ClientError):
 
 
 class ReauthenticationRequired(ClientError):
-    """The credential was expired, missing or rejected."""
+    """The credential is missing, or the engine rejected it."""
 
 
 class OperationUnavailable(ClientError):
@@ -272,7 +271,8 @@ def _receipt(raw: bytes, origin: Origin, pin: bytes) -> Credentials:
         body.get("tokenType") != "Bearer" or body.get("permission") not in ("read", "control")
         or not isinstance(body.get("controllerId"), str) or not _ID.fullmatch(body["controllerId"])
         or type(body.get("expiresAtUnixSeconds")) is not int
-        or not time.time() < body["expiresAtUnixSeconds"] <= 9007199254740991
+        # Only kept, never compared with a clock: a pairing stays valid while it is used.
+        or not 0 < body["expiresAtUnixSeconds"] <= 9007199254740991
     ):
         raise ValueError
     _b64(body.get("engineInstance"), 16)
@@ -641,8 +641,6 @@ async def verify_capabilities(handle: str, store: CredentialStore) -> Capability
                 # A local custody fault: no peer was contacted, and an unusable
                 # record is not evidence that the engine rejected its bearer.
                 raise Unavailable
-            if credentials._expires <= time.time():
-                raise ReauthenticationRequired
             reader, writer = await open_pinned(credentials._origin, credentials._pin)
             wire, pending = await _upgrade(reader, writer, credentials)
             _hello(await _ws_text(reader, writer, wire, pending, 1024), credentials)

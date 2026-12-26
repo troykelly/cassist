@@ -225,7 +225,8 @@ class VolumeTest(RealPlayer, test_end_to_end.WholeCase):
 
     async def test_volume_both_ways(self):
         await self.pair()
-        self.assertEqual((self.state(), self.level(), self.kept()), ("idle", 1.0, 100))
+        # Nobody has set it, so it starts at half: a new player must not be loud.
+        self.assertEqual((self.state(), self.level(), self.kept()), ("idle", 0.5, 50))
         await asyncio.to_thread(self.engine.owner, "volume", "40")
         await self.until(lambda: self.level() == 0.4)
         await self.call("volume_set", volume_level=0.25)

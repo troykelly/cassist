@@ -342,7 +342,8 @@ fn redemption_recovers_same_receipt_after_grant_expiry_without_a_second_controll
         .is_ok());
     assert!(matches!(
         lan.authorize(
-            at(299 + CREDENTIAL_SECS),
+            // Its last use was the check just above.
+            at(359 + CREDENTIAL_SECS),
             &first.access_token,
             Operation::ReadEngine
         ),
@@ -703,4 +704,25 @@ fn authorizes_full_visibility_and_never_lets_shares_or_read_credentials_write() 
         lan.redeem(now, &grant.secret, &nonce(2)),
         Err(PairingError::InvalidGrant)
     ));
+}
+
+#[test]
+fn a_name_is_cleaned_and_never_refused() {
+    let cleaned = |name: &str| Introduction::new(name, None).name;
+    assert_eq!(&*cleaned("  Synthetic phone \n"), "Synthetic phone");
+    assert_eq!(&*cleaned("a\u{202e}b\u{1b}[2J\u{2028}c\0"), "ab[2Jc");
+    // What shows nothing cannot make two names look the same.
+    assert_eq!(&*cleaned("Ph\u{200b}o\u{feff}ne\u{ad}"), "Phone");
+    assert_eq!(
+        &*cleaned("\u{1f468}\u{200d}\u{1f4bb}"),
+        "\u{1f468}\u{200d}\u{1f4bb}"
+    );
+    for empty in ["", " \t", "\u{200f}\n", "\u{3164}", "\u{200d} \u{200c}"] {
+        assert_eq!(&*cleaned(empty), "");
+    }
+    // Cut at a whole character, and never with a space at the end.
+    assert_eq!(&*cleaned(&"\u{30ab}".repeat(43)), "\u{30ab}".repeat(42));
+    assert_eq!(&*cleaned(&("n".repeat(127) + " x")), "n".repeat(127));
+    // What is taken out does not count.
+    assert_eq!(&*cleaned(&("\n".repeat(500) + "end")), "end");
 }
