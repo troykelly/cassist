@@ -79,7 +79,8 @@ non-zero and prints one short error category, such as `not_found`,
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 | `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
-| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
+| `source` | `source_user_refused`, only if `CASSIST_SOURCE_USER` or `CASSIST_SOURCE_SOCKET` makes no sense. The [service for books](#source-service) is not asked then. Music plays all the same |
+| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known. `running` with the `reason` `home_network_unknown` means that only this computer gets in for now, because the player cannot read its network |
 
 All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
@@ -141,6 +142,31 @@ Other programs cannot use that card while the player plays.
 
 If you used `default` or a sound server until now,
 [network control goes off with this version](#if-you-used-default-or-a-sound-server).
+
+With `[::]:8443` instead, the player listens on all addresses of this computer and follows
+them when they change. It then lets in only this computer and devices in your home network
+([who counts](../engine/lan-service.md#on-every-address)). It must run in the computer's own
+network, not in that of a container. This is only for a player that you start by hand: the
+installer's service cannot see the network cards, so it would let in nobody else.
+
+**If a network bridge of this computer has a VPN in it:** with OpenVPN's `tap` or ZeroTier,
+everybody in that VPN can reach the player as if at home, but still needs a pairing. A bridge with
+another kind of tunnel in it stays closed for all devices, and `status` says so.
+
+**If `status` says `no_home_network`:** the player knows the network of this computer, but none
+of it is a home. So nobody else can connect. What to do depends on where it runs:
+
+- **In a container:** let the container use the network of its computer, with Docker for example
+  `--network host`. If it must keep a network of its own, name the one address that your devices
+  use, such as `--lan-address 10.0.3.5:8443`. Neither was tried in a real LXC container.
+- **Only a VPN, virtual machines or a mobile connection:** connect the computer to your home
+  network, by cable or Wi-Fi. If your devices reach it only through your own VPN, name its
+  address in the VPN in the same way.
+- **On a rented server:** Cassist is made for a computer in your home. Do not open it to the
+  Internet.
+
+With one named address, the player lets in everybody who can reach that address, so never do this
+with one that strangers reach. If the address changes, start the player with the new one.
 
 Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
 its addresses.
@@ -852,6 +878,34 @@ from version to version, and the codes stay:
 | 12 | No source service is running for this user |
 | 13 | `add`: there is something with the name of the account file already, whatever it is. The server was not asked |
 | 1 | Anything else, also a service that does not answer `check` within 10 seconds |
+
+**Give `--cache` a new folder of its own.** The service removes old copies there by itself. So it refuses a folder
+with anything else in it, such as music; only hidden files and `lost+found` may be there. It removes only files that it has made: if
+you put something into a copy, or a disk is mounted in it, all of that copy stays, and the service writes
+`source_copy_left` with its name. Keep nothing of your own there all the same.
+
+If an older version used such a folder until now, the service does not start after the update and says what to do.
+Nothing in the folder is changed, and the player goes on playing your own music, but no books. To have them again:
+
+1. Stop the player.
+2. Make a new folder: `mkdir -p "$HOME/.cache/cassist-source"`
+3. Start the service with `--cache "$HOME/.cache/cassist-source"`, and then the player with `--source-cache` and the
+   same folder.
+
+Books are copied again when you play them. The old copies are the folders with 32 letters and digits as their name; once
+the books play, you can delete these by hand.
+
+**A user of its own,** for a package that wants to keep the key of the server away from the player. Give `serve` two more
+options, `--socket PATH` and `--engine-user NAME`, the user of the player. The folder of the socket must belong to the
+user of the service, and nobody else may write there. Both users need its group, and the group must be able to read the
+copies. The player and all commands then need two variables, both or none: `CASSIST_SOURCE_SOCKET` with the same path,
+and `CASSIST_SOURCE_USER` with the user of the service. If they make no sense, the player starts all the same and plays
+your music, but no books, not even those that are copied already: it cannot know whose files they are. Nothing is
+deleted. It writes `source_user_refused` once, and `status` shows it as `source`. Correct them
+and start the player again, and the copies play as before. Home Assistant and other paired devices only show that the books cannot be reached, without this reason. Each side asks the system who is at the other end and talks to nobody else, not even to root.
+
+**Without a user of its own, the service and the player are the same user.** Then a fault in the service could also reach the
+key with which devices are paired.
 
 A service of systemd can have `Type=notify`: `serve` says that it is ready once it has read the key. From
 then on a player can be started.

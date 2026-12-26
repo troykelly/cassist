@@ -1,6 +1,11 @@
 {
   "schema": 1,
   "version": "2026.12.24.1-preview.1",
+  "never_below": {
+    "decided_for": "2026.12.24.1-preview.1",
+    "version": "2026.12.24.1-preview.1",
+    "reason": "This is the first release."
+  },
   "summary": [
     "This is a preview. Try it if you like to test new things, and keep a backup of Home Assistant.",
     "Cassist plays the music of a Linux computer through its sound card. You control it on that computer or from Home Assistant, without an account or a cloud.",

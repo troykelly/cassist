@@ -1,9 +1,12 @@
 //! Keeps the player controllers of one service in a `PairingStore`.
 
 use super::{
+    home,
     http::{PairingRequest, Problem},
-    ws, Identity, LocalService, PlayerLink, State, WebName, CONNECTION_DEADLINE,
+    networks::{Networks, RefusedFrom},
+    ws, Identity, LocalService, PlayerLink, State, WebName, ANSWER_TIME,
 };
+use crate::cards::Cards;
 use crate::lan::{
     AccessReason, AccessRefused, AccessState, BrowserCode, ClockSample, CodeFrom, CodeRefused,
     ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore, Permission,
@@ -13,7 +16,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::{
     fmt, io,
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, SocketAddr, TcpListener},
     os::fd::OwnedFd,
     sync::{
         mpsc::{self, RecvTimeoutError},
@@ -36,13 +39,13 @@ pub(super) mod tests;
 /// Redemptions that may wait for the disk at once. A disk that hangs keeps this
 /// many threads, and the connections stay free for everything else.
 const REDEEM_SLOTS: usize = 2;
-/// How long a client waits for its pairing to be saved. Shorter than the
-/// connection deadline, so that it still gets an answer. The save goes on.
+/// How long a client waits for its pairing to be saved. Shorter than the time
+/// for an answer, so that it still gets one. The save goes on.
 const REDEEM_WAIT: Duration = Duration::from_secs(3);
 /// How long a client with a right code first waits for one of the slots.
 const PLACE_WAIT: Duration = Duration::from_secs(1);
 const _: () = assert!(
-    REDEEM_WAIT.as_secs() + PLACE_WAIT.as_secs() < CONNECTION_DEADLINE.as_secs(),
+    REDEEM_WAIT.as_secs() + PLACE_WAIT.as_secs() < ANSWER_TIME.as_secs(),
     "a client must get its 503 before its connection ends"
 );
 
@@ -658,6 +661,95 @@ impl LocalService {
         Self::listen_with_pairings(listener(moved_with)?, state, tls)
     }
 
+    /// Like `start_stored`, on every address of this computer. `listener` must be open on
+    /// all of them. Only who is at home by `cards` gets in, and `show` says which
+    /// addresses answer. `origin` is for the store alone.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each has its own type and meaning"
+    )]
+    pub(crate) fn start_everywhere(
+        everywhere: Everywhere,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        directory: OwnedFd,
+        player: Option<&PlayerLink>,
+        web: Arc<WebName>,
+        removals: &Arc<Removals>,
+        listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
+    ) -> Result<Self, PairingStartError> {
+        let key = Zeroizing::new(key);
+        let certified = everywhere.certified;
+        let origin = format!("https://{certified}");
+        let (identity, tls) = Identity::configure_with(certified, &origin, leaf, &key, web)?;
+        let identity = identity.everywhere(&tls);
+        identity.show(everywhere.leaves, everywhere.own)?;
+        let player = given(player);
+        let mut state = open_at(identity, &everywhere.origin, directory, player, removals)?;
+        state.cards = Some(everywhere.cards);
+        state.added.send_replace(everywhere.added.ranges());
+        let pairings = state.pairings.as_ref();
+        let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
+        Self::listen_with_pairings(listener(moved_with)?, Arc::new(state), tls)
+    }
+
+    /// See `Identity::show`. Open connections go on.
+    pub(crate) fn show(
+        &self,
+        leaves: Vec<(IpAddr, CertificateDer<'static>)>,
+        own: Option<IpAddr>,
+    ) -> io::Result<()> {
+        self.state.identity.show(leaves, own)
+    }
+
+    /// The addresses that answer now, with their certificates. Empty for a service on one
+    /// address.
+    pub(crate) fn shown(&self) -> Vec<(IpAddr, CertificateDer<'static>)> {
+        self.state.identity.shown()
+    }
+
+    /// Where a new device finds this engine now. `None` without a private address.
+    pub(crate) fn handoff_origin(&self) -> Option<String> {
+        self.state.identity.handoff_origin()
+    }
+
+    /// The networks that count as home besides the own ones, from now on. Connections from
+    /// one that is gone end at once.
+    pub(crate) fn let_in(&self, added: &Networks) {
+        self.state.added.send_replace(added.ranges());
+    }
+
+    /// Whose connections would end with these networks: the senders.
+    #[allow(dead_code, reason = "for the operations of the owner's page")]
+    pub(crate) fn would_lose(&self, added: &Networks) -> Vec<SocketAddr> {
+        self.state.would_lose(&added.ranges())
+    }
+
+    /// From where senders were refused in the last day, the latest first.
+    #[allow(dead_code, reason = "for the operations of the owner's page")]
+    pub(crate) fn refused_senders(&self) -> Vec<RefusedFrom> {
+        let now = ClockSample::now().map_or(0, |now| now.unix_seconds);
+        let mut refused = self
+            .state
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        refused.list(now)
+    }
+
+    /// Whether neighbours with only a public IPv6 address are refused because of the public
+    /// IPv4 address of this computer.
+    pub(crate) fn shuts_out_neighbours(cards: &Cards) -> bool {
+        home::shuts_out_neighbours(cards)
+    }
+
+    /// The address in the certificate that `renew_certificate` replaces, and when that
+    /// begins and ends.
+    pub(crate) fn own_certificate(&self) -> (IpAddr, (i64, i64)) {
+        let identity = &self.state.identity;
+        (identity.own_address(), identity.own_validity())
+    }
+
     /// Whether the certificate is valid now. If not, every request is refused.
     pub(crate) fn certificate_fits(&self) -> bool {
         let pairings = self.state.pairings.as_ref();
@@ -953,6 +1045,18 @@ impl LocalService {
     }
 }
 
+/// What a service on every address needs to know.
+pub(crate) struct Everywhere {
+    pub(crate) cards: watch::Receiver<Cards>,
+    /// The address in the certificate that the service starts with, which need not be here
+    /// any more, and the port.
+    pub(crate) certified: SocketAddr,
+    pub(crate) leaves: Vec<(IpAddr, CertificateDer<'static>)>,
+    pub(crate) own: Option<IpAddr>,
+    pub(crate) origin: String,
+    pub(crate) added: Networks,
+}
+
 fn given(player: Option<&PlayerLink>) -> ws::LocalPlayer {
     player.map_or_else(ws::LocalPlayer::none, PlayerLink::lend)
 }
@@ -969,13 +1073,23 @@ fn open(
     player: ws::LocalPlayer,
     removals: &Arc<Removals>,
 ) -> Result<Arc<State>, PairingStartError> {
+    let origin = identity.origin.clone();
+    open_at(identity, &origin, directory, player, removals).map(Arc::new)
+}
+
+fn open_at(
+    identity: Identity,
+    origin: &str,
+    directory: OwnedFd,
+    player: ws::LocalPlayer,
+    removals: &Arc<Removals>,
+) -> Result<State, PairingStartError> {
     let mut pin = [0; 32];
     let decoded = URL_SAFE_NO_PAD.decode_slice(&identity.pin, &mut pin);
     if decoded.ok() != Some(pin.len()) {
         return Err(io::Error::other("invalid local identity pin").into());
     }
     let now = ClockSample::now()?;
-    let origin = &identity.origin;
     let (authority, store) = PairingStore::open_after(directory, origin, pin, now, removals)?;
     // One instance for the store, sessions and clients alike.
     let instance = store.instance();
@@ -994,5 +1108,5 @@ fn open(
         #[cfg(test)]
         stays: Mutex::default(),
     });
-    Ok(Arc::new(state))
+    Ok(state)
 }

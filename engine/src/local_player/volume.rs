@@ -24,25 +24,25 @@ const TEMPORARY: &str = "volume.tmp";
 /// value that could only not be read.
 const NONE: u8 = u8::MAX;
 /// Of what either of the two files can hold: 100 and the end of the line.
-pub(super) const LONGEST: usize = 4;
+pub(crate) const LONGEST: usize = 4;
 
 /// The content of either file. Read one byte more than `LONGEST`, or damage behind a good
 /// beginning is not seen. Only what this player itself writes counts, so a file that was cut
 /// off does not count either.
-pub(super) fn parse(content: &[u8]) -> Option<Percent> {
+pub(crate) fn parse(content: &[u8]) -> Option<Percent> {
     let text = std::str::from_utf8(content).ok()?;
     let number: u8 = text.strip_suffix('\n')?.parse().ok()?;
     let percent = number.try_into().ok()?;
     (text == written(number)).then_some(percent)
 }
 
-pub(super) fn written(percent: u8) -> String {
+pub(crate) fn written(percent: u8) -> String {
     format!("{percent}\n")
 }
 
 /// What one of the two places says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Saved {
+pub(crate) enum Saved {
     Volume(Percent),
     /// Nothing was ever saved there.
     Never,

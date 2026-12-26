@@ -1452,6 +1452,12 @@ impl LanAuthority {
         }
     }
 
+    pub(crate) fn binding_of(&self, id: ControllerId) -> Option<u64> {
+        let mut controllers = self.controllers.iter();
+        let found = controllers.find(|controller| controller.id == id);
+        found.map(|controller| controller.binding_revision)
+    }
+
     pub(crate) fn has_binding(&self, id: ControllerId, revision: u64) -> bool {
         self.controllers
             .iter()
@@ -2757,6 +2763,11 @@ mod durable {
         Some(grants)
     }
 
+    /// Where a store was last found. `None` if it cannot be read.
+    pub(crate) fn stored_origin(bytes: &[u8]) -> Option<String> {
+        persist::origin(bytes)
+    }
+
     /// Reads what a store has saved, for example from a backup. Returns the
     /// controllers, newest first, also expired ones, and the latest time that it
     /// names. Fails if it is damaged or belongs to another `pin`.
@@ -2928,7 +2939,7 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) use durable::{check_stored, stored_grants};
+pub(crate) use durable::{check_stored, stored_grants, stored_origin};
 #[cfg(target_os = "linux")]
 pub use durable::{
     AccessReason, AccessRefused, AccessState, BrowserAt, BrowserCode, CodeRefused, DeviceCode,
@@ -2990,7 +3001,6 @@ fn local_wave_requires_exact_read_and_dies_with_redeemed_grant() {
 }
 
 impl Authenticated<'_> {
-    #[cfg(target_os = "linux")]
     pub(crate) fn controller_id(&self) -> ControllerId {
         self.0.id
     }

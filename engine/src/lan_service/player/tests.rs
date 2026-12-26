@@ -80,6 +80,9 @@ impl Named for Item {
 
 type Items = Identifiers<Item>;
 
+/// As many controllers as there is a place for.
+const ALL: u8 = MAX_CONTROLLERS as u8;
+
 fn controller(n: u8) -> ControllerId {
     ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap()
 }
@@ -256,25 +259,25 @@ fn values_that_cannot_fit_are_refused_and_change_nothing() {
 }
 
 #[test]
-fn a_tenth_controller_replaces_only_one_that_is_not_connected() {
+fn a_further_controller_replaces_only_one_that_is_not_connected() {
     let items = Items::default();
-    let ids: Vec<_> = (1..=9).map(|n| one(&items, controller(n), "a")).collect();
+    let ids: Vec<_> = (1..=ALL).map(|n| one(&items, controller(n), "a")).collect();
     let holds = |n: u8| known(&items, controller(n), ids[usize::from(n) - 1]);
     items.connect(controller(1));
     assert!(holds(2)); // Used, so 3 is now the longest unused without a connection.
-    one(&items, controller(10), "a");
+    one(&items, controller(ALL + 1), "a");
     assert_eq!(items.lock().sets.len(), MAX_CONTROLLERS);
     assert!(!holds(3));
-    assert!([1, 2, 4, 5, 6, 7, 8, 9].into_iter().all(holds));
+    assert!((1..=ALL).filter(|n| *n != 3).all(holds));
 
-    for n in [2, 4, 5, 6, 7, 8, 9, 10] {
+    for n in (2..=ALL + 1).filter(|n| *n != 3) {
         items.connect(controller(n));
     }
-    let (issued, _discarded) = items.issue(controller(11), 1, vec![Item::new("a", None)]);
+    let (issued, _discarded) = items.issue(controller(ALL + 2), 1, vec![Item::new("a", None)]);
     assert_eq!(issued, Err(Refused::Full));
-    assert!([1, 2, 4, 5, 6, 7, 8, 9].into_iter().all(holds));
+    assert!((1..=ALL).filter(|n| *n != 3).all(holds));
     items.disconnect(controller(4));
-    one(&items, controller(11), "a");
+    one(&items, controller(ALL + 2), "a");
     assert!(!holds(4));
 }
 
@@ -296,13 +299,13 @@ fn total(items: &Items) -> usize {
 fn connected_controllers_share_the_memory_and_keep_their_newest_list() {
     let items = Items::default();
     let mut lists = Vec::new();
-    for n in 1..=9 {
+    for n in 1..=ALL {
         items.connect(controller(n));
     }
     // Four each would need more than there is.
     for round in 0..4 {
         lists.clear();
-        for n in 1..=9 {
+        for n in 1..=ALL {
             let folder = format!("folder {round}");
             lists.push(longest_list(&items, controller(n), &folder));
             assert!(total(&items) <= MAX_TOTAL);
@@ -311,10 +314,10 @@ fn connected_controllers_share_the_memory_and_keep_their_newest_list() {
     assert!(total(&items) > MAX_TOTAL - KEPT, "the memory is used");
     // Now one takes all that it can get.
     for round in 4..12 {
-        longest_list(&items, controller(9), &format!("folder {round}"));
+        longest_list(&items, controller(ALL), &format!("folder {round}"));
     }
     assert!(total(&items) <= MAX_TOTAL);
-    for (n, list) in (1..=8).zip(&lists) {
+    for (n, list) in (1..ALL).zip(&lists) {
         assert!(
             list.iter().all(|id| known(&items, controller(n), *id)),
             "{n}"
@@ -330,36 +333,54 @@ fn connected_controllers_share_the_memory_and_keep_their_newest_list() {
 #[test]
 fn those_without_a_connection_lose_their_identifiers_first() {
     let items = Items::default();
-    for n in 1..=5 {
+    let cost = {
+        let items = Items::default();
+        longest_list(&items, controller(1), "folder 0");
+        total(&items)
+    };
+    // So many lists fit. Two are those of controllers without a connection.
+    let fit = MAX_TOTAL / cost;
+    let connected = u8::try_from((fit - 2) / 3).unwrap();
+    let idle = [connected + 1, connected + 2];
+    for n in 1..=connected {
         items.connect(controller(n));
     }
-    let idle = [8, 9].map(|n| longest_list(&items, controller(n), "folder")[0]);
+    let idle_list = idle.map(|n| longest_list(&items, controller(n), "folder")[0]);
     let mut first = Vec::new();
     for round in 0..3 {
-        for n in 1..=5 {
+        for n in 1..=connected {
             let list = longest_list(&items, controller(n), &format!("folder {round}"));
             if round == 0 {
                 first.push(list);
             }
         }
     }
-    // These 17 lists fit, and so does another, but not 19.
-    assert_eq!(items.lock().sets.len(), 7);
+    assert_eq!(items.lock().sets.len(), usize::from(connected) + 2);
     let more = |n| drop(longest_list(&items, controller(n), "one more"));
-    more(1);
-    more(2);
-    assert_eq!(items.lock().sets.len(), 6);
-    assert!(!known(&items, controller(8), idle[0]));
-    more(3);
-    assert!(!known(&items, controller(9), idle[1]));
+    let mut free = fit - 3 * usize::from(connected) - 2;
+    for n in 1.. {
+        more(n);
+        if free == 0 {
+            break;
+        }
+        free -= 1;
+    }
+    assert_eq!(items.lock().sets.len(), usize::from(connected) + 1);
+    assert!(!known(&items, controller(idle[0]), idle_list[0]));
+    more(connected - 1);
+    assert!(!known(&items, controller(idle[1]), idle_list[1]));
     for (n, list) in (1..).zip(&first) {
         assert!(known(&items, controller(n), list[0]), "{n}");
     }
     // Only now a connected one has to give up what it has not used for longest.
-    more(4);
+    more(connected - 2);
     assert!(known(&items, controller(1), first[0][0]), "used just now");
     assert!(!known(&items, controller(1), first[0][1]));
-    assert!(known(&items, controller(5), first[4][1]));
+    assert!(known(
+        &items,
+        controller(connected),
+        first[usize::from(connected) - 1][1]
+    ));
     assert!(total(&items) <= MAX_TOTAL);
 }
 

@@ -13,6 +13,8 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+mod everywhere;
+
 const LONG: Duration = Duration::from_secs(20);
 /// Short pauses, and patience that no healthy start here uses up.
 const QUICK: Timing = Timing {

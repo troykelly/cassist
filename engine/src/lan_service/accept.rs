@@ -1,6 +1,6 @@
 //! What a failed accept means for the listener, and when to try the next one.
 
-use std::{collections::VecDeque, io, time::Duration};
+use std::{collections::VecDeque, io, net::SocketAddr, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     time::Instant,
@@ -14,13 +14,13 @@ const RESOURCE_PAUSE: Duration = Duration::from_millis(250);
 
 /// The one operation the service loop needs from its listener.
 pub(super) trait Accept {
-    /// Cancel safe: a dropped future has not consumed a connection.
-    async fn next_socket(&self) -> io::Result<TcpStream>;
+    /// With the address of the sender. Cancel safe: a dropped future has not consumed a connection.
+    async fn next_socket(&self) -> io::Result<(TcpStream, SocketAddr)>;
 }
 
 impl Accept for TcpListener {
-    async fn next_socket(&self) -> io::Result<TcpStream> {
-        self.accept().await.map(|(socket, _)| socket)
+    async fn next_socket(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        self.accept().await
     }
 }
 

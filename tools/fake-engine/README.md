@@ -29,7 +29,12 @@ Send these with `POST` and a JSON body. They are not part of the API.
 
 | Path | Body | What happens |
 | --- | --- | --- |
-| `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync` and `syncInSeconds`; for an input, `sending`. |
+| `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync`, `syncInSeconds`, `exactSync`, `volumeUnread` and `stillHeard` (`{"ms": 4000}` or `null`; the fake does not end it by itself); for an input, `sending`; for a player with a track, `"starting": ["out-kitchen"]` with or without `startsInMs`, and `[]` when it is heard. |
+| `/fake/search` | `{"slow": 3}` | The server answers a search after so many seconds, so the first answer has `searching`. With `"many": true`, both sources have more than 20 for "synthetic". |
+| `/fake/sleep` | `{"works": false}` | An engine without a sleep timer: `sleep` is in no `can`. |
+| `/fake/found` | `{"works": true}` | Speakers and other devices are found in the network: `offers` has them, and `offersWaiting` is true. `look` finds one more after 3 seconds. `false`: nothing is found. With `"moved": true`, one of them has another address, and so another `offer`. |
+| `/fake/settings` | `{"kept": "not_reachable"}` | Settings cannot be kept, until `null` comes. With `"secrets": false`, only secrets cannot. |
+| `/fake/notice` | `{"kind": "update_went_back", "cause": "crashed", "from": "26.1.1", "to": "26.1.0"}` | One more notice. Any other `kind` is seen only with `setup`. |
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
 | `/fake/disconnect` | `{}` | Every WebSocket and every stream is cut, without a word. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |
@@ -40,7 +45,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/end` | `{"code": "moved"}` | Every stream of a browser ends with this word, for example `taken_over`, `moved` or `removed`. The pairing stays. |
 | `/fake/silent` | `{}` | The streams that are open now stay open, but nothing comes any more, not even `alive`. |
 | `/fake/lose` | `{"what": "answer", "times": 1}` | The next requests under `/v1/browser/`, also `pair` and `session` but not `watch`, are carried out, but their answer is lost and the connection ends. With `request`, they are not carried out. A browser may send such a request again by itself: `times` says how many are lost. |
-| `/fake/restart` | `{}` | The engine starts again: every connection is cut, players are stopped, live lines go on, `change` begins at 0, and a code is gone. Browsers stay paired. |
+| `/fake/restart` | `{}` | The engine starts again: every connection is cut, players are stopped, live lines go on, `change` begins at 0, and a code is gone. Browsers stay paired, also one whose removal was not saved. |
 
 To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays. Pause and Stop by room follow the table in section 3 of the API text; nothing is slow here, so there is never a waiting `play`.
 
@@ -49,12 +54,14 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 - It checks no token: any one is a client of its own, and several connections with the same one are allowed. Without `--need-pairing`, `/v1/app` also takes a client without `Authorization` and one with `Origin`. So a forgotten token shows only at a real engine.
 - Its 401 is not the closed form of [the app protocol](../../api/app-wire/README.md).
 - Nothing is ever in `preparing`, so there is no `finding`, and nothing is slow.
+- The next item of a list counts as `begun` 10 seconds before the end of the present one. The sleep timer stops the sound without a fade, except with `--real-fades`, where it stops 20 seconds later.
 - Two made-up books, in `books`, with chapters of 20 minutes. Their places live only in memory, also over `/fake/restart`; the way back after a jump ends with a stop, unlike at the engine.
 - A request for a room does not wait 2 seconds or 10 seconds anywhere, so `still_working` never comes over the network.
 - Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.
 - `setupMissing` never comes.
 - The page gets the same `Content-Security-Policy` as from the engine, so inline scripts and styles do not work here either.
-- Not there yet: the setup of Cassist (section 12). Its operations are `unsupported_operation`, except those for addresses.
+- Not there yet: the setup of Cassist (section 12). Its operations are `unsupported_operation`, except those for addresses and notices.
+- Lines, offers and folders (section 13) are made up and live only in memory. A kind called `synthetic_camera` has secrets; no engine has it. Nothing is opened, so no line ever has a `problem`. A folder that was added does not appear in `browse`. In `/srv`, the folder `closed` cannot be read and `many` has 450 folders; `/media/drive` does not answer.
 
 A wrong request with a good `id` gets `invalid_request` or `unknown_field`, as at the engine. A wrong `id`, `type`, `watchAck` or `watchClose` ends the connection, and a message of more than 8 KiB does it with 1009. A client that reads nothing holds up the others for up to about 20 seconds. It serves no file or folder whose name begins with a dot.
 
