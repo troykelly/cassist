@@ -546,7 +546,7 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
     | `sleep` | Another `sleep`, or `stop`, `pause`, `play`, `resume`, `next`, `previous`, `seek` or an `enqueue` that begins a sound, for the same player |
     | Any other `enqueue`, `moveQueued` | A `play` with a `source`, or a `dequeue` with `all`, for the same player |
-    | **`stop`, `pause`, `cancel_preparing`, `dequeue`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
+    | **`stop`, `pause`, `cancel_preparing`, `dequeue`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done.** Only within one connection or stream a command that was sent later counts (see "One transport command at a time" below) |
 
     - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **In the
       first row, a wish of another client from up to 5 seconds before counts too,** because it may
@@ -578,18 +578,24 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 - **One transport command at a time for each input,** and one volume for each output. The next ones
   wait in order, at most 4, then `rate_limited`. One that has waited 10 seconds is not begun:
   `cancelled`. **A `stop` is always taken: it also drops every `play` for this input that still
-  waits,** for example for slow storage, also one from an `apply`. If that one has no answer yet, it
-  gets `cancelled`. **Commands for one input are carried out in the order in which the engine
-  accepted them,** whoever sent them. **Commands that come over one connection take effect on what
-  is wanted in the order in which they were sent,** also if the first has no answer yet: volumes,
-  play, stop and routes, also for a room that is reached through a group. So all rooms to 90 and
-  then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
-  heard can follow later. For this the engine compares, within one connection or one stream of a
-  browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
-  wishes decide. **What makes it quieter is still always done,** also a `stop` that was sent before
-  a `play` and overtaken by it: in doubt it is silent. A `mute: false` from before a `stop` begins
-  nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the same when the
-  list takes effect.
+  waits and was not sent after it,** for example for slow storage, also one from an `apply`. If that
+  one has no answer yet, it gets `cancelled`. **Commands for one input are carried out in the order
+  in which the engine accepted them,** whoever sent them. **Commands that come over one connection
+  take effect on what is wanted in the order in which they were sent,** also if the first has no
+  answer yet: volumes, play, stop and routes, also for a room that is reached through a group. So
+  all rooms to 90 and then the kitchen to 10 leaves the kitchen at 10. Answers can come in another
+  order, and what is heard can follow later. For this the engine compares, within one connection or
+  one stream of a browser, only what the client says: `sentMs` less `ageMs`. Over two connections
+  the times of the wishes decide. **Within one connection or one stream the order of sending wins,
+  for every command,** also when the newer one has taken effect already: what the newer one has set
+  stays, and the older one does only what the newer one does not touch, such as a Stop in the other
+  rooms of a group. A Stop is sent at 100 and a Play at 200, and the Play arrives first: the Play
+  stays. A `mute: true` is sent at 100 and a `mute: false` at 200, and the mute arrives last: the
+  room stays audible. If nothing is left to do for the older one, it gets `newer_command`, also a
+  `stop`. **That what makes it quieter is always done decides only between different people, or
+  where the order cannot be known,** such as over two connections or without `sentMs`: in doubt it
+  is silent. A `mute: false` from before a `stop` begins nothing: in a stopped room it changes only
+  the mute. A `stop` in an `apply` does the same when the list takes effect.
 
 ## 4. The aim for outputs
 
