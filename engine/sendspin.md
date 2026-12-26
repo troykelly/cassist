@@ -81,7 +81,8 @@ and X25519 from `curve25519-dalek`, as `ring` has no lasting keys for it.
   copies on the stack, and `snow` and `ring` do not wipe what they work out from the keys, such as those of the ciphers. The
   same in pairing: the hashes and the arithmetic leave traces in memory.
 - **Tests:** both ciphers and all three kinds of keys, with both sides of our own. The specification publishes numbers only for
-  the names of keys, so another program has to show the rest.
+  the names of keys. In a review, an independent program in Python also came to the same keys with both sides, in the first
+  handshake. A released program has to show the rest.
 
 ## Pairing
 
@@ -90,7 +91,8 @@ Both sides, in all three ways, as state machines, and the cryptography behind a 
 exactly that, on the arithmetic of `crypto-bigint` and `curve25519-dalek`. No branch and no index in it depends on the code,
 but nobody has measured its time. **Tests:** the numbers of the draft step by step, its points that must be refused, the map to
 the curve against a simple one, both published pairing tokens, and whole pairings with the right code, a wrong one, and
-somebody in between. Not tried with another program.
+somebody in between. Also the numbers of an independent program in Python, written for a review after the same texts: that
+shows our reading twice, but no released program yet.
 
 - **The key leaves a device only sealed,** and only after the server has proven that it knows the code. Nobody in between
   gets it: each connection has another hash, which goes into the proof.
@@ -107,10 +109,11 @@ test lets two honest sides act at random, with messages that cross: neither may 
 
 - **Each start of a source opens one stream at most,** and there is no second start while the first one counts. A stop
   ends that, but not what the device may still do: after start, stop and start again, it may open two streams, and the
-  sound of both is used. **A source that was never asked** closes the connection. After a stop, its sound can still be on its way, so
-  that is no fault, but it is marked to be thrown away. How long a source may go on so is not decided here: that needs a
-  clock.
-- **A client can refuse a pairing** and then stays as it was. The server takes back what that activation had changed.
+  sound of both is used. **A source that was never asked** closes the connection. After a stop, its sound can still be on
+  its way, so that is no fault, but it is marked to be thrown away. How long a source may go on so is not decided here:
+  that needs a clock.
+- **A client can refuse a pairing,** and its answer can get lost. So an activation with a pairing changes nothing else: no
+  roles, and not whether something plays. Whatever has to change goes into one before it.
 
 ## The store for keys
 

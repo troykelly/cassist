@@ -58,11 +58,11 @@ pub struct Server {
     source_is_open: bool,
     /// Whether we still want the sound of the source.
     source_is_wanted: bool,
-    /// Pairings that we have asked for, and the client has not answered yet, with what each of
-    /// them makes active. A client can refuse one, and then stays as it was.
-    asked: Vec<(u32, Active)>,
-    /// What the client had for certain before the first of these.
-    before: Active,
+    /// The last of the pairings that the client has answered.
+    answered: u32,
+    /// Whether it had taken one before those without an answer. It can refuse one, and then stays as
+    /// it was.
+    was_pairing: bool,
     /// A handshake came before the answer to a pairing, and the answer is lost. So nobody knows what
     /// is active at the client, until we send an activation that it cannot refuse.
     is_unsure: bool,
@@ -83,16 +83,13 @@ impl Server {
             starts: 0,
             source_is_open: false,
             source_is_wanted: false,
-            asked: Vec::new(),
-            before: Active::default(),
+            answered: 0,
+            was_pairing: false,
             is_unsure: false,
         }
     }
 
-    /// Look again after each message: a client that refuses a pairing takes back what that
-    /// activation has changed. Roles that came with it are gone then, and the others are those of
-    /// before: if the owner has changed what they allow since, ask
-    /// [`roles_for`](super::super::rules::roles_for) again and send a new activation.
+    /// Look again after each message: if the client refuses a pairing, it is gone from here.
     pub fn active(&self) -> Active {
         self.active
     }
@@ -128,9 +125,9 @@ impl Server {
             }
             (Phase::Handshake, Some(Message::Handshake(_))) => {
                 self.phase = Phase::NewKeys;
+                self.is_unsure |= self.answered < self.pairings;
                 self.pairings = 0;
-                self.is_unsure |= !self.asked.is_empty();
-                self.asked.clear();
+                self.answered = 0;
                 return Ok(());
             }
             (Phase::Hello | Phase::Greeted | Phase::NewKeys, _)
@@ -192,21 +189,14 @@ impl Server {
 
     /// The client has taken a pairing, or refused it (§10.7). It answers each one, and in order.
     fn answered(&mut self, index: u32, is_taken: bool) {
-        let Some(place) = self.asked.iter().position(|(one, _)| *one == index) else {
+        if index <= self.answered || index > self.pairings {
             return;
-        };
-        let (_, taken) = self.asked[place];
-        self.asked.drain(..=place);
+        }
+        self.answered = index;
         if is_taken {
-            self.before = taken;
-        } else if self.asked.is_empty() {
-            let active = self.before;
-            self.told = self.told.both(active.roles);
-            self.active = active;
-            // What we began meanwhile, the client has not looked at.
-            let gone = lost(self.streams, active.roles, self.plays());
-            self.streams = self.streams.without(gone);
-            self.source_is_wanted &= self.plays() && active.roles.has(Role::Source);
+            self.was_pairing = true;
+        } else if index == self.pairings && !self.was_pairing {
+            self.active.activities.remove(Activity::Pairing);
         }
     }
 
@@ -240,31 +230,26 @@ impl Server {
     /// has to end first. Always name the roles in it: if the client has refused the one before,
     /// "as they were" would mean something else there than here.
     ///
-    /// Also `false` for a pairing that takes a role away. A client that refuses such a pairing never
-    /// lost the role, so it would not tell its state again, and if we never hear the refusal, we
-    /// would wait for that for ever. If a role has to go, as with new keys that allow none, first
-    /// send an activation without a pairing: no key forbids that, and no client can refuse it so.
-    /// The same after a handshake that came before the answer to a pairing. Send the two directly
-    /// after each other: in between, the connection counts as idle, and another server could take
-    /// its place.
+    /// Also `false` for a pairing that changes anything else, roles or playback. The client can refuse
+    /// it, and we may never hear that. Then we would send sound that it does not want, or wait for a
+    /// state that it does not tell again. So first send an activation without a pairing: no key
+    /// forbids that, and no client can refuse it so. The same after a handshake that came before the
+    /// answer to a pairing. Send the two directly after each other: in between, the connection
+    /// can count as idle, and another server could take its place.
     pub fn activate(&mut self, next: Active) -> bool {
         let may = matches!(self.phase, Phase::Greeted | Phase::Active | Phase::NewKeys);
         let pairs = next.activities.has(Activity::Pairing);
-        let takes_away = !self.active.roles.without(next.roles).is_empty();
-        if !may || !self.to_end(next).is_empty() || pairs && (takes_away || self.is_unsure) {
+        let plays = next.activities.has(Activity::Playback);
+        let changes = next.roles != self.active.roles || plays != self.plays();
+        if !may || !self.to_end(next).is_empty() || pairs && (changes || self.is_unsure) {
             return false;
         }
         self.phase = Phase::Active;
         if pairs {
-            if self.asked.is_empty() {
-                self.before = self.active;
-            }
             self.pairings += 1;
-            self.asked.push((self.pairings, next));
         } else {
-            // This one cannot be refused, so it says alone what is active now. The client has kept
-            // the state of each role that it had, and so have we, as no pairing takes one away.
-            self.asked.clear();
+            self.answered = self.pairings;
+            self.was_pairing = false;
             self.is_unsure = false;
         }
         // Whoever comes back has to tell its state again.

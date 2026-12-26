@@ -281,7 +281,7 @@ fn after_a_stop_the_sound_is_thrown_away() {
 /// Found in review: a client that refuses a pairing stays as it was, and so must we.
 #[test]
 fn a_pairing_that_was_refused_changes_nothing() {
-    let pair = active(&[Activity::Pairing], ALL);
+    let pair = active(&[Activity::Pairing, Activity::Playback], ALL);
     let abort = |index, reason| {
         FromClient::PairAbort(pair::ClientAbort {
             pairing_index: index,
@@ -312,13 +312,12 @@ fn a_pairing_that_was_refused_changes_nothing() {
     assert_eq!(server.active(), playing());
 
     // The first one counts, the second one does not.
-    let other = active(&[Activity::Pairing, Activity::Playback], ALL);
     let mut server = ready();
-    server.activate(other);
+    server.activate(pair);
     server.activate(pair);
     server.take(Some(&pending(1))).unwrap();
     server.take(Some(&refuse(2))).unwrap();
-    assert_eq!(server.active(), other);
+    assert_eq!(server.active(), pair);
     assert!(server.start(Stream::Player));
 
     // Any other end is one of a pairing that was taken. And what follows is not touched.
@@ -338,16 +337,26 @@ fn a_pairing_that_was_refused_changes_nothing() {
 /// ours. The client has lost no role then and tells nothing again, so we must still know its state.
 #[test]
 fn a_refusal_that_nobody_hears_costs_no_state() {
-    let pair = active(&[Activity::Pairing], ALL);
+    let pair = active(&[Activity::Pairing, Activity::Playback], ALL);
     let refuse = FromClient::PairAbort(pair::ClientAbort {
         pairing_index: 1,
         reason: Some(pair::AbortReason::MethodNotSupported),
     });
-    // The only way to lose one.
+    // It must change nothing else.
     let mut server = ready();
-    assert!(!server.activate(active(&[Activity::Pairing], &[Role::Player])));
-    assert_eq!((server.active(), server.pairing_index()), (playing(), 0));
+    let playback = Activity::Playback;
+    for next in [
+        active(&[Activity::Pairing], ALL),
+        active(&[Activity::Pairing, playback], &[Role::Player]),
+    ] {
+        assert!(!server.activate(next));
+        assert_eq!((server.active(), server.pairing_index()), (playing(), 0));
+    }
+    // Neither may it begin to play, or bring a role.
+    assert!(server.activate(active(&[], ALL)) && !server.activate(pair));
+    assert!(server.activate(active(&[playback], &[Role::Player])) && !server.activate(pair));
 
+    let mut server = ready();
     assert!(server.activate(pair) && server.activate(playing()));
     server.take(Some(&refuse)).unwrap();
     assert!(server.start(Stream::Player) && server.start_source());
@@ -376,15 +385,6 @@ fn a_refusal_that_nobody_hears_costs_no_state() {
     assert!(server.activate(playing()) && server.activate(pair));
     server.take(Some(&refuse)).unwrap();
     assert_eq!(server.active(), playing());
-
-    // A role that came with the pairing goes with it.
-    let mut server = ready();
-    let few = active(&[Activity::Playback], &[Role::Player]);
-    server.activate(few);
-    assert!(server.activate(active(&[Activity::Playback, Activity::Pairing], ALL)));
-    server.take(Some(&refuse)).unwrap();
-    assert_eq!(server.active(), few);
-    assert!(server.start(Stream::Player) && !server.start(Stream::Artwork));
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn at_random_two_honest_sides_never_quarrel() {
         Sound,
     }
     let (mut opened, mut sounds, mut unwanted, mut handshakes) = (0, 0, 0, 0);
-    let (mut refusals, mut unheard) = (0, 0);
+    let (mut refusals, mut unheard, mut streams) = (0, 0, 0);
     for _ in 0..2_000 {
         let mut server = Server::new();
         let mut client = Client::new(true);
@@ -601,8 +601,16 @@ fn at_random_two_honest_sides_never_quarrel() {
         let mut is_unsure = false;
         for _ in 0..300 {
             // Once all has arrived, both sides think the same, also after refusals that crossed.
-            if down.is_empty() && up.is_empty() && !is_unsure {
-                assert_eq!(server.active(), client.active());
+            if down.is_empty() && up.is_empty() {
+                let (mut ours, mut theirs) = (server.active(), client.active());
+                if is_unsure {
+                    ours.activities.remove(Activity::Pairing);
+                    theirs.activities.remove(Activity::Pairing);
+                }
+                assert_eq!(ours, theirs);
+                for stream in [Stream::Player, Stream::Artwork] {
+                    assert_eq!(server.streams().has(stream), client.is_streaming(stream));
+                }
             }
             match throw(12) {
                 0..=2 => {
@@ -657,9 +665,6 @@ fn at_random_two_honest_sides_never_quarrel() {
                         if matches!(message, FromClient::PairAbort(_)) {
                             refusals += 1;
                             unheard += u32::from(read.is_none());
-                            // Nobody plays any more if nobody did before the pairing.
-                            is_wanted &= server.active().activities.has(Activity::Playback)
-                                && server.active().roles.has(Role::Source);
                         }
                     }
                     Some(Sent::Sound) => {
@@ -674,8 +679,11 @@ fn at_random_two_honest_sides_never_quarrel() {
                     let next = match throw(5) {
                         0 => playing(),
                         1 => active(&[], ALL),
-                        2 => active(&[Activity::Pairing], ALL),
-                        3 => active(&[Activity::Pairing, Activity::Playback], ALL),
+                        2 | 3 => {
+                            let mut next = server.active();
+                            next.activities.add(Activity::Pairing);
+                            next
+                        }
                         _ => active(&[Activity::Playback], &[Role::Player]),
                     };
                     let ends = server.to_end(next);
@@ -694,7 +702,26 @@ fn at_random_two_honest_sides_never_quarrel() {
                     is_wanted = true;
                     down.push_back(asks_source(SourceCommand::Start));
                 }
-                8 if throw(4) == 0 => {
+                8 if throw(2) == 0 => {
+                    let start = if throw(2) == 0 && server.start(Stream::Player) {
+                        server::StreamStart {
+                            player: Some(pcm()),
+                            ..Default::default()
+                        }
+                    } else if server.start(Stream::Artwork) {
+                        server::StreamStart {
+                            artwork: Some(super::super::wire::Artwork {
+                                channels: Vec::new(),
+                            }),
+                            ..Default::default()
+                        }
+                    } else {
+                        continue;
+                    };
+                    streams += 1;
+                    down.push_back(FromServer::StreamStart(start));
+                }
+                8 if throw(2) == 0 => {
                     is_wanted = false;
                     if server.stop_source() {
                         down.push_back(asks_source(SourceCommand::Stop(None)));
@@ -736,5 +763,8 @@ fn at_random_two_honest_sides_never_quarrel() {
         opened > 100 && sounds > 100 && unwanted > 100 && handshakes > 100,
         "{opened} {sounds} {unwanted} {handshakes}"
     );
-    assert!(refusals > 100 && unheard > 10, "{refusals} {unheard}");
+    assert!(
+        refusals > 100 && unheard > 10 && streams > 100,
+        "{refusals} {unheard} {streams}"
+    );
 }
