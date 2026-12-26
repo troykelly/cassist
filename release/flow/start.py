@@ -28,7 +28,7 @@ PACKAGES = {"release", "release.authority", "release.inventory", "release.flow"}
 # .github/CODEOWNERS must name exactly them. Both are compared at every start.
 OWNER = "@troykelly"
 # What release-build.yml runs or reads from release/. A path with "/" at its end is a whole folder.
-BUILD = {"release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
+BUILD = {"release/checkout.py", "release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
          "release/ha_integration.py", "release/rights/__init__.py", "release/rights/engine.py",
          "release/rights/selections.json", "release/rights/upstream/"}
 OWNED = BUILD | {path for path in MODULES.values() if path} | {
@@ -48,8 +48,8 @@ FOLDERS = {  # Exactly these files, and no others.
 TOP = {"release/__init__.py", "release/versions.py"}
 NAMES = {"__init__", "versions", "authority", "inventory", "flow"}
 NEVER = re.compile(r"(.*/)?(__pycache__/.*|(sitecustomize|usercustomize|conftest)\.py|[^/]*\.(pyc|pyo|so|pth))")
-# At the top of the repository, tools take these by their name alone: cargo and rustup, wherever they are started there.
-TOOLS = {".cargo", "rust-toolchain"}
+# cargo and rustup take these by their name alone, from the folder where they are started and from all above it.
+TOOLS = {".cargo", "rust-toolchain", "rust-toolchain.toml"}
 AFTER_APPROVAL = {"approved", "publish", "check"}
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -95,21 +95,16 @@ def check_files(paths):
         require(not beside, f"{path}: Python would load it instead of {''.join(beside)}")
 
 
-def check_top(root, commit):
-    """Nothing at the top may bear a name by which Python, cargo or rustup would load it. The build starts there.
+def check_names(root, commit):
+    """Nothing may bear a name by which Python, cargo or rustup would load it.
 
-    The build shuts these ways itself: Python runs isolated, and the compiler is named. This is the second lock.
+    The build shuts these ways itself: Python runs isolated, the compiler is named, and cargo starts at the top, where
+    release/rights/engine.py refuses its configuration. This is the second lock.
     """
-    names = git(root, "ls-tree", "-z", "--name-only", commit).decode().split("\0")[:-1]
-    wrong = sorted(name for name in names if name.split(".")[0] in sys.stdlib_module_names
-                   or name in TOOLS or name.removesuffix(".toml") in TOOLS)
-    require(not wrong, f"at the top of the repository, a tool could load this by its name: {', '.join(wrong)}")
-    # Git would write other bytes into the checkout than the commit has, and call it unchanged. The build runs from there.
-    everything = git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")[:-1]
-    attributes = [path for path in everything if path.split("/")[-1] == ".gitattributes"]
-    require(not attributes, f"{', '.join(attributes)}: with such a file, Git can write other bytes into the checkout than "
-                            "the commit has, and the release is built from the checkout. Take it out of the commit. If you "
-                            "need its lines on your own computer, put them into .git/info/attributes, which is never committed")
+    paths = git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")[:-1]
+    wrong = sorted({path.split("/")[0] for path in paths if path.split("/")[0].split(".")[0] in sys.stdlib_module_names}
+                   | {path for path in paths if TOOLS & set(path.split("/"))})
+    require(not wrong, f"a tool could load this by its name: {', '.join(wrong)}")
 
 
 def check_list(root, commit):
@@ -178,7 +173,7 @@ def prepare(root, commit, step):
     require(git(root, "cat-file", "-t", commit).strip() == b"commit", "not a commit")
     found = tree(root, commit)
     check_files(found)
-    check_top(root, commit)
+    check_names(root, commit)
     check_list(root, commit)
     check_owners(git(root, "cat-file", "blob", f"{commit}:.github/CODEOWNERS").decode())
     if step in AFTER_APPROVAL:

@@ -179,10 +179,17 @@ class BuildTests(unittest.TestCase):
         """Whatever lies there, the build's programs take Python's own modules, and the named compiler."""
         workflow = (ROOT / ".github/workflows/release-build.yml").read_text()
         started = re.findall(r"python3 (.*?)(?: --| pack| check| \"\$)", workflow)
-        self.assertEqual(started, [f"-I -B {place}release/{name}.py" for place, name in (
-            ("", "engine_build"), ("", "engine_archive"), ("", "engine_archive"), ("/src/", "engine_trial"),
-            ("", "ha_integration"))])
+        self.assertEqual(started, [f"-I -S -B {program}" for program in (
+            "-", "release/engine_build.py", "release/engine_archive.py", "-", "release/engine_archive.py",
+            "/src/release/engine_trial.py", "-", "release/ha_integration.py")])
         self.assertEqual(workflow.count("python3 -"), len(started))
+        # In each job that makes files, the comparison is the first command of all. After the engine's build it comes again.
+        compare = 'git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"\n'
+        self.assertEqual(workflow.count(compare), 3)
+        for job in ("engine", "home-assistant"):
+            steps = re.search(rf"\n  {job}:\n.*?\n    steps:\n(.*?)(?=\n  [a-z-]+:\n)", workflow, re.S)[1]
+            self.assertEqual(steps.split("run: ", 1)[1].split("\n")[0] + "\n", compare)
+        self.assertIn(f"again\n        run: {compare}      - name: Note the digest\n", workflow)
         runs = re.findall(r"docker run (?:.*\\\n)*.*", workflow)
         self.assertEqual([" -e RUSTUP_TOOLCHAIN " in run for run in runs if '"$RUST_IMAGE"' in run], [True, True])
         with tempfile.TemporaryDirectory() as scratch:
@@ -194,23 +201,23 @@ class BuildTests(unittest.TestCase):
             for program in sorted(programs - {"release/engine_trial.py"}):
                 for where in (top, top.parent):
                     with self.subTest(program=program, where=where):
-                        done = subprocess.run([sys.executable, "-I", "-B", top / program, "--help"], cwd=where,
+                        done = subprocess.run([sys.executable, "-I", "-S", "-B", top / program, "--help"], cwd=where,
                                               capture_output=True, text=True)
                         self.assertEqual((done.returncode, "PLANTED" in done.stdout + done.stderr), (0, False), done.stderr)
-            done = subprocess.run([sys.executable, "-I", "-B", top / "release/engine_trial.py"], cwd=top,
+            done = subprocess.run([sys.executable, "-I", "-S", "-B", top / "release/engine_trial.py"], cwd=top,
                                   capture_output=True, text=True)
             self.assertIn("Packed player refused:", done.stderr)  # Its own first check, whatever this computer is.
-            # Nor is anything else taken from there, also not later and under a name that Python does not know.
+            # Nor is anything else taken from there, not by `release` itself, not later, not under a name unknown to Python.
             (top / "planted.py").write_text("raise SystemExit('PLANTED')\n")
-            versions = top / "release/versions.py"
-            good = versions.read_text()
-            versions.write_text("import planted\n" + good)
-            for program in sorted(programs):
-                with self.subTest(program=program):
-                    done = subprocess.run([sys.executable, "-I", "-B", top / program, "--help"], cwd=top,
-                                          capture_output=True, text=True)
-                    self.assertIn("No module named 'planted'", done.stderr)
-            versions.write_text(good)
+            for file in (top / "release/versions.py", top / "release/__init__.py"):
+                good = file.read_text()
+                file.write_text("import planted\n" + good)
+                for program in sorted(programs):
+                    with self.subTest(program=program, file=file.name):
+                        done = subprocess.run([sys.executable, "-I", "-S", "-B", top / program, "--help"], cwd=top,
+                                              capture_output=True, text=True)
+                        self.assertIn("No module named 'planted'", done.stderr)
+                file.write_text(good)
             # The old way of starting them did load such a file, so this test would notice it.
             done = subprocess.run([sys.executable, "-B", "-m", "release.ha_integration", "--help"], cwd=top,
                                   capture_output=True, text=True)

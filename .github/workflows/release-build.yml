@@ -63,6 +63,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Compare the checkout with the commit
+        # Git's own settings could have changed it unnoticed. Before anything else runs from it.
+        run: git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"
       - name: Fetch the locked dependencies
         # The licence check resolves all four targets.
         run: |
@@ -86,10 +89,12 @@ jobs:
               git config --global --add safe.directory /src
               start=()
               [[ $TARGET != aarch64-* ]] || start=(--start-package /inputs/start.deb)
-              python3 -I -B release/engine_build.py --commit "$COMMIT" --target "$TARGET" "${start[@]}" --output /tmp/input
-              python3 -I -B release/engine_archive.py pack --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
+              python3 -I -S -B release/engine_build.py --commit "$COMMIT" --target "$TARGET" "${start[@]}" --output /tmp/input
+              python3 -I -S -B release/engine_archive.py pack --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
                 --input /tmp/input --output /files
             '
+      - name: Compare the checkout with the commit again
+        run: git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"
       - name: Note the digest
         id: digest
         run: |
@@ -103,13 +108,13 @@ jobs:
             -e ASSET -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$DEBIAN_IMAGE" bash -euo pipefail -c '
               apt-get -qq -o APT::Update::Error-Mode=any update
               DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends alsa-utils ffmpeg python3
-              python3 -I -B release/engine_archive.py check --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
+              python3 -I -S -B release/engine_archive.py check --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
                 --output /files
               useradd --create-home listener
               cd /home/listener
               runuser -u listener -- tar -xf "/files/$ASSET"
               exec runuser -u listener -- timeout --kill-after=10s 5m \
-                python3 -I -B /src/release/engine_trial.py "${ASSET%.tar}/cassist-engine"
+                python3 -I -S -B /src/release/engine_trial.py "${ASSET%.tar}/cassist-engine"
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.version
@@ -131,10 +136,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13.5'
+      - name: Compare the checkout with the commit
+        run: git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"
       - name: Pack
         run: |
           mkdir "$RUNNER_TEMP/files"
-          python3 -I -B release/ha_integration.py --version "$VERSION" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/files"
+          python3 -I -S -B release/ha_integration.py --version "$VERSION" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/files"
       - name: Note the digest
         id: digest
         run: |

@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -12,10 +13,11 @@ import subprocess
 import sys
 import zipfile
 
-if __name__ == "__main__":  # Started with -I. The top of the repository is searched for `release` and nothing else.
-    sys.path.append(str(Path(__file__).resolve().parents[1]))
-    import release
-    sys.path.pop()
+if __name__ == "__main__":  # Started with -I -S. Only `release` comes from the repository, by its exact file.
+    _spec = importlib.util.spec_from_file_location("release", Path(__file__).resolve().with_name("__init__.py"),
+                                                   submodule_search_locations=[str(Path(__file__).resolve().parent)])
+    sys.modules["release"] = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(sys.modules["release"])
 
 from release.versions import Version, platform_versions
 

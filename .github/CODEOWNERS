@@ -13,6 +13,7 @@
 /release/__init__.py @troykelly
 /release/authority/__init__.py @troykelly
 /release/authority/policy.py @troykelly
+/release/checkout.py @troykelly
 /release/engine_archive.py @troykelly
 /release/engine_build.py @troykelly
 /release/engine_trial.py @troykelly
