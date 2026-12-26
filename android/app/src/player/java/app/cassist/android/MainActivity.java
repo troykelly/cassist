@@ -20,6 +20,7 @@ import android.widget.AdapterView;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -215,7 +216,12 @@ public class MainActivity extends Activity {
     }
 
     private String licence() {
-        try (var file = getResources().openRawResource(R.raw.apache_2_0)) { return new String(file.readAllBytes(), StandardCharsets.UTF_8); }
+        try (var file = getResources().openRawResource(R.raw.apache_2_0)) {
+            var text = new ByteArrayOutputStream();
+            var part = new byte[4096];
+            for (int count; (count = file.read(part)) >= 0;) text.write(part, 0, count); // readAllBytes() is not on Android 12.
+            return new String(text.toByteArray(), StandardCharsets.UTF_8);
+        }
         catch (IOException broken) { throw new UncheckedIOException(broken); }
     }
 
