@@ -816,8 +816,11 @@ the others:
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
      never `paired: false`. A browser that is paired but has no access now gets 503 with
-     `no_access_now` and `noAccess`, as in the [v1 API](../v1/README.md#errors-limits-and-cost), and
-     keeps its cookie. **`session` never deletes a cookie, also not with `paired: false`,** and a
+     `no_access_now` and `Retry-After: 60`, here and for `watch`, `request` and `move`. It keeps its
+     cookie. The answer has the usual form of section 9 and, only with this type, `noAccess` beside
+     `error`: `{type, title, status, error, noAccess}`. The word is that of `pairings` in section
+     12. Under `/v1` the form is that of the [v1 API](../v1/README.md#errors-limits-and-cost),
+     without `error`. **`session` never deletes a cookie, also not with `paired: false`,** and a
      page sends `leave` only after a tap. A pairing can come back, for example when the clock of the
      computer Cassist runs on was wrong for a while. So a page that is not paired asks `session`
      again when it is opened or seen, at most once a minute. The page calls it when it is loaded,

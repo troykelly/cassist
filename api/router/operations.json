@@ -5295,7 +5295,8 @@
     "rate_limited",
     "too_large",
     "unavailable",
-    "unknown_field"
+    "unknown_field",
+    "no_access_now"
    ]
   },
   "leave": {
@@ -5379,7 +5380,8 @@
     "rate_limited",
     "too_large",
     "unavailable",
-    "unknown_field"
+    "unknown_field",
+    "no_access_now"
    ]
   },
   "arrive": {
@@ -5560,7 +5562,8 @@
     "too_large",
     "too_many_windows",
     "unavailable",
-    "unknown_field"
+    "unknown_field",
+    "no_access_now"
    ],
    "line": {
     "oneOf": [
@@ -5750,7 +5753,8 @@
     "too_large",
     "unavailable",
     "unknown_field",
-    "unsupported_operation"
+    "unsupported_operation",
+    "no_access_now"
    ]
   }
  },
@@ -6104,6 +6108,11 @@
    "status": 409,
    "message": "The list is full. Nothing was added.",
    "next": "Take something out first, or add less."
+  },
+  "no_access_now": {
+   "status": 503,
+   "message": "This device has no access now.",
+   "next": "Keep its pairing, and try again after the time in Retry-After."
   }
  },
  "words": {
