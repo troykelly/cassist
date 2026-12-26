@@ -1021,7 +1021,7 @@ class PrivateInstallTest(unittest.TestCase):
         folder = self.home / '.local/state/cassist-player'
         (folder / 'identity').mkdir(parents=True, mode=0o700)
         folder.chmod(0o700)
-        (folder / 'identity/key').write_text('key')
+        (folder / 'identity/key.der').write_text('key')
         lan = {**self.LAN, 'state': str(folder)}
         self.edit_record(active={**self.record()['active'], 'lan': lan})
         self.install()
@@ -1149,7 +1149,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('It was last on at 192.168.1.20 port 8443. Neither rollback nor upgrade turns it on again.',
                       '\n'.join(self.healthy_output()))
         self.assertNotIn('--state', self.unit.read_text())
-        self.assertEqual((folder / 'identity/key').read_text(), 'key')
+        self.assertEqual((folder / 'identity/key.der').read_text(), 'key')
         # Going forward again never opens a port by itself.
         self.installer().rollback()
         self.assertFalse(self.socket.exists() or (self.state / 'socket-active').exists())
@@ -1159,7 +1159,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
         self.allow_lan()
         self.assertIn('To turn it on: lan on --address', '\n'.join(self.healthy_output()))
-        self.assertEqual((folder / 'identity/key').read_text(), 'key')
+        self.assertEqual((folder / 'identity/key.der').read_text(), 'key')
 
     def test_going_back_keeps_network_control_if_both_versions_have_it(self):
         self.with_lan()
@@ -1379,6 +1379,14 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertIsNone(self.record()['active']['lan'])
             self.assertFalse((self.state / 'socket-active').exists())
             self.assertTrue((self.state / 'active').exists())
+
+    def test_the_wait_for_network_control_covers_one_slow_trial(self):
+        source = (Path(private_install.__file__).resolve().parents[2] / 'engine/src/local_player/lan.rs').read_text()
+        limits = [re.findall(rf'(?m)^{words} Duration::from_secs\((\d+)\)[;,]$', source) for words in (
+            '    first_pause:', 'const LATER_CHECK_LIMIT: Duration =', '    patience:')]
+        self.assertEqual([len(found) for found in limits], [1, 1, 1])
+        needed = sum(int(found[0]) for found in limits) - Installer.stable_seconds
+        self.assertGreaterEqual(Installer.lan_seconds, needed)
 
     def test_a_busy_computer_gets_time_for_network_control(self):
         self.install()
@@ -1695,7 +1703,7 @@ class PrivateInstallTest(unittest.TestCase):
                         self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
                         self.assertNotIn(f'start {private_install.SOCKET}', (self.state / 'calls').read_text()[calls:])
                         self.assertTrue(self.guards(folder))
-                        self.assertTrue((self.state / 'active').exists() and (folder / 'identity/key').exists())
+                        self.assertTrue((self.state / 'active').exists() and (folder / 'identity/key.der').exists())
 
     def test_repairing_an_interrupted_run_opens_no_port(self):
         self.with_lan()
@@ -2676,6 +2684,110 @@ os.{0} = broken
         self.assertEqual([path.name for path in folder.iterdir()], ['notes'])
         self.assertFalse(self.root.exists())
 
+    def test_only_the_files_of_the_player_are_deleted_with_the_pairings(self):
+        folder, _ = self.with_lan()
+        for name, files in private_install.LAN_FILES.items():
+            (folder / name).mkdir(exist_ok=True)
+            for file in files:
+                (folder / name / file).write_text('ours')
+        mine = folder / 'identity/holiday'
+        mine.mkdir()
+        (mine / 'key.der').write_text('mine')
+        (folder / 'identity/new.tmp').unlink()
+        (folder / 'identity/new.tmp').symlink_to(mine / 'key.der')  # The player never makes a link.
+        tool = self.installer()
+        tool.uninstall(delete_pairings=True)
+        self.assertEqual(sorted(str(path.relative_to(folder)) for path in folder.rglob('*')),
+                         ['identity', 'identity/holiday', 'identity/holiday/key.der', 'identity/new.tmp'])
+        said = '\n'.join(tool.output)
+        self.assertIn(f'    {folder}/identity/holiday/key.der\n    {folder}/identity/new.tmp\n', said + '\n')
+        self.assertIn('may still be there', said)  # A file of the player's name is left.
+        self.assertNotIn('Deleted the key', said)
+        self.assertNotIn('Kept', said)
+
+    def test_what_is_said_after_deleting_the_pairings_is_true(self):
+        folder, _ = self.with_lan()
+
+        def words():
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+            said = '\n'.join(tool.output)
+            self.assertNotIn('Kept', said)
+            self.load_world('with lan')
+            return said, 'Deleted the key' in said, 'may still be there' in said
+        self.assertEqual(words()[1:], (True, False))
+        for number in range(25):
+            (folder / f'identity/photo{number:02}').write_text('mine')
+        said, *truth = words()
+        self.assertEqual(truth, [True, False])
+        self.assertIn(f'    {folder}/identity/photo00', said)
+        self.assertIn('    and 5 more', said)
+        self.assertNotIn('photo20', said)
+        (folder / 'identity/key.der').rename(folder / 'identity/old')
+        (folder / 'identity/key.der').symlink_to('old')
+        said, *truth = words()
+        self.assertEqual(truth, [False, True])
+        self.assertIn(f'    {folder}/identity/key.der\n    {folder}/identity/old', said)
+
+    def test_every_file_of_the_player_is_known(self):
+        engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'
+        for folder, sources in (('identity', ('local_player/identity.rs', 'acme/store.rs')),
+                                ('pairings', ('local_player/identity/restore.rs',))):
+            found = {name for path in sources for name in
+                     re.findall(r'(?m)^const \w+: &str = "([a-z][a-z.-]*)";', (engine / path).read_text())}
+            self.assertEqual(found, set(private_install.LAN_FILES[folder]), folder)
+
+    def test_nothing_is_deleted_where_something_is_mounted(self):
+        """With the kernel's own mounts, also a folder of the same disk that is mounted at another place."""
+        script = '''import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import private_install as tool
+world = Path(sys.argv[2])
+one = tool.Installer.__new__(tool.Installer)
+one.root, one.env, one.uid = world / 'root', {'XDG_RUNTIME_DIR': str(world / 'run')}, os.getuid()
+one.step, one.say, one.hand_started = lambda *_: None, print, lambda: False
+one.build_dir = one.root / 'build'
+state, mine = world / 'state', world / 'mine'
+def fresh():
+    subprocess.run(['rm', '-rf', state, one.root], check=True)
+    for name, files in tool.LAN_FILES.items():
+        (state / name / 'deep').mkdir(parents=True)
+        for file in files: (state / name / file).write_text('ours')
+    state.chmod(0o700)
+    (one.build_dir / 'target').mkdir(parents=True)
+    (one.build_dir / tool.SCRATCH).touch()
+mine.mkdir()
+for name in ('photo', 'key.der', tool.SCRATCH): (mine / name).write_text('mine')
+def state_folder(): one.delete_state_folder(state)
+for place, delete in ((state, state_folder), (state / 'identity', state_folder), (state / 'pairings', state_folder),
+                      (state / 'identity/deep', state_folder), (one.build_dir, one.clear_build),
+                      (one.build_dir / 'target', one.clear_build)):
+    fresh()
+    subprocess.run(['mount', '--bind', mine, place], check=True)
+    try:
+        delete()
+        sys.exit(f'{place}: not refused')
+    except tool.Refused as error:
+        assert f'Something is mounted at {place}' in str(error), error
+    finally:
+        subprocess.run(['umount', place], check=True)
+    assert all((mine / name).read_text() == 'mine' for name in ('photo', 'key.der')), place
+fresh()
+for name in tool.LAN_FILES: (state / name / 'deep').rmdir()
+state_folder()
+one.clear_build()
+assert not state.exists() and not one.build_dir.exists()
+print('all as expected')'''
+        enter = ['unshare', '--user', '--map-root-user', '--mount']
+        if subprocess.run([*enter, 'true'], capture_output=True).returncode:
+            self.skipTest('no mount namespace here')
+        with tempfile.TemporaryDirectory() as world:
+            tool = Path(private_install.__file__).parent
+            done = subprocess.run([*enter, sys.executable, '-B', '-c', script, tool, world], capture_output=True,
+                                  text=True)
+        self.assertEqual((done.returncode, done.stdout.splitlines()[-1:]), (0, ['all as expected']), done.stderr)
+
     def test_pairings_are_not_deleted_while_they_are_in_use(self):
         folder, _ = self.with_lan()
         fd = os.open(folder, os.O_RDONLY)
@@ -2685,7 +2797,7 @@ os.{0} = broken
                 self.installer().uninstall(delete_pairings=True)
         finally:
             os.close(fd)
-        self.assertEqual((folder / 'identity/key').read_text(), 'key')
+        self.assertEqual((folder / 'identity/key.der').read_text(), 'key')
         self.installer().uninstall(delete_pairings=True)  # The record still named the folder.
         self.assertFalse(folder.exists() or self.root.exists())
 
@@ -2704,7 +2816,7 @@ os.{0} = broken
         tool.hand_started = swap
         with self.assertRaises(OSError):
             tool.delete_state_folder(folder)
-        self.assertEqual((moved / 'identity/key').read_text(), 'key')
+        self.assertEqual((moved / 'identity/key.der').read_text(), 'key')
 
     def test_a_port_that_does_not_close_is_never_called_closed(self):
         self.with_lan()
@@ -2766,7 +2878,7 @@ os.{0} = broken
         stops = [line.split()[2] for line in (self.state / 'calls').read_text().splitlines() if ' stop ' in line]
         self.assertEqual(stops[:2], [private_install.SOCKET, UNIT])
         self.assertIn(f'Kept {folder}: it holds the key and the paired devices', output)
-        self.assertEqual((folder / 'identity/key').read_text(), 'key')
+        self.assertEqual((folder / 'identity/key.der').read_text(), 'key')
         self.assertFalse(self.socket.exists() or self.unit.exists() or self.root.exists())
         self.load_world('with lan')
         (self.state / 'stuck-socket').touch()
@@ -2781,7 +2893,7 @@ os.{0} = broken
         folder, _ = self.with_lan()
 
         def kept():
-            self.assertEqual((folder / 'identity/key').read_text(), 'key')
+            self.assertEqual((folder / 'identity/key.der').read_text(), 'key')
 
         def gone():
             kept()
@@ -3246,10 +3358,10 @@ os.{0} = broken
     def test_health_needs_ten_stable_seconds_from_one_process(self):
         self.install()
         entry = self.record()['active']
-        self.assertEqual((Installer.stable_seconds, Installer.health_seconds), (10, 45))
+        self.assertEqual((Installer.stable_seconds, Installer.health_seconds), (10, 75))
         for restart_at, expected in ((None, 10), (9, 19), (40, None)):
             tool = self.installer()
-            tool.stable_seconds, tool.health_seconds = 10, 45
+            tool.stable_seconds, tool.health_seconds = 10, 75
             tool.service = lambda: {'ActiveState': 'active', 'MainPID':
                                     '2' if restart_at is not None and tool.now[0] >= restart_at else '1'}
             if restart_at == 40:  # Every process stays up for nine seconds.
@@ -3257,7 +3369,7 @@ os.{0} = broken
             with self.subTest(restart_at=restart_at):
                 reason = tool.healthy(entry)
                 self.assertEqual(reason, '' if expected else 'the player did not stay healthy for 10 seconds')
-                self.assertEqual(tool.now[0], expected or 45)
+                self.assertEqual(tool.now[0], expected or 75)
 
     def test_busy_is_neither_healthy_nor_failed(self):
         self.install()
