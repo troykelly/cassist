@@ -52,7 +52,7 @@ class Engine:
         if choice < .25:
             del self.now[kind][entry['id']]
         elif kind == 'outputs':
-            entry.update(self.random.choice(({'volume': self.random.randrange(101)}, {'volume': None}, {'reason': None}, {'reason': 'other_app'}, {'sync': 'joining', 'syncInSeconds': 9}, {'sync': 'in_sync', 'syncInSeconds': None},
+            entry.update(self.random.choice(({'volume': self.random.randrange(101)}, {'volume': None}, {'reason': None}, {'reason': 'other_app'}, {'sync': 'joining', 'syncInSeconds': 9}, {'sync': 'in_sync', 'syncInSeconds': None}, {'stillHeard': {'ms': None}}, {'stillHeard': {'ms': 4000}}, {'stillHeard': None},
                                              {'health': {'state': 'gaps', 'forMs': 1, 'message': 'x'}}, {'health': {'state': 'ok', 'forMs': None, 'message': None}})))
         elif kind == 'routes':
             entry.update(self.random.choice(({'mute': True}, {'mute': False}, {'gain': self.random.randrange(-900, 121)}, {'fade': None}, {'fade': {'to': None, 'leftMs': 5, 'curve': 'linear'}})), revision=f'r{self.random.random()}')
