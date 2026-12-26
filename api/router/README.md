@@ -30,11 +30,11 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 
 | List | Fields |
 | --- | --- |
-| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `waitsFor`, `startsInMs`, `can`, `whenUnheard`, `pausedByStop`, `lead`, `health`, `duck`, `player` |
+| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `waitsFor`, `startsInMs`, `can`, `whenUnheard`, `pausedByStop`, `lead`, `health`, `duck`, `player`, `revision` |
 | `buses` | `id`, `name`, `media`, `channels`, `createdBy`, `state`, `reason`, `revision` |
 | `outputs` | `id`, `name`, `kind`, `media`, `channels`, `available`, `connection`, `reason`, `listeners`, `members`, `volume`, `volumeUnread`, `can`, `delayMs`, `sync`, `syncInSeconds`, `exactSync`, `stillHeard`, `correctionMs`, `correctionRange`, `health`, `revision` |
 | `groups` | `id`, `name`, `outputs: [ids]`, `together`, `volume`, `createdBy`, `revision` |
-| `routes` | `id`, `from`, `to`, `media`, `gain`, `mute`, `fade`, `state`, `reason` |
+| `routes` | `id`, `from`, `to`, `media`, `gain`, `mute`, `fade`, `state`, `reason`, `temporary` |
 
 - `media` is `["audio"]` for now, so that video needs no new form later.
 - Input `state`: `stopped`, `playing`, `paused`, `failed` for a player, a `url` and an
@@ -64,7 +64,8 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   to the first two; fewer into more go channel by channel, and the rest is silent; **more into fewer
   is refused** with `format_unsupported`, so that nothing is ever mixed down by accident.
 - **Ids** have one form, `[A-Za-z0-9_-]{1,64}`, are opaque, and are kept over a restart, except
-  those of temporary inputs.
+  those of temporary inputs and of what was made with `saved: "not_on_disk"` (section 3). None is
+  ever given twice.
 - **No fixed number** of anything, except 200 outputs in a group; `no_capacity` says when the
   computer cannot do more, and nothing that runs is ended for it. For now, a sound has at most 8
   channels; more is refused, not cut.
@@ -76,6 +77,12 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   what is wrong although it may play. **`unknown`, if a kind can measure nothing, such as plain
   multicast; a client never shows that as good.** An output that nobody uses is `unknown` too,
   unless it was measured. More on request: `details` in section 3.
+- **A route sounds only if its `state` is `playing` and `mute` is false.** With any other `state`,
+  also one that a client does not know, it is shown as silent, whatever its `reason` says or does
+  not say. `mute` changes no `state`: a muted route of something that plays is `playing` with `mute:
+  true`, and is shown as muted. A bus into which nothing sounds is `stopped`, and a route from it is
+  `waiting`, both without a `reason` of their own: the client finds the reason at the routes into
+  that bus.
 - **Open words,** with those known today under `words` in operations.json (`[a-z][a-z0-9_]{0,63}`)
   in `kind`, `state`, `connection`, `reason`, `sync`, `can`, `code` and the `error` of `preparing`.
   A client shows a general text for one that it does not know.
@@ -124,8 +131,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   made for mixing, so it is never busy. **Left out, it is `refuse`** (`output_busy`), so nobody is
   interrupted by accident. Temporary inputs do not make an output busy. To remove an input or bus
   that plays somewhere needs `replace` too (`in_use`).
-  - It counts for a **new** route. If the route exists already, `refuse` and `mix` change nothing
-    for the others.
+  - It counts for a **new** route. If the route exists already, also one that is silent after a
+    crash, it is never `output_busy`, and `refuse` and `mix` change nothing for the others.
   - `replace` ends all other routes to this output, except those of temporary inputs. It never
     ends the inputs or buses themselves, and nothing in other rooms.
   - If the members of a Google speaker group are known, it counts in both directions: the group is
@@ -228,32 +235,44 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     `overlap`.
 - **`fade` and `crossfade` run in the engine** and go on if the client leaves. At the end of a
   crossfade, the route of `out` is gone. A new fade on the same thing begins at the gain of that
-  moment, so there is no jump. A `setRoute` during a fade ends it, and so does the end of the route.
-  **That is also how to stop a fade:** `setRoute` with `mute: false` and without `gain` holds the
-  gain of that moment. In a crossfade it stops both sides, each at its gain of that moment, and the
-  old route stays. A client sends it with `expect`: the end of a fade changes the `revision`, so a
-  stop that comes too late gets `stale`, and does not make a sound that has faded to silence loud
-  again. If somebody only changed another route there, and the fade still runs, it sends the stop
-  again with the new `revision`. For a group, `expect` names its outputs.
+  moment, so there is no jump. A `setRoute` during a fade ends it, and so does the end of the route;
+  only with `onlyDown` it can go on (section 3). **That is also how to stop a fade:** `setRoute`
+  with `mute: false` and without `gain` holds the gain of that moment. In a crossfade it stops both
+  sides, each at its gain of that moment, and the old route stays. A client sends it with `expect`:
+  the end of a fade changes the `revision`, so a stop that comes too late gets `stale`, and does not
+  make a sound that has faded to silence loud again. After `stale` the client shows what is so now,
+  and the person can tap again. For a group, `expect` names its outputs.
   - **If one side of a crossfade ends in another way,** because it is taken off or gets a `gain` of
     its own, the other goes on alone: `in` to its target, `out` back to its gain from before.
+    **`out` does not rise if `in` got a `gain` with `onlyDown`:** it goes on to its end. Nor if any
+    other command that ended `in` was late (section 3 says what late is): then it stays at its gain
+    of that moment.
   - A `fade` with `gain` on a muted route begins in silence and ends the mute.
   - Meanwhile, `gain` is that of the moment when the message was made. Curves: `linear` (left out:
     for `fade`) and `equal_power` (for `crossfade`). **A crossfade never fades into silence:**
     without `ifLate`, or with `adjust`, the old sound goes on, and the fade begins when the new one
     is in sync. If that never happens, because an address fails or a sender is missing, the old
     sound stays, and the route of `in` shows the reason. A client shows that, and does not wait for
-    an end. What else plays there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
-    and `mute: true` ends silent, and that gain counts when it is heard again. A player that comes
-    in starts only if the list says so (`transport`).
+    an end. The one exception is a drive that is lost during the fade (section 5). What else plays
+    there stays, so a crossfade is never `output_busy`. A `fade` with `gain` and `mute: true` ends
+    silent, and that gain counts when it is heard again. A player that comes in starts only if the
+    list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
-- **Several clients:** `expect: {ID: REVISION}` for the outputs, buses and groups that a client has
-  looked at. If somebody changed one, all is refused with `stale`. **A `revision` changes** when a
-  route to it begins or ends, or its gain or mute changes; that of a group, when its name or outputs
-  change. Volume, name of an output, health and position do not count. **While a fade runs, the
-  moving `gain` is no news and changes no `revision`; its begin and its end are and do.** An id of
-  anything else is `invalid_request`. A change in the kitchen does not refuse one in the bedroom.
+- **Several clients:** `expect: {ID: REVISION}` for the inputs, outputs, buses and groups that a
+  client has looked at. If somebody changed one, all is refused with `stale`. **A `revision`
+  changes** when a route to it begins or ends, or its gain or mute changes; that of a group, when
+  its name or outputs change; that of an input, when the rooms that it reaches change, also through
+  buses, when a command changes its `state`, or when it gets another source. Volume, name of an
+  output, health, position, the next title, `next`, `previous` and the end of the list do not count.
+  **While a fade runs, the moving `gain` is no news and changes no `revision`; its begin and its end
+  are and do.** An id of anything else is `invalid_request`. A change in the kitchen does not refuse
+  one in the bedroom. **Whatever makes sound start, move or get louder carries what the person
+  saw:** the input, and the rooms and buses that he was shown. So new music on a player does not
+  reach a room that somebody added meanwhile. **A plain `stop`, turning down and muting never carry
+  `expect`:** silence is not refused. A Stop after a question that named the rooms carries it, and
+  after `stale` the client asks anew, with the rooms of now. It never sends a tap again by itself.
+  `transport` alone has no `expect`: a tap that needs it goes as a `transport` in an `apply`.
 - **State, not steps:** a route that exists, an `unroute` of one that is gone, a pause or a stop
   while nothing plays, `cancel_preparing` without anything to cancel: a success with
   `changed: false`. `resume`, `next`, `previous` and `seek` without a track are `not_active`.
@@ -298,9 +317,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 ## 3. Transport, volume, news
 
 - `transport`: an `input` and an `action`: `play` (with `source`, or without it: the same as
-  `resume`), `pause`, `resume`, `next`, `previous`, `stop`, `seek`, `repeat`, `shuffle`,
-  `cancel_preparing`. A live input cannot be stopped or paused; Stop in one room ends its route to
-  that room.
+  `resume`, but see section 5 for a song that cannot be read), `pause`, `resume`, `next`,
+  `previous`, `stop`, `seek`, `repeat`, `shuffle`, `cancel_preparing`. A live input cannot be
+  stopped or paused; Stop in one room ends its route to that room.
   - **`pause` and `stop` by room:** they take `output` (an output or a group) in place of `input`,
     for an automation or a remote that means a room. The engine works out what is there and carries
     it out in one step, after the commands that it accepted before. So a request never reaches a
@@ -327,8 +346,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     for each member, and the other way round; for live sound, a bus and an announcement, `stop` in
     one member then ends the route to the group, so all its rooms are silent, with the warning
     `whole_group`, and a client says so. If they are not known, and such a group plays now, but is
-    not itself the `output`: the warning `may_still_play`. An answer has one warning;
-    `may_still_play` goes before the others.
+    not itself the `output`: the warning `may_still_play`. There is one warning in an answer of
+    `transport`, and one in each result of `apply`. If there could be more, the first of these
+    counts: `may_still_play`, `whole_group`, `still_silent_after_crash`, `members_unknown`,
+    `live_goes_on`, `not_guarded_yet`, `not_saved_yet`, `age_missing`.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
@@ -420,8 +441,63 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   outputs whose volume Cassist applies itself: for a device with a volume of its own, what it
   reports counts, and until then the volume is null. **Cassist never raises the volume of a device
   by itself.**
-- `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
-  `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
+- `output`: `percent` (volume of an output or a group), or `correctionMs`. **A step of a slider that
+  goes down has `onlyDown: true`:** it never makes any room louder. A room that is quieter already,
+  because somebody else turned it down meanwhile, stays as it is. It never carries `expect`. One
+  that goes up has `expect` with what was shown when the finger went down, the same in every step:
+  this output, or the group and each of its outputs, every bus that leads to one of them, also an
+  empty one, and the inputs that were shown there. So nobody makes a sound louder that he has not
+  seen. It is compared only if the step would make a room louder. `setVolume` in `apply` has
+  `onlyDown` and `from` too. **`setRoute` has `onlyDown` with a `gain`,** for the level of one sound
+  in a room: it never raises it above that of now, never ends a mute, and does not go together with
+  `mute`. The level is then the lower of this one and that of the moment. **If a `fade` runs there
+  whose end is not above that level, it goes on from it,** to its end, in the time that it has left.
+  The `out` side of a crossfade is such a one. Any other fade ends at that level. A `correctionMs`
+  outside `correctionRange` is `invalid_request`; if that range is null, `unsupported`.
+- **A step up never jumps.** A volume changes no `revision`, so `expect` does not notice that
+  somebody has turned a room down meanwhile. So a step up also has `from: {OUTPUT: PERCENT}`, one
+  value for each output, also for a single one; for a group every output of it whose volume is
+  known, never the number of the group.
+  - **The value is what Cassist last told this client for that output,** by the answer to its own
+    step or by news, whichever is newer, never the number that it asked for. News counts only once
+    the client shows it to the person: while a finger holds a slider, which then does not follow the
+    news, it stays the value at finger down, or what the answer to the own last step said. An answer
+    to an older step no longer counts once the client has sent a later one for this output. **If
+    news about the volume came between a step and its answer, the client cannot know which of the
+    two is newer:** it then takes the quieter one as `from` and shows it, also under a finger. If
+    the news is quieter than the answer by more than 2, somebody else has turned it down: steps up
+    that still wait are dropped, also the last one of a finger that has left, and only what the
+    person does from then on counts, from that volume, as after `stale`.
+  - If one of them is quieter now by more than 2, nothing is set: `stale`, `id` names the output,
+    and `current` has its `volume` too. A louder room is no reason. The 2 is for rounding; a
+    measurement may change it. One that is missing, although its volume is known: `invalid_request`.
+  - `volumes: {OUTPUT: PERCENT}` in the answer names, for every output that the step was about and
+    whose volume is known, what it was set to, or what it has if the step left it as it was, for
+    example with `onlyDown`. A repeated answer has it too. A device with a volume of its own can
+    report something else later; then that counts. Until it has reported, the engine compares `from`
+    with what was set, and a client shows that and does not jump back. If it reports the old value
+    again, because it knows only coarse steps, the next press in the same direction asks for one
+    step more than the last one did, with `from` as told: so nobody gets stuck. A press in the other
+    direction counts from what it reports. A device that could not be reached is not named.
+  - **A client has at most one step up under way for each output,** and a group counts for all of
+    its outputs. More presses of a button meanwhile are added up and go as one step after the
+    answer, with the `ageMs` of the last press; of a slider only the newest position goes. As long
+    as the finger is on it, that is a wish of now, without `requestId` and `ageMs`; the last
+    position after the finger has left has both, with the time since then, which is next to nothing
+    if it did not have to wait. Turning down, mute, `pause` and `stop` never wait. An absolute value
+    waits for no answer to a step up either; only in a page one that raises waits as said under
+    `requestId` for what makes sound. All of these drop the steps up that still wait. After `stale`,
+    or without an answer in time, those are dropped too, and the client begins again from `current`
+    or `state`: the person sees the volume of now and presses again. **The same holds if the answer
+    to a step down says that the loudest of these outputs is quieter than was asked, by more than
+    2:** then somebody else has turned it down. A finger that is still on the slider goes on from
+    the volume of now, by the way that it moves from there; its place on the slider does not count
+    any more.
+  - **A client that gets only an absolute value,** such as an automation or a slider of Home
+    Assistant, sends it as it is, without `from`, `expect` and `onlyDown`: a new wish. Said openly:
+    it can make a room louder that somebody has just turned down. The same is the way for a group so
+    large that `from` and `expect` do not fit into 8 KiB, with ids of 22 characters more than about
+    100 outputs: a client offers no steps up there, only a value to choose.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
   turning down and up again. Each output has one remembered value, for all its groups and without
@@ -434,7 +510,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   ...), and the last events as `{time, event, listener, reason, value}`. Whole numbers only, with
   the unit in the key. It stays on this computer; reports to us are a separate choice of the owner,
   off by default. For "what is wrong with this speaker?". No names, titles or addresses, except
-  `refused` (section 6).
+  `refused` (section 6), and for whoever has `setup`: `hearing`, the sender that an input listens to
+  now, and `others`, up to four devices that also send there and are not heard, each `{address,
+  known, name}`. An address is no proof of who sends. Everybody sees only the word `other_sender` in
+  `health`. To change it, a person sets `source` of the line.
 - **`state`:** everything at one moment: `{engineInstance, at, setupAt, inputs, buses, outputs,
   groups, routes}`, in pages that belong together, each at most 64 KiB. `at` is opaque. The engine
   keeps the moment for 30 seconds after the last page, for 4 readers of each client; then
@@ -480,7 +559,15 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   is left out in the same way. `warning` is `{code, message}` with a fixed sentence. `id`: for
   `playHere` the player; for `create...` what was made; for `route`, `setRoute`, `unroute` and
   `fade` the route; for `enqueue`, `moveQueued` and `dequeue` the player; for `crossfade` the new
-  route; else what was named. For changes of routes on a group it is null.
+  route; else what was named. For changes of routes on a group it is null. **With `forUndo: true`**
+  the answer also has `began: [route ids]`, `ended: [{id, from, to, gain, mute, reason}]` and
+  `revisions: {ID: REVISION}`, the new ones of all inputs, outputs and buses that the list changed.
+  An Undo takes back only these, with `expect` from these `revisions`. A route that ended with the
+  `reason` `silent_after_crash` is not brought back by an Undo, because it would be heard: the
+  client says so and offers "Turn on here". In `stale`, `current` has for an input its `state`,
+  `outputs` (the rooms that it reaches) and `revision`. **`silenced: [output ids]`** always names
+  the outputs in which a `stop` ended what was heard, and nothing is heard afterwards; left out if
+  there is none. A repeat has it too. `transport` has the same.
 - A new `delayMs`, `forMs`, `syncInSeconds`, position or `leftMs` of a fade is no news if only time
   has passed. **A jump of the position is news:** a seek, a pause, a stall (section 11). `setupAt`
   in `state`, `changes` and `watch` is opaque and changes when the setup changed: whoever has that
@@ -490,8 +577,21 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     add them."
   - `settingsKept`, only if something is wrong: `newer_format`, `damaged_on_trial` or
     `not_reachable`. **The engine then works from memory, and settings are lost at its next start.**
-    Music, volumes and routes go on, and what section 13 changes is refused with
-    `settings_not_kept`. Every client says so as long as it lasts; it can come and go while the
+    Music, volumes and routes go on. New routes, temporary inputs such as an announcement, and the
+    player that a `playHere` needs are still made, with ids that need no disk. They are not
+    `temporary` for this reason, so `ifBusy`, `replace`, `setRoutes` and the time after which
+    something goes treat them as usual. The answer then has `saved: "not_on_disk"`, one word for the
+    whole list, and so has every later `apply` that names such a thing, also after the disk works
+    again. Such a route and such a player have `notOnDisk: true`, so that every client sees it, also
+    after a reload. An input that somebody wanted `temporary`, and its routes, do not have it. What
+    was made so holds now, and is gone after a restart, also if the disk works again before that.
+     A client says so once, and again only if saving has worked in between, so once for each
+    time that `settingsKept` is there: "This works now, but Cassist could not save it. After a
+    restart of Cassist it is gone." After that it only shows quietly at the route: "Not saved. Gone
+    after a restart of Cassist." For an input that somebody wanted `temporary` it says nothing. No
+    client can see it by the form of an `id`. Only lasting set-up is refused with
+    `settings_not_kept`: a `createInput` that is not temporary, `createBus`, `createGroup`, and what
+    section 13 changes. Every client says so as long as it lasts; it can come and go while the
     engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
@@ -520,55 +620,112 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     Other content: `request_id_reused`.
   - **Once work has begun, the id stays, with its true outcome,** also if the client already got
     `deadline_exceeded` or `unavailable`. `cancelled` is always kept, so a repeat never starts what
-    a stop has dropped. Not kept are only refusals from before the work: `rate_limited`, and
-    `unavailable` or `deadline_exceeded` without any effect.
+    a stop has dropped. Not kept are only refusals from before the work: `rate_limited`,
+    `invalid_request` because `ageMs` is missing, and `unavailable` or `deadline_exceeded` without
+    any effect.
   - With an old `engineInstance`: `outcome_unknown`.
   - **`ask: true`** only asks, and nothing is done: the first answer, `still_working`, or
     `not_received`, which means that it never arrived. After `not_received`, a repeat needs a
-    greater `ageMs` than the question; anything else was sent before it: `cancelled`, also a `stop`.
+    greater `ageMs` than the question; anything else was sent before it: `cancelled`, also a `stop`,
+    since the client has already been told that it was not done.
   - **A client repeats by itself only within 10 seconds of the person's action** (without a person,
     as in an automation: of the first try), with the same id, content and `engineInstance`, as the
     same paired client and on the same way: never first at home and then through the cloud. Music
     that begins minutes later would surprise people. **No answer after 2 seconds: it asks,** and
     after `still_working` again, a second later.
-  - **`ageMs`, the time since the wish, goes with every repeat and every `ask`,** and with a wish
-    that did not leave at once, because it waited for a connection or behind another request. The
-    engine looks for the id first. If it does not know it, and something newer was wished for the
-    same thing, nothing is done: `newer_command`. A client says so, for example: "Not played:
-    somebody has done something else there since."
+  - **`ageMs`, the time since the wish, goes with every `requestId`:** at the first try what the
+    client itself needed, mostly 0 to a few, and the time that has passed with every repeat, every
+    `ask`, and a wish that did not leave at once, because it waited for a connection or behind
+    another request. Only a `check` has none, also where it has a `requestId`, and nothing of this
+    holds for it. **If it is missing, only what makes it quieter is done,** by the last row of the
+    table, with the warning `age_missing`, in `apply` at the first result; anything else is
+    `invalid_request` with `field: "ageMs"`, nothing is done and the id is not kept, so the same
+    request may come again with it. An `ask` without it is always `invalid_request`. The warning is
+    for whoever writes the program: a client shows it to nobody.
+  - The engine looks for the id first: if it knows it, that answer counts, also without `ageMs`. If
+    it does not know it, and something newer was wished for the same thing, nothing is done:
+    `newer_command`. **A client always says so to the person,** for example: "Not played: somebody
+    has done something else there since."
 
     | Command | What counts as newer |
     | --- | --- |
-    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, `enqueue` that begins a sound, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
-    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
+    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, `enqueue` that begins a sound, and what begins a route or connects one that waits, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
+    | A greater volume or `gain`, also with `fade`; `mute: false`, and a `fade` with `gain` on a muted route, which ends the mute; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
     | `sleep` | Another `sleep`, or `stop`, `pause`, `play`, `resume`, `next`, `previous`, `seek` or an `enqueue` that begins a sound, for the same player |
     | Any other `enqueue`, `moveQueued` | A `play` with a `source`, or a `dequeue` with `all`, for the same player |
-    | **`stop`, `pause`, `cancel_preparing`, `dequeue`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
+    | **`stop`, `pause`, `cancel_preparing`, `dequeue`, `unroute`, `remove`, a `setRoutes` that begins no route and connects none that waits, `mute: true`, a smaller volume or `gain`, or one with `onlyDown`** | **Nothing: what makes it quieter is always done,** to what is there when it arrives, also if that is newer |
 
-    - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **In the
-      first row, a wish of another client from up to 5 seconds before counts too,** because it may
-      have been on its way: in doubt it is silent.
+    - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. For two
+      commands of one connection or one stream of a browser, it compares only what the client says:
+      `sentMs` less `ageMs`. So a Play that the Stop of the same page has overtaken starts nothing.
+      One without `ageMs` counts as 0 old. **If two times are the same, the one from the last row
+      counts as the newer one,** except over one WebSocket, where the later one in the order of
+      arrival is newer. **In the first row, a wish of another client from up to 5 seconds before
+      counts too,** because it may have been on its way: in doubt it is silent. **A command with an
+      `ageMs` of less than 100 and without a delay is a wish of now: nothing that came before it
+      over another connection or stream is newer,** so a Play right after somebody's Stop plays.
+      **That allowance is the engine's alone: a client always sends the real age, also 1 or 40, and
+      never rounds it to 0.** Otherwise the older of two wishes can look newer than the other one
+      within its own connection, and the wish that counts is refused.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
-    - Greater and smaller: than the present value when it arrives; for a group, than the volume of
-      the group. A list counts by its strictest row.
+    - Greater and smaller: than the present value when it arrives, for a group, than the volume of
+      the group. **While a fade there goes down, also the `out` side of a crossfade, another `gain`
+      or `fade` for that route is never the last row,** for it could stop or delay what is getting
+      quieter: an older one gets `newer_command`, and one without `ageMs` is `invalid_request`.
+      `onlyDown`, a `mute: true` that holds at once, and taking away are done all the same. A
+      `route`, a `play` and a `resume` count as starting sound, also where they change nothing.
+    - **Every change in a list, and every part of a change, is held against each row that it belongs
+      to; if one of them is refused, the whole list is.** Only if all of it belongs to the last row,
+      it counts as that; changes that touch no sound, such as `rename`, do not matter there. **The
+      engine also compares the whole before and after:** if a list whose changes all belong to the
+      last row would still make a line sound or get louder, it does not count as the last row, such
+      as an `unroute` and a `setRoutes` that together bring a muted line back without its mute. The
+      end of an announcement, after which the music is as loud as before, does not count as louder
+      here. So a late list with a Stop and a Play in it does nothing at all, and a client then says
+      that nothing was stopped either. **What must always act, a stop, a mute or a lower level, is
+      sent alone.**
+    - **Late** is what is above 10,000, what has no `ageMs`, and what is older than another wish for
+      the same route, or for the crossfade that it is part of, also where that does not count in the
+      table. What a late command from the last row would raise elsewhere, such as the `out` side of
+      a crossfade whose `in` it takes away, stays as it is at that moment.
     - Above 10,000 it only asks, except for the last row. That is no leave to repeat for longer: 10
       seconds hold for a client in every row.
     - A delay in the network is added to `ageMs`, if the client says when it sent the command:
       `sentMs`, section 9. Without it, a command that was stuck is carried out when it arrives, also
       after somebody's `stop`.
-  - After a later command of its own for the same room or player, a client only asks for the older
-    one, and drops one that has not left yet.
+  - **Which older ones a client sends again.** After a later command of its own for the same room or
+    player, it only asks for the older one, and drops one that has not left yet. **An older `stop`,
+    `pause`, mute or taking out of a room goes again nevertheless, as long as nothing newer of its
+    own starts, moves or raises sound in that room:** a Stop too many costs one press of Play; one
+    too few plays on where perhaps nobody is. A volume counts as raising here only if it is a step
+    up, with `from` and `expect`, never an absolute one. If something newer does, it only asks for
+    the Stop too, or drops it if it has not left; and if it was not done, it tells the person, with
+    a button for it there. An older volume never goes again; the client only asks.
+  - **A page waits before it makes sound,** because its requests go over several connections, and an
+    earlier one can arrive last: what starts, moves or raises sound goes only when its own earlier
+    commands for these rooms and players have an answer, also one to an `ask`, or after at most 1.5
+    seconds. Meanwhile it shows that it waits. This holds also for an absolute volume above the one
+    that is shown; of several only the newest goes. What makes it quieter never waits. Said openly:
+    an earlier Stop that is stuck for longer can end the new sound; one more press brings it back.
+    Over WebSocket nobody needs to wait: there the engine does everything in the order of sending.
+    **For a program over HTTP: if the order matters, wait for the answer.**
   - **After that it only asks,** and shows the truth. From 9 minutes on, or with `outcome_unknown`,
     it reads the state, says "not sure", and never repeats: close to 10 minutes, `not_received`
     could be untrue.
   - The engine keeps at least 256 answers for each client. If there are more, it drops the oldest
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
     `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
-    `stop` is taken even then. **A `stop` whose id the engine can no longer judge, because old ids
-    had to go, is carried out** and never gets `outcome_unknown`: in doubt it is silent, and a
-    repeated old one can stop once more. This is only for `stop`, never with another
-    `engineInstance`. An `ask` for such an id does nothing either, and gets `outcome_unknown`.
+    `stop` is taken even then, also a repeated one, as long as the engine is sure that it has not
+    run yet. **If it has no room for the id of such a `stop`,** then for the next 10 minutes it can
+    no longer judge any `stop` of this client whose id it does not know, also once there is room
+    again. For that one, "the id stays" does not hold. **A `stop` whose id the engine can no longer
+    judge, because old ids had to go, is carried out if its `ageMs` is less than 100 or missing, and
+    it had no delay:** then it is a new press, since a client asks or repeats only after a second or
+    more. Otherwise it can be the repeat of an old one, and gets
+    `outcome_unknown`, so that it cannot silence new music. This is only for `stop`, never with
+    another `engineInstance`. An `ask` for such an id does nothing either, and gets
+    `outcome_unknown`.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
@@ -577,16 +734,44 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   `cancelled`. **A `stop` is always taken: it also drops every `play` for this input that still
   waits,** for example for slow storage, also one from an `apply`. If that one has no answer yet, it
   gets `cancelled`. **Commands for one input are carried out in the order in which the engine
-  accepted them,** whoever sent them. **Commands that come over one connection take effect on what
-  is wanted in the order in which they were sent,** also if the first has no answer yet: volumes,
-  play, stop and routes, also for a room that is reached through a group. So all rooms to 90 and
-  then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
-  heard can follow later. For this the engine compares, within one connection or one stream of a
-  browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
-  wishes decide. **What makes it quieter is still always done,** also a `stop` that was sent before
-  a `play` and overtaken by it: in doubt it is silent. A `mute: false` from before a `stop` begins
-  nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the same when the
-  list takes effect.
+  accepted them,** whoever sent them. **Over one WebSocket, that is the order in which they were
+  sent,** also if the first has no answer yet: volumes, play, stop and routes, also for a room that
+  is reached through a group. So after all rooms to 90 and then the kitchen to 10, the kitchen has
+  10. Answers can come in another order, and what is heard can follow later.
+- **The aim: a mistake of a client can only make it quieter, never louder.** So what makes it
+  quieter acts on what is there when it arrives, also if somebody wished that after it, or the same
+  page did. And an older command that starts, moves or raises sound never undoes a newer Stop, mute
+  or lower level. Four limits are known. Over two connections whose clients send `sentMs`, a Play
+  that was sent normally up to 2 seconds before a Stop, and arrives after it, can still begin; the
+  longer its connection was silent, the more, for example up to 8 seconds after four hours (section
+  9). To that come the up to 99 milliseconds that the client itself may need before it sends.
+  Another Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has no
+  stream at that moment, says nothing about its delay: if it was stuck, it counts from its arrival,
+  also after somebody's Stop. And an absolute volume from a client that does not know the volume of
+  now can raise it. The fourth is no mistake of a client: after a crash or a power cut, what was not
+  saved yet can be lost. After a power cut live sound can then come back by itself, at the level
+  that was last saved. After a crash too, if the note in memory failed; otherwise it stays silent
+  (section 5) until somebody turns it on, and then has that level. A `mute: false` from before a
+  `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the
+  same when the list takes effect. **A `stop` is carried out at once, also if the disk is slow.**
+  Its answer waits at most 2 seconds until that is saved; after that it is a success with the
+  warning `not_saved_yet`. If nothing could sound by itself after a restart, a `stop` has no
+  such warning, also if it is not saved yet: the route can then be back, silent, with the level that
+  was last saved. **If the engine could not note in memory either that something is not
+  saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
+  `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
+  `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
+  time, it has `saved: "still_saving"` for the whole list: done, but not on the disk yet. After a
+  crash or a power cut the change itself can be lost. After a crash live sound stays silent all the
+  same (section 5), unless the note in memory failed too; whoever then turns it on hears it as it
+  was last saved. If something in the list is `not_on_disk`, `saved` says that. **If the note in
+  memory failed, an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:** at the
+  first result that made live sound quieter and has no warning that goes before it. If each of them
+  has one, it is missing: a known gap. `not_saved_yet` never comes in an `apply`; `saved` says that.
+  **`still_saving`, `not_saved_yet` and `not_guarded_yet` speak of the moment of the answer.** No
+  news says that it is saved now, and a client does not ask for it: it shows the sentence only
+  together with its message about this change, and both go together. If saving does not work at all,
+  `settingsKept` comes, and that is news.
 
 ## 4. The aim for outputs
 
@@ -645,11 +830,50 @@ longer *lead*). The design:
 
 - Inputs, buses, outputs, groups, routes and their ids are kept over a restart, temporary inputs are
   not. A fade that ran is at its end.
-- After a restart, players are stopped, and a routed live line sounds again by itself. **A speaker
-  that somebody else uses is never taken.** A speaker that is free, but that the engine would have
-  to *take*, such as a Cast device, is not taken for a live line after a restart either: the route
-  stays, with the reason `not_taken`, until somebody plays or connects it again, also if it was
-  missing before.
+- After a restart, players are stopped, and a routed live line sounds again by itself, except after
+  a crash (below). **A speaker that somebody else uses is never taken.** A speaker that is free, but
+  that the engine would have to *take*, such as a Cast device, is not taken for a live line after a
+  restart either: the route stays, with the reason `not_taken`, until somebody plays or connects it
+  again, also if it was missing before.
+- **After a crash in which something that makes live sound quieter was not saved yet,** such as a
+  `stop`, the engine cannot know which live line somebody had turned off. So every route that begins
+  at a live line stays, also one into a bus, but is silent: `waiting` with the reason
+  `silent_after_crash`. What else plays in that bus is heard. After any other crash nothing is
+  silent for this reason. If the engine could not even note that something is not saved
+  (`not_guarded_yet`), it cannot know of it after the crash, and the line can be heard again; that
+  is why the warning says so. `mute` and `gain` are as they were last SAVED. So what somebody muted
+  or turned down right before the crash can be missing, also with that note, which only says that
+  something was not saved, and not what. A client never shows such a route as muted by somebody. It
+  says: "Cassist ended unexpectedly, and turning something off may not have been saved. So this is
+  silent until you turn it on.", with one button that sends an ordinary `route` for this pair.
+  - **Only a new command that sends exactly this line there ends it, and only with a `requestId` and
+    the present `engineInstance`,** whoever sends it, a person or an automation: a `route` for this
+    pair, a `route` of the line to a group with this room, for each room of the group, or a
+    `crossfade` with the line as `in`, at its `to`. It also counts behind a `setRoutes` in the same
+    list: a client in which a person or an automation chooses what a room plays always sends both,
+    for each live line that was chosen, and only for a choice that is made now. It does not first
+    look whether the line is silent, because right after a restart its picture can be old; if it is
+    not silent, the `route` changes nothing. It must have been wished after this start of the
+    engine, and a `route` with `mute: true` does not count. Nothing else ends it: no `setRoute`,
+    also not with `mute: false`, no `setRoutes`, no `setGroup`, no volume, no command for another
+    line or room, and no further restart. An `unroute` takes the silent route away; if a person or
+    an automation then sends the line there anew, that is an ordinary route and is heard. In one
+    list it is not: a pair that was silent before the list and is there after it stays silent,
+    unless a `route` or a `crossfade` in this list fulfils the conditions above. A command that
+    wanted sound and left the line silent, because one of the two was missing or it is older than
+    this start, is a success with the warning `still_silent_after_crash` (an old `engineInstance`
+    gets `outcome_unknown`, as always). A client then asks the person whether the sound is wanted
+    now; it never sends the old wish again with new details by itself. In that answer `changed` is
+    false unless something else was changed, such as the gain. So a script of one's own over HTTP
+    needs both too, and `ageMs`. After it, a route that somebody had muted is still muted, and a
+    client says so. If the line goes into a bus, the pair is line and bus, so the reason stands at
+    that route and the button at the room sends it: the line comes back in every room of that bus,
+    and a client says so before the tap.
+  - **No client sends a `route` by itself,** neither after a reconnect nor after a new
+    `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
+    wish of a person. An AI agent sends it only if the person asked for that sound in the
+    conversation.
+  - The sound comes back slowly, never at its full level at once.
 - **A player that nobody hears:** `whenUnheard`. `pause` for files and books: `paused` with
   `no_output`, and it goes on only when somebody presses play. `continue` for inputs of the kind
   `url` and `announcement`. A `player` that plays an address has `pause`: it stops to fetch, and
@@ -665,6 +889,87 @@ longer *lead*). The design:
   - This holds only for a route that was heard, and until the sound ends, somebody stops, pauses or
     changes it, or the engine restarts. If another app takes the device meanwhile, the route waits
     with `other_app`, and does not come back by itself.
+- **When the music itself cannot be read,** the player never takes that for the end of a song. It is
+  `paused` with a `reason`, keeps its list and its song, and stands at the place that was last
+  **heard**. It does not run on through the album, and **nothing starts by itself when the drive is
+  back:** somebody presses Play.
+  - **This stop works like the Pause of a person** in everything that this section does not say
+    otherwise: a copy or a search that would start by itself is `held`, a list only takes `end` and
+    `next` by itself, `playHere` finds the player not idle, a song that was already fetched does not
+    begin, and a speaker that comes back within its 10 seconds starts nothing. In a crossfade, `in`
+    has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone. If
+    both come from the same drive, both end so, a moment apart. Said openly: a drive in the network
+    that just does not answer is noticed only after about 15 seconds. If the crossfade is over
+    before that, it has ended as usual: `out` is gone, `in` is paused, and neither side is heard.
+    `stop` is no `changed: false` here: the player is `stopped`, the `reason` goes, and the list
+    stays.
+  - **The drive, or the way to it, is lost:** the player stops when the sound that was read already
+    is over. If a drive in the network just does not answer, that can take about 15 seconds of
+    silence more. `resume` is in `can`. If it is still lost then, `resume` is refused with the same
+    word; otherwise it goes on at that place.
+  - **Which word:** *the folder* here is the music folder that somebody added, not one inside it.
+    **It is looked at first, before the song.** It cannot be found, or is empty and was not before,
+    or the drive answers with an error when it is read, as after a stick was pulled out:
+    `library_gone`. So it is too if the song's own folder inside it is empty and was not before,
+    since another drive can be connected there. It is there, but another one than before, and the
+    song is not in it: `library_changed`. The drive does not answer in time, as one in the network
+    without its cable: `library_io`. The way to the folder has a link in it now: `path_refused`.
+    Cassist may not open it: `permission_denied`.
+  - **Only one file is bad, missing or not allowed,** and the folder is well and the same as before:
+    it is skipped, as always, and `skipped` names it with `file_damaged`, `file_missing` or
+    `permission_denied`. If reading an open file fails, the engine reads it once more at another
+    place. If that works, only this file is bad; if not, the drive is lost. `file_damaged` is a file
+    that ends too early, cannot be decoded, has such a bad spot, or is no ordinary file any more,
+    also a link in its place. **The third in a row stops the player,** with the word of that one; it
+    stays the present song and is not in `skipped`. The same if the list ends before the third, and
+    no song reached its real end since the first of them: also a list of one song. With `repeat`
+    too, the list does not go round. This goes before `failed`, with which such a list ends in
+    section 11.
+  - The row counts songs in the order of playing, each once for the player, however many rooms hear
+    it, and not one that was only fetched early; a part of a book is a song here. A song that was
+    heard to its real end begins it anew, and so does every `play`, `next`, `previous` or `resume`
+    of a person. It is not the `count` in `skipped`.
+  - **A song that was playing and is opened again,** after a long pause or when a drive has come
+    back, is never skipped: if it is missing, the player stays there with `file_missing`. If it is
+    another file now: `file_changed`. **No kept place counts for another file,** also not after a
+    `stop`, or when somebody chooses the book anew: it begins at the start of that file, and the
+    kept place stays until 5 seconds of it were heard. Cassist knows a file again by a mark that it
+    kept with the place. If it could keep no new one, an older mark counts, with its own place. Only
+    without any mark it begins from the start in the same way.
+  - For `file_damaged`, `file_changed` and `file_missing`, `resume` is not in `can`, since trying
+    again does not help; it is refused with the same word. `play` without a `source` tries this
+    song, or this part of a book, from its start: only here is it not the same as `resume`. If that
+    fails too, the player stays there. Otherwise a person chooses something else.
+  - **`next` after such a stop plays the next song,** whatever the reason is, since a person pressed
+    it: here it does not only choose it. It is in `can` if there is a next one. The song that is
+    left by it does not come into `skipped`.
+  - **Two reasons at once:** this one goes before `no_output`, since no room can help. It stays
+    until the music can be read or something else is played; then `no_output` shows, if it still
+    holds. A `resume` is refused for the music first, and for the rooms after that.
+  - **Somebody paused, and the drive goes only then:** the player has let go of the file after 5
+    minutes, and nobody looks. It has no `reason` until somebody presses Play; that is refused with
+    the word, and from then on the word is the `reason` too, for every client. `forMs` counts from
+    when the player got this state with this `reason`. A refused `resume` changes `reason` and `can`
+    in the same way if it finds something else than before, such as a changed file.
+  - **Something new that somebody chooses** is looked at before the old sound ends: if its drive is
+    lost, `play` and `playHere` are refused with the word, and what plays goes on. What Cassist can
+    never play is `not_playable`, and so is every refusal of a source that section 11 takes from the
+    older text and that has no code here, such as `unsupported_type`, `nothing_playable` or
+    `unsupported_kernel`. That too leaves alone what plays.
+  - **What nobody can notice,** said openly: a cut-off raw AAC, an MP3 that states no length, and an
+    M4A that was cut off and can still be decoded. They end like a whole song.
+
+    | `reason` | A client says | `resume` in `can` |
+    | --- | --- | --- |
+    | `library_gone` | "The drive or folder with the music is gone. Connect it, then press Play." | yes |
+    | `library_changed` | "This song is not on the drive that is connected now." | yes |
+    | `library_io` | "The drive does not answer." | yes |
+    | `path_refused` | "Cassist cannot open the music folder any more. Choose it again in the settings." | yes |
+    | `permission_denied` | "Cassist may not read this music. The rights of the folder or the file have to be changed on the computer Cassist runs on." | yes |
+    | `file_damaged` | "This file is damaged." | no |
+    | `file_changed` | "This file has changed. Play it again from the start." | no |
+    | `file_missing` | "This file is gone." | no |
+
 - A live input that stops sending is `waiting`. Its sound comes back by itself with the sender, once
   its clock is locked.
 - **Temporary inputs** go when they have ended, 60 seconds after they failed (so that their client
@@ -765,13 +1070,16 @@ also cannot check our pinned key. So the web interface needs its own way in, whi
 the others:
 
 1. **The engine serves the page itself,** from the same address as the API, over HTTPS. For the
-   first set-up the engine makes a certificate itself, and the browser warns; the page says so in
-   plain words, and to look for `https` before typing the code. Afterwards a real one comes by ACME,
-   with DNS-01 by default and Cloudflare first. **Port 80 only sends browsers on,** and never takes
-   a code or a cookie: it answers `GET` and `HEAD` whose `Host` is one of our addresses with 307 to
-   `https://`, the entry of our own list, and `/`. Path and query are dropped, with
-   `Cache-Control: no-store`. Any other `Host` gets 400 without a link. Never 301 or 308, because
-   browsers keep those.
+   first set-up the engine makes a certificate itself, and the browser warns. What to do then stands
+   where the owner gets the address, not on the page itself, because a false page could say the
+   same. The page where the code is typed has one line: "Check that the address begins with
+   https://". Beside every code for a browser stands the full address at which to enter it. No
+   client mentions the lock or "Not secure": browsers show that for the real Cassist too, as long as
+   its certificate is self-made. Afterwards a real one comes by ACME, with DNS-01 by default and
+   Cloudflare first. **Port 80 only sends browsers on,** and never takes a code or a cookie: it
+   answers `GET` and `HEAD` whose `Host` is one of our addresses with 307 to `https://`, the entry
+   of our own list, and `/`. Path and query are dropped, with `Cache-Control: no-store`. Any other
+   `Host` gets 400 without a link. Never 301 or 308, because browsers keep those.
 2. **A code of its own kind.** `cassist-engine player pair --browser`, or `make_code` (section 12),
    gives 8 characters, as `XXXX-XXXX`, from 32 that are hard to confuse. Case, spaces and the dash
    do not matter. It lives 5 minutes and works once. Section 12 says when it ends before that.
@@ -798,27 +1106,35 @@ the others:
    `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age=7776000`, without `Domain`. Its value never
    comes from the browser and never changes during a session, except by a move (point 6). The engine
    keeps only its hash. It is **a paired client like any other:** the same list, the same rights,
-   the same life, and removing it ends open connections at once. **A pairing ends 90 days after its
-   last use, and only the engine decides that:** no client has a date of its own for it, and the
-   present end stands only in `pairings`. What the [v1 API](../v1/README.md) says of a fixed end is
-   no longer valid with this. A browser with a valid session that pairs again ends the old pairing
-   in the same step. **If the new right is smaller, it is refused** with 409 `right_would_shrink`,
-   and the code stays usable: otherwise a code for the tablet, typed into the wrong window, could
-   take `setup` away from the only browser that has it. Whoever wants that sends `leave` first, and
-   uses a code that this browser did not make itself: such a code ends with it. No place for another
-   device: `no_place`; a browser that pairs again needs no new one. Whoever has no `setup` to remove
-   one does it at the computer Cassist runs on, with `cassist-engine player unpair`, or on the page
-   for administrators in Home Assistant. If the disk is slow, 503 comes after about 3 seconds. The
-   answer: `{paired: true, right}`.
+   the same life, and removing it ends open connections at once. **A pairing ends after about 90
+   days without use.** The engine counts the time that it runs, and at most 7 days of each time that
+   it was off. It never goes by the date, so a wrong clock ends no pairing, and one can also last
+   longer. Only the engine decides it: no client has a date of its own for it, and `pairings` says
+   about how many days are left. A browser with a valid session that pairs again ends the old
+   pairing in the same step. **If the new right is smaller, it is refused** with 409
+   `right_would_shrink`, and the code stays usable: otherwise a code for the tablet, typed into the
+   wrong window, could take `setup` away from the only browser that has it. Whoever wants that sends
+   `leave` first, and uses a code that this browser did not make itself: such a code ends with it.
+   No place for another device: `no_place`; a browser that pairs again needs no new one. Whoever has
+   no `setup` to remove one does it at the computer Cassist runs on, with `cassist-engine player
+   unpair`, or on the page for administrators in Home Assistant. If the disk is slow, 503 comes
+   after about 3 seconds. The answer: `{paired: true, right}`.
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
-     never `paired: false`. **`session` never deletes a cookie, also not with `paired: false`,** and
-     a page sends `leave` only after a tap. A pairing can come back, for example when the clock of
-     the computer Cassist runs on was wrong for a while. So a page that is not paired asks `session`
-     again when it is opened or seen, at most once a minute. The page calls it when it is loaded,
-     once a day while it stays open and has a stream, right after `arrive`, and after a `not_paired`
-     or a stream that ended without a reason. So a page that stays open for months does not lose the
-     cookie, and a paired tab that is seen again costs no further request.
+     never `paired: false`. A browser that is paired, but has no access now for another reason than
+     its end, such as `limit_unknown`, gets 503 with `no_access_now` and `Retry-After: 60`, here and
+     for `watch`, `request` and `move`. It keeps its cookie. The answer has the usual form of
+     section 9 and, only with this type, `noAccess` beside `error`: `{type, title, status, error,
+     noAccess}`. The word is that of `pairings` in section
+     12. A client with a token gets the form of the [v1
+     API](../v1/README.md#errors-limits-and-cost), without `error`. **`session` never deletes a
+     cookie, also not with `paired: false`,** and a page sends `leave` only after a tap. A pairing
+     can come back: a removal that was never saved may be undone when the engine restarts. So a page
+     that is not paired asks `session` again when it is opened or seen, at most once a minute. The
+     page calls it when it is loaded, once a day while it stays open and has a stream, right after
+     `arrive`, and after a `not_paired` or a stream that ended without a reason. So a page that
+     stays open for months does not lose the cookie, and a paired tab that is seen again costs no
+     further request.
    - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
      `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
      and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
@@ -927,8 +1243,8 @@ codes under `errors` in operations.json. `change` is the place in the list, from
 something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
 `current` has the routes to it and its revision now, or in section 13 the whole line. `fields` is
-explained there. `retryAfterMs` has a number for `rate_limited` and `unavailable`, and is left out
-for all others. Our apps show their own words for a `code` that they know.
+explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable` and `no_access_now`,
+and is left out for all others. Our apps show their own words for a `code` that they know.
 
 ## 8. One source for all clients
 
@@ -1001,12 +1317,14 @@ repeated commands: `engine` what an engine answers and what then plays, `client`
 and says. Every client and every engine runs its part in its tests. `begins` for `engine`: one
 player in the kitchen with an album of three tracks, `playing` or `paused` in the first, `playing`
 the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
-That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long, and one with
-`lateMs` was so much longer under way than usual. Steps with the same time come over one connection,
-in this order. What begins with `@` is filled in: the ids (`@other` is another room, free; `@all` a
-group of both), `@track` the `trackInstance` then, and `@album` the same album again. In `then`,
-`sameTrack` means the same `trackInstance`, and a place that did not go back; `rooms` are all rooms
-that the player is routed to, and `volume` is that of the kitchen.
+That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long, one with
+`lateMs` was so much longer under way than usual, and the answer to one with `warns` has that
+warning. In `client`, `then` is what the person does next in the same room: `step_up` has `from` and
+`expect`, `volume` is an absolute value. Steps with the same time come over one connection, in this
+order. What begins with `@` is filled in: the ids (`@other` is another room, free; `@all` a group of
+both), `@track` the `trackInstance` then, and `@album` the same album again. In `then`, `sameTrack`
+means the same `trackInstance`, and a place that did not go back; `rooms` are all rooms that the
+player is routed to, and `volume` is that of the kitchen.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
@@ -1140,19 +1458,20 @@ keeps others out, and is checked before anything is read from the cookie or coun
   Stop of a browser, with or without a stream, its commands that name no stream count as too old
   too:** the engine cannot see which of the two was sent first. What makes it quieter is done,
   anything else gets `not_received`; `check` is not concerned. The page then begins its stream at
-  once, without the usual pause, and sends such a command again only if the person did not press
-  Stop after it. An `apply` with a `stop` counts like a Stop, and so does every `pause`, also in
-  ending the streams. All of this does not hold for a Stop that was refused, for one that was
-  carried out before, for one with `ask` or `check`, and for one with an old `engineInstance`. Each
-  tab then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport` and
-  `output`,** because a browser may send a `POST` a second time by itself if a kept connection
-  breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
-  a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
-  all its tabs together:** 4 open requests, one more place for a `stop` and one for a `search`, 16
-  `browse` and 24 requests in any second; a `stop` is free of the last. More gets `rate_limited`.
-  The engine works on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8
-  before it says that nothing came. A slider has at most one step on its way. A connection for
-  requests rests at least 60 seconds before the engine closes it.
+  once, without the usual pause, and sends such a command again only if the person pressed neither
+  Stop nor Pause after it. **Section 3 says which older ones it may send again; all that is allowed
+  here holds only within that.** An `apply` with a `stop` counts like a Stop, and so does every
+  `pause`, also in ending the streams. All of this does not hold for a Stop that was refused, for
+  one that was carried out before, for one with `ask` or `check`, and for one with an old
+  `engineInstance`. Each tab then begins its stream anew. **A page sends a `requestId` with every
+  `apply`, `transport` and `output`,** because a browser may send a `POST` a second time by itself
+  if a kept connection breaks. Only the steps of a slider go without: they are always absolute
+  values, never "5 more", so a repeated one does no harm. **The limits are those of WebSocket,
+  counted for each paired browser, all its tabs together:** 4 open requests, one more place for a
+  `stop` and one for a `search`, 16 `browse` and 24 requests in any second; a `stop` is free of the
+  last. More gets `rate_limited`. The engine works on one for at most 5 seconds, then it answers
+  `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most one
+  step on its way. A connection for requests rests at least 60 seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
@@ -1252,6 +1571,16 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - `id` is a random value, stable over a restart and a restore. `number` is the one that
   `cassist-engine player paired` shows. It is only to show, never to remove by: after a restore it
   can belong to another device.
+- **`endsAfterDays`: about so many days without use are left,** rounded down, and 0 is less than
+  one. A client says "Ends in about 71 days if it is not used." It computes no date from it, and for
+  a device that is used it stays near 90: each use sets it back, whatever a clock says. So whoever
+  wants to know whether a device is still used looks here, not at `lastUsed`. After a power cut it
+  can lack about a week of uses.
+- `pairedAt` and `lastUsed` are dates only to show, as far as known: they are wrong if the clock of
+  that computer was wrong then, and null if it was not set. `lastUsed` is the last use for which the
+  engine trusted the clock, so it can be older than the real one, and null or left out also for a
+  device that was used. A client never says by it that a device is not used. Nothing is decided by
+  them.
 - `claims` is what the device said it is when it paired: `app`, `home_assistant`, `browser`,
   `agent`, `script`, `other`. A display says "says it is ...". `POST /v1/pairing` takes `claims` and
   a `name` of at most 128 bytes, both optional. **Everybody with `view` sees that name,** in the
@@ -1262,6 +1591,11 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **`remove_pairing` never removes the device that asks** (`this_device`), so a forgotten or wrong
   field cannot do it. `leave` ends the own access, with any right. A lost connection proves nothing;
   a refusal afterwards does.
+- **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
+  Cassist does not know what this device may use. It has no access." That happens if an older
+  version runs again after a failed update; the device keeps its pairing and hears 503.
+  An open word: for one that it does not know, a client says "This device has no access now."
+  Such a device can be removed like any other.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
   be paired again, unless it moved before; apps need not. The engine keeps for each browser which
@@ -1284,6 +1618,8 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
   always given, and ends the one of a device, so that a stolen device cannot block the owner.
+- No code waits for the clock of the computer Cassist runs on: it lives 5 minutes by the time that
+  the engine runs.
 - The code is in this one answer only, with `Cache-Control: no-store`, never in the `log`. A lost
   answer is not repeated: make another. A page shows the long code only after a click, as text and
   as a QR code that holds just this text, and takes it away when it was used, cancelled or has
@@ -1317,6 +1653,25 @@ later engine breaks no older app.
   computer itself, as those behind a proxy do. **It can be forged,** and a client says so. It goes
   by itself 10 minutes after the last refused connection and after a restart. `setupAt` changes only
   when it begins and ends. No address stands in `health`, `state` or `log`.
+- `home_network_unknown`, `no_home_network`, `network_card_unclear`: Cassist listens on all
+  addresses, but lets devices in only where it knows that they are at home. The first: it cannot
+  tell what the home network is, and only the computer that it runs on gets in. The second: it has
+  read its network cards, and none of them is at home, for example in a container or on a rented
+  server; again only the computer itself gets in. The third: it cannot tell whether everybody on
+  some network cards is at home, and refuses connections over them. That can also shut out devices
+  on another card in the same network. The usual rules for networks at home hold everywhere all the
+  same. At most one of the three at a time, in this order.
+  - `cards` is always there with these three kinds: the names of such cards, 0 to 64 plain texts
+    from the system, such as `eth1`. It is only to show, as text; who gets in never depends on it,
+    and it need not name them all. If the list is empty, a client names none.
+  - `saw`, only with `no_home_network`: what the cards are instead, 0 to 8 open words, each once:
+    `virtual`, `tunnel`, `mobile`, `public_address`. A client leaves out a word that it does not
+    know.
+  - It comes and goes by itself, but can stay for as long as such a card is there. `setupAt` changes
+    then, and when `cards` or `saw` changes. Nobody confirms it: `confirm_notice` answers `changed:
+    false`, and it stays.
+  - With the first two, a device on another computer loses its connection after 30 seconds.
+    So mostly only a browser on the computer itself sees this notice.
 - `update_went_back`: an update did not work, and Cassist went back `to` the version before by
   itself. `from` is the one that failed. `cause`: `crashed`, `not_ready` or `restarts` ("Cassist
   restarted too often after the update"). It is an open word; for one that it does not know, a
@@ -1463,8 +1818,21 @@ here.
 
 - **All or nothing:** the engine checks the new settings as a whole before it changes anything. A
   key that is left out stays as it is; `null` means the default and, for a secret, "none".
-- **Any older `revision` is refused** with `stale` and the whole line in `current`. A client shows
-  it, keeps what the person has typed, and asks. It never sends the change again by itself.
+- **`settings` has only what somebody chose.** What nobody chose is left out, also an ordinary
+  default, and is never `null`. What somebody chose stays there also if it is the same as the
+  default, such as `false` or 0, until `null` takes it back. What the engine picked for it stands in
+  `show`, as text: "48 kHz (as the programme)". So a client that reads the settings and sends them
+  back changes nothing, and what the engine picks can still follow a new name or a new description.
+  A client shows a missing key as "Automatic" or with its default, and below it what is in force; it
+  sends only what the person changed, and with a secret what the rule below wants.
+- **Any older `revision` is refused** with `stale` and the whole line in `current`. A client keeps
+  what the person has typed, marks what somebody else changed ("Changed meanwhile: name"), and one
+  press saves the rest, never by itself. It then sends only the fields that this person changed, and
+  with a secret what the rule below wants, with the `revision` from `current`; otherwise it would
+  undo the other change. If both changed the same field, it shows the other value beside it before
+  the press. **If anything without `keepsSecret` changed meanwhile, such as the address, the client
+  throws a typed secret away** and asks for it anew beside the new value. Otherwise it would go to a
+  computer for which nobody typed it.
 - **Switched off** (`enabled: false`): its sockets are closed; settings, name and routes stay. In
   `state` it is `available: false`, or for an input `waiting`, with `switched_off`. **That is no
   fault,** and no client says "Check power and Wi-Fi". Switched on again, it goes on as after a
@@ -1506,7 +1874,8 @@ here.
     there "Stopped here. It no longer begins by itself.", with one button that sends an ordinary
     `route` of this input to this output. The end is news like any other; no client counts the 10
     minutes.
-- `show` is what has to be typed into the other device. Never a secret.
+- `show` is what has to be typed into the other device, and what the engine has picked itself. Never
+  a secret.
 - An address at home is checked again at each connection, because a name can point somewhere else
   later.
 - `withoutExactSync` at a Cast speaker: play there anyway, though not in exact sync. Nobody is asked
@@ -1539,12 +1908,29 @@ confirm}]`.
 - **Never marked `keepsSecret`, whatever a kind says:** address, port, path, the part after the `?`,
   user name, protocol, encryption or its checking, network card. `name`, `enabled` and `startOn` are
   no settings and forget nothing.
-- With `make`, `null` means "make a new one". It comes back once, in `made`, only in this one
-  answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another. Such
-  a secret can be replaced, and goes only with its line.
+- **A secret never travels without its destination.** A `change_line` that carries a secret has, in
+  the same `settings`, also every setting of this kind without `keepsSecret`; one that was left open
+  is `null`. The engine stores all of it in one step. If one is missing: `fields_invalid`, which
+  names each of them with `missing`, and nothing is stored, neither the secret nor anything else. A
+  client that does not know such a key says "Update this app". `revision` is compared first. The
+  values are those that the person SAW while typing; a client never fills them in from a newer
+  `current`, because no engine can notice that. A `null` for a secret that is made carries none and
+  needs nothing. For `add_line` the same holds. **A kind with a secret has no destination that the
+  engine picks:** host and port are what a person chose, or a default that is fixed in `line_kinds`.
+  So a `null` always means the same place that the person saw.
+- **What stands for a hidden part of an address is a mark, never a value.** An address that comes
+  back with it is refused with `hidden_part_missing` at the field: "Paste the whole address again."
+  No `confirm` helps against that; `hidden_part` is the question above and another thing. An address
+  without the part looks to the engine like any shorter one, so that nothing is dropped is a duty of
+  the client. The hidden part is a secret itself: to change only the password, a person types both
+  again, and a new address without a password forgets both. A client says beside the field: "This
+  address may hold a password, so Cassist does not show all of it."
+- With `make`, `null` means "make a new one". It comes back once, in `made`, only in this
+  one answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another.
+  Such a secret can be replaced, and goes only with its line.
 - **At each login the engine compares again** what the secret was given for with what stands there
-  now. If it differs, the secret is not sent, also not after a redirect, and `problem` says
-  `secret_needed`.
+  now. If it differs, the secret is not sent, and `problem` says `secret_needed`. **A secret never
+  follows a redirect to another host or port, or from TLS to a connection without it.**
 - They lie in a closed folder, apart from the other settings. If that is not available, setting one
   is `secret_not_kept`, and a line that needs one says `secret_not_readable`; all others go on.
 - **A user name or password inside an address never gets into `settings`:** a kind with fields of
