@@ -168,6 +168,8 @@ class Engine(lines.Setup, listing.Listing):
         self.began, self.of_now = clock(), False
         self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
+        self.disk_slow = False  # The disk has not answered in time, for tests.
+        self.told, self.newer = {}, set()  # What each connection has set, and when it was sent there: {(client, line): {what: time}}.
         self.meanwhile = []  # What somebody else does just before the next change is carried out, for tests.
         self.slow = 0  # So many seconds the answer of the next change takes, for tests.
         self.last, self.places = {}, {}  # The last wish for each room, player and value: {thing: {(client, line): time}}. And where each book was last heard (file, ms, time).
@@ -660,6 +662,8 @@ class Engine(lines.Setup, listing.Listing):
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
             wished, self.wish_age = now - age / 1000, age
             line = line and (line[0], line[1] - told)
+            told_here = self.told.setdefault((client, line[0]), {}) if line else {}
+            self.newer = {what for what, sent in told_here.items() if sent > line[1]} if line else set()
             self.of_now = bool(asked['requestId']) and wished >= self.began  # Only such a command brings back what is silent after a crash.
             if keep:
                 if asked['engineInstance'] != self.instance:
@@ -686,8 +690,12 @@ class Engine(lines.Setup, listing.Listing):
                        else age and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
                        for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
                     raise Refused('newer_command')
+                meant = self._meant(changes)
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
+                    if line:
+                        for what in meant | self._meant(changes, answer):
+                            told_here[what] = max(line[1], told_here.get(what, line[1]))
                     for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
                         for old in [old for old, (when, _) in mine.items() if now - when > KEEP_SECONDS]:
@@ -705,6 +713,43 @@ class Engine(lines.Setup, listing.Listing):
             if isinstance(answer, Refused):
                 raise answer
             return answer
+
+    def _meant(self, changes, answer=None):
+        """What these changes set, exactly: only that stays when an older command of the same connection comes after them."""
+        found, made = set(), {f"ref:{change['ref']}": one.get('id') for change, one in zip(changes, (answer or {}).get('results', [])) if 'ref' in change}
+        for place, change in enumerate(changes):
+            kind, get = change['kind'], lambda name: made.get(change.get(name), change.get(name))
+            rooms = self._rooms(get('to') or get('output') or get('id')) if kind != 'remove' else []
+            if kind == 'transport' and 'input' in change:
+                found.add(('input', get('input')))
+            elif kind == 'transport':
+                found |= {('input', one['id']) for room in rooms for one in Batch(self, self.data, {}, '', '').sources_of(room) if one['player']}
+            elif kind in ('output', 'setVolume'):
+                found |= {('volume', room) for room in rooms}
+            elif kind == 'playHere' and answer and place < len(answer.get('results', [])):
+                found |= {('input', answer['results'][place]['id']), *(('there', answer['results'][place]['id'], room) for room in rooms)}
+            elif kind in ('route', 'crossfade', 'setRoutes', 'setRoute', 'unroute', 'fade'):
+                route = self.data['routes'].get(change.get('route'))
+                pairs = [(route['from'], route['to'])] if route else [(one, room) for one in (change['from'] if kind == 'setRoutes' else [get('in') or get('from')]) for room in rooms]
+                found |= {(name, *pair) for pair in pairs for name in ('there', 'gain', 'mute') if name in change or name == 'there' and kind not in ('setRoute', 'fade')}
+        return found
+
+    def _keep_newer(self, new):
+        """In one connection the order of sending wins: what a newer command has set stays, and the older one does the rest."""
+        for what, *names in self.newer:
+            if what == 'input' and names[0] in self.data['inputs']:
+                new['inputs'][names[0]] = copy.deepcopy(self.data['inputs'][names[0]])
+            elif what == 'volume' and names[0] in new['outputs']:
+                new['outputs'][names[0]].update({key: self.data['outputs'][names[0]].get(key) for key in ('volume', '_keep', '_wanted') if key in self.data['outputs'][names[0]]})
+            elif what in ('there', 'gain', 'mute'):
+                old = next((one for one in self.data['routes'].values() if (one['from'], one['to']) == tuple(names)), None)
+                now = next((one for one in new['routes'].values() if (one['from'], one['to']) == tuple(names)), None)
+                if what == 'there' and old and not now:
+                    new['routes'][old['id']] = copy.deepcopy(old)
+                    if new['inputs'].get(names[0], {}).get('pausedByStop'):
+                        new['inputs'][names[0]]['pausedByStop'] = self.data['inputs'][names[0]]['pausedByStop']
+                elif what != 'there' and old and now:
+                    now[what] = old[what]
 
     def _wishes(self, changes):
         """For each change (kind, things). `loud` can start sound, `value` sets one louder or otherwise, `quiet` is always done.
@@ -765,7 +810,8 @@ class Engine(lines.Setup, listing.Listing):
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **body}
         answer = self._run([change], client, name, 'transport')
-        return {**short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning')}), **{key: answer[key] for key in ('silenced',) if key in answer}}
+        late = {'code': 'not_saved_yet', 'message': API['warnings']['not_saved_yet']} if self.disk_slow and body['action'] == 'stop' and answer.get('changed', True) else None  # The last in rank.
+        return {**short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning') or late}), **{key: answer[key] for key in ('silenced',) if key in answer}}
 
     def _output(self, body, client, name):
         if 'correctionMs' in body:
@@ -819,6 +865,9 @@ class Engine(lines.Setup, listing.Listing):
         except Refused:
             self.number, self.tracks, self.made_for = keep
             raise
+        if self.newer:
+            self._keep_newer(new)
+            self._settle(new)
         ended = [id for id in self.data['routes'] if id not in new['routes']]
         if check:
             self.number, self.tracks, self.made_for = keep
@@ -840,6 +889,8 @@ class Engine(lines.Setup, listing.Listing):
         if any(one['notOnDisk'] and one['id'] in named for one in new['inputs'].values()) or any(one['notOnDisk'] and (one['id'] in named or {one['from'], one['to']} <= named) for one in new['routes'].values()) \
                 or self.kept and any(one['temporary'] and id not in was['inputs'] for id, one in new['inputs'].items()):
             answer['saved'] = 'not_on_disk'
+        elif self.disk_slow and changed and self._quieter(was, new):
+            answer['saved'] = 'still_saving'
         if any(change.get('action') == 'stop' for change in changes):
             silent = [id for id in was['outputs'] if self._sound(was, id) and not self._sound(new, id)]
             answer |= {'silenced': silent} if silent else {}
@@ -852,6 +903,14 @@ class Engine(lines.Setup, listing.Listing):
     @staticmethod
     def _sound(data, id):
         return any(route['to'] == id and Engine._sounds(data, route) for route in data['routes'].values())
+
+    @staticmethod
+    def _quieter(old, new):
+        """Whether live sound got quieter: only that has to survive a power cut at once."""
+        def live(data):
+            return {(one['from'], one['to']): -10_000 if one['mute'] else one['gain'] for one in data['routes'].values() if one['from'] in data['inputs'] and not data['inputs'][one['from']]['player']}
+        before, now = live(old), live(new)
+        return any(now.get(pair, -10_000) < gain for pair, gain in before.items())
 
     @staticmethod
     def _reached(data, id):

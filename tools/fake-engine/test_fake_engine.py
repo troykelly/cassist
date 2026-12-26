@@ -325,8 +325,50 @@ class Rules(unittest.TestCase):
         self.now += 0.1
         self.assertEqual(act('play', 'a', 10_300)['code'], 'newer_command')
         self.assertNotIn('code', act('play', 'a', 10_500))
-        self.assertNotIn('code', act('stop', 'a', 10_450))  # Overtaken, and done all the same.
+        self.assertEqual(act('stop', 'a', 10_450), {'changed': False})  # Overtaken: what was sent later stays.
+        self.assertEqual(self.state()['inputs']['in-1']['state'], 'playing')
+        self.assertNotIn('code', act('stop', 'b', 20))  # Another tab: nobody knows the order, so it is silent.
         self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
+
+    def test_in_one_connection_what_was_sent_later_stays(self):
+        first, second = [one['id'] for one in self.apply(play(), play('out-living'))['results']]
+        self.now += 100
+        sent = lambda at, *changes: self.ask('apply', {'changes': list(changes)}, line=('a', at))
+        volume = lambda at, id, percent: self.ask('output', {'id': id, 'percent': percent}, line=('a', at))
+        volumes = lambda: [self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-living')]
+        group = self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
+        self.now += 100
+        self.assertNotIn('code', volume(200, 'out-kitchen', 60))
+        self.assertNotIn('code', volume(100, group, 5))
+        self.assertEqual(volumes()[0], 60, 'the newer one stays')
+        self.assertLess(volumes()[1], 6, 'and the older one does the rest')
+        self.assertNotIn('code', sent(400, {'kind': 'transport', 'input': first, 'action': 'resume'}))
+        silent = self.ask('transport', {'output': group, 'action': 'stop'}, line=('a', 300))
+        self.assertEqual(silent, {'silenced': ['out-living']})
+        self.assertEqual([self.state()['inputs'][id]['state'] for id in (first, second)], ['playing', 'stopped'])
+        on = {'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}
+        self.assertNotIn('code', sent(600, {**on, 'mute': False, 'ifBusy': 'mix'}))
+        self.assertEqual(sent(500, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True})['changed'], False)
+        self.assertEqual(sent(500, {'kind': 'unroute', 'from': 'in-studio', 'to': 'out-living'})['changed'], False)
+        self.assertNotIn('code', sent(500, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'gain': -100}))
+        route = self.way('in-studio', 'out-living')
+        self.assertEqual((route['mute'], route['gain'], route['state']), (False, -100, 'playing'), 'nobody had set the gain later')
+        self.assertNotIn('code', sent(700, {'kind': 'unroute', 'from': 'in-studio', 'to': 'out-living'}))
+        self.assertEqual(self.heard('out-living'), [second])
+
+    def test_a_disk_that_is_slow(self):
+        self.engine.disk_slow = True
+        self.assertNotIn('saved', self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}))
+        for change in ({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'gain': -30}, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True}):
+            self.assertEqual(self.apply(change)['saved'], 'still_saving', change)
+        self.assertNotIn('saved', self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': False}))
+        self.assertEqual(self.apply({'kind': 'unroute', 'from': 'in-studio', 'to': 'out-living'})['saved'], 'still_saving')
+        player = self.apply(play())['results'][0]['id']
+        self.assertEqual(self.ask('transport', {'input': player, 'action': 'stop'})['warning']['code'], 'not_saved_yet')
+        self.assertEqual(self.ask('transport', {'input': player, 'action': 'stop'}), {'changed': False})
+        self.engine.kept = 'not_reachable'
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-garden'})
+        self.assertEqual(self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-garden', 'mute': True})['saved'], 'not_on_disk', 'that counts more')
 
     def test_in_one_connection_a_wish_that_waited_is_older_than_it_was_sent(self):
         self.apply(play())
@@ -653,6 +695,21 @@ class Rules(unittest.TestCase):
         self.assertEqual((late['changed'], late['results'][0]['warning']['code']), (False, 'still_silent_after_crash'))
         self.assertEqual(self.way('in-studio', 'out-kitchen')['reason'], 'silent_after_crash')
         self.assertNotIn('warning', self.wish(on, ageMs=500)['results'][0])
+
+    def test_a_crossfade_turns_a_silent_line_on(self):
+        self.plain()
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
+        self.engine.restart(crash=True)
+        self.now += 1
+        player = self.apply(play(ifBusy='mix'))['results'][0]['id']
+        self.assertNotIn('code', self.wish({'kind': 'crossfade', 'to': 'out-kitchen', 'out': player, 'in': 'in-studio', 'ms': 0}))
+        self.assertIsNone(self.way('in-studio', 'out-kitchen')['reason'])
+
+    def test_what_was_meant_to_be_temporary_has_no_mark(self):
+        self.engine.kept = 'not_reachable'
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'P', 'temporary': True, 'ref': 'p'}, {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen'})
+        self.assertEqual([(one['temporary'], one['notOnDisk']) for one in self.state()['inputs'].values() if one['player']], [(True, False)])
+        self.assertEqual([one['notOnDisk'] for one in self.state()['routes'].values()], [False])
 
     def test_no_list_goes_round_the_silence(self):
         self.plain()
