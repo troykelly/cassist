@@ -59,7 +59,7 @@ function listen(context, sides, way) {
   player.port.onmessage = ({data}) => {
     if (data.chirp) kept.chirps.push(data.chirp);
     if (data.state) kept.state = data.state;
-    if ('behind' in data) tell(`${way} sync`, data.behind ? `cannot play in sync, ${Math.round(data.behind)} ms late` : 'in sync');
+    if ('inSync' in data) tell(`${way} sync`, data.inSync ? 'in sync' : `cannot play in sync${data.behind ? `, ${Math.round(data.behind)} ms late` : ''}`);
   };
   const peer = new RTCPeerConnection();
   let worker;
@@ -115,7 +115,8 @@ async function main() {
   report.line = line;
   // What the browser says about its output jumps by many ms on a busy computer, while the sound itself
   // runs evenly. So the middle of the last 5 seconds counts, not the last word.
-  const said = [];
+  const {Watch} = await import('/player.mjs'), watch = new Watch();
+  let said = [];
   const end = performance.now() + settings.seconds * 1000;
   for (let turn = 0; performance.now() < end; turn++) {
     if (turn % 2 === 0) await clock.ask();
@@ -125,6 +126,11 @@ async function main() {
     report.outputs.push([contextTime * RATE, engine, context.outputLatency, performance.now() + clock.offset(), context.currentTime * RATE]);
     // Opus gives the sound 312 frames late, and time stamp 0 is the first frame of the line.
     if (performanceTime > 0) said.push(engine - contextTime * 1000);
+    if (watch.read(performance.now(), context.currentTime * 1000)) {
+      // What was said before it is void. Until there is enough of it anew, it plays on as it was.
+      tell('stall of the output', Math.round(performance.now()));
+      said = said.slice(-10);
+    }
     if (said.length > 50) said.shift();
     if (said.length >= 10) {
       const middle = said.toSorted((a, b) => a - b)[said.length >> 1];

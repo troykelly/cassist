@@ -10,7 +10,7 @@ class Player extends AudioWorkletProcessor {
   constructor({processorOptions}) {
     super();
     Object.assign(this, processorOptions);
-    this.playing = new Playing(); this.told = 0;
+    this.playing = new Playing(); this.told = 'true 0';
     this.heard = new Float32Array(48000 + CHIRP); this.filled = 0; this.heardFrom = 0;
     this.port.onmessage = ({data}) => {
       if (data.port) data.port.onmessage = ({data}) => this.playing.store(data);
@@ -23,9 +23,10 @@ class Player extends AudioWorkletProcessor {
     const [left, right = left] = output;
     if (this.way === 'own') {
       this.playing.play(currentFrame, left, right);
-      if (this.playing.delay !== this.told) {
-        this.told = this.playing.delay;
-        this.port.postMessage({behind: this.playing.behindMs});
+      const told = `${this.playing.inSync} ${this.playing.delay}`;
+      if (told !== this.told) {
+        this.told = told;
+        this.port.postMessage({inSync: this.playing.inSync, behind: this.playing.behindMs});
       }
     } else if (inputs[0].length) {
       left.set(inputs[0][0]); right.set(inputs[0][1] ?? inputs[0][0]);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {Player} from './player.mjs';
+import {Player, Watch} from './player.mjs';
 
 const RATE = 48000, PACKET = 960, BLOCK = 128;
 
@@ -56,4 +56,73 @@ test('stays in sync when single packets are lost', () => {
 test('does not call itself late when nothing comes any more', () => {
   const {behind} = run({lead: 200, output: 100, seconds: 10, comes: number => number < 200});
   assert.ok(behind.every(one => one === 0));
+});
+
+// A tone, so that a hard cut shows as a step between two frames.
+function tone(player, from, to) {
+  for (let frame = from; frame < to; frame += PACKET)
+    player.store({frame, planes: [0, 1].map(() => Float32Array.from({length: PACKET}, (_, i) => Math.sin((frame + i) / 40)))});
+}
+function heard(player, from, to) {
+  const all = [];
+  for (let now = from; now < to; now += BLOCK) {
+    const left = new Float32Array(BLOCK);
+    player.play(now, left, new Float32Array(BLOCK));
+    all.push(...left);
+  }
+  return all;
+}
+const steepest = sound => sound.slice(1).reduce((most, one, i) => Math.max(most, Math.abs(one - sound[i])), 0);
+
+test('jumps with a fade when it is more than 5 ms off, and is then in its place', () => {
+  const player = new Player();
+  tone(player, 0, 2 * RATE);
+  player.aim = {at: 0, frame: 0};
+  heard(player, 0, 100 * BLOCK);
+  player.aim = {at: 0, frame: 13 * 48};
+  const sound = heard(player, 100 * BLOCK, 200 * BLOCK);
+  assert.equal(player.jumps, 1);
+  assert.ok(steepest(sound) < 0.035, `${steepest(sound)}`);   // The tone itself has 0.025.
+  assert.ok(Math.abs(player.position - (200 * BLOCK + 13 * 48)) < 1);
+  assert.ok(sound.slice(-2000).some(one => Math.abs(one) > 0.95));
+});
+
+test('corrects slowly what is less than 5 ms off', () => {
+  const player = new Player();
+  tone(player, 0, 2 * RATE);
+  player.aim = {at: 0, frame: 0};
+  heard(player, 0, 100 * BLOCK);
+  player.aim = {at: 0, frame: 4 * 48};
+  heard(player, 100 * BLOCK, 200 * BLOCK);
+  assert.equal(player.jumps, 0);
+  assert.ok(player.speed > 1 && player.speed <= 1.001);
+});
+
+test('jumps at most three times in a minute, and then says that it is not in sync', () => {
+  const player = new Player();
+  for (let second = 0; second < 70; second++) {
+    player.aim = {at: second * RATE, frame: second * RATE + (second % 2) * 480};
+    heard(player, second * RATE, second * RATE + RATE - RATE % BLOCK);
+    if (second === 20) { assert.equal(player.jumps, 3); assert.equal(player.inSync, false); }
+  }
+  assert.ok(player.jumps <= 6);
+});
+
+// `now` and `currentTime`, in ms, read every 0.1 s.
+function stalls(stall, noise = () => 0) {
+  const watch = new Watch(), seen = [];
+  for (let i = 0; i < 600; i++) {
+    const now = i * 100;
+    if (watch.read(now, now - 50 - (i > 300 ? stall : 0) + noise(i))) seen.push(now);
+  }
+  return seen;
+}
+test('sees a stall of the output of 13 ms within 2 s, and only once', () => {
+  const seen = stalls(13, i => 15 * Math.sin(i * 2.4));
+  assert.equal(seen.length, 1, `${seen}`);
+  assert.ok(seen[0] > 30_000 && seen[0] <= 32_000, `${seen}`);
+});
+test('takes noise and drift for no stall', () => {
+  assert.deepEqual(stalls(0, i => 15 * Math.sin(i * 2.4)), []);
+  assert.deepEqual(stalls(0, i => i * 0.01), []);
 });

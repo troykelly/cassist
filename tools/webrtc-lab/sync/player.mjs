@@ -4,6 +4,33 @@ const SIZE = 1 << 17;   // 2.7 seconds
 const WINDOW = 100;     // Packets, 2 seconds
 const ENOUGH = 5;       // Packets, before it believes that all come too late
 const MARGIN = 960;     // Frames, 20 ms
+const LIMIT = 240;      // Frames, 5 ms: beyond it, it is out of sync anyway
+const FADE = 240;       // Frames
+const JUMPS = 3;        // In a minute. More of them would be worse than being off.
+const MINUTE = 60 * 48000;
+
+const middle = values => values.toSorted((a, b) => a - b)[values.length >> 1];
+
+// Whether the output was held up: its own count then falls back against the clock of the computer. One
+// reading is up to 25 ms off, so the middle of the last second is compared with that of the 4 s before.
+export class Watch {
+  constructor() { this.readings = []; this.since = null; }
+  // Both in ms, read together about every 0.1 s. True once for each stall. What was measured before it is void.
+  read(now, played) {
+    this.readings.push([now, now - played]);
+    this.readings = this.readings.filter(([at]) => at > now - 5000);
+    const part = is => this.readings.filter(([at]) => is(at)).map(([, value]) => value);
+    const late = part(at => at > now - 1000), before = part(at => at <= now - 1000);
+    if (late.length < 5 || before.length < 20) { this.since = null; return false; }
+    const off = middle(late) - middle(before), side = Math.abs(off) > 8 ? Math.sign(off) : 0;
+    if (!side) { this.since = null; return false; }
+    if (this.since?.side !== side) this.since = {side, at: now};
+    if (now - this.since.at < 1000) return false;
+    this.readings = this.readings.filter(([at]) => at > now - 1000);
+    this.since = null;
+    return true;
+  }
+}
 
 export class Player {
   constructor() {
@@ -12,6 +39,7 @@ export class Player {
     this.position = null; this.speed = 1;
     this.jumps = 0; this.missing = 0; this.worst = 0;
     this.now = 0; this.delay = 0; this.comings = [];
+    this.fade = null; this.jumped = []; this.inSync = true;
   }
   // 0 is in sync. Otherwise it plays so much too late, as the sound comes too late for its time: whoever
   // shows this player must say that it cannot play in sync.
@@ -38,9 +66,16 @@ export class Player {
     if (!this.aim) return;
     const wanted = this.aim.frame + (now - this.aim.at) - this.delay;
     if (this.position === null) this.position = wanted;
+    if (this.fade) return;
     const error = wanted - this.position;
     this.worst = Math.max(this.worst, Math.abs(error));
-    if (Math.abs(error) > 240) { this.position = wanted; this.jumps++; }
+    const isOff = Math.abs(error) > LIMIT;
+    this.jumped = this.jumped.filter(at => at > now - MINUTE);
+    this.inSync = !this.delay && !(isOff && this.jumped.length >= JUMPS);
+    if (isOff && this.jumped.length < JUMPS) {
+      this.fade = {done: 0, by: error};
+      this.jumped.push(now); this.jumps++; this.speed = 1;
+    }
     // Half of an error is gone after about 1.4 s, and never faster than 0.1 %.
     else this.speed = 1 + Math.max(-0.001, Math.min(0.001, error / 96000));
   }
@@ -53,10 +88,15 @@ export class Player {
       const whole = Math.floor(this.position), part = this.position - whole;
       const a = ((whole % SIZE) + SIZE) % SIZE, b = (a + 1) % SIZE;
       if (this.numbers[a] === whole && this.numbers[b] === whole + 1) {
-        left[i] = this.ring[0][a] * (1 - part) + this.ring[0][b] * part;
-        right[i] = this.ring[1][a] * (1 - part) + this.ring[1][b] * part;
+        const loud = this.fade ? Math.abs(1 - this.fade.done / FADE) : 1;
+        left[i] = loud * (this.ring[0][a] * (1 - part) + this.ring[0][b] * part);
+        right[i] = loud * (this.ring[1][a] * (1 - part) + this.ring[1][b] * part);
       } else this.missing++;
       this.position += this.speed;
+      if (!this.fade) continue;
+      this.fade.done++;
+      if (this.fade.done === FADE) this.position += this.fade.by;
+      if (this.fade.done === 2 * FADE) this.fade = null;
     }
   }
 }
