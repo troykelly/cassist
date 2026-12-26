@@ -14,7 +14,7 @@ const middle = values => values.toSorted((a, b) => a - b)[values.length >> 1];
 // Whether the output was held up: its own count then falls back against the clock of the computer. One
 // reading is up to 25 ms off, so the middle of the last second is compared with that of the 4 s before.
 export class Watch {
-  constructor() { this.readings = []; this.since = null; }
+  constructor() { this.readings = []; this.since = null; this.usual = []; }
   // Both in ms, read together about every 0.1 s. True once for each stall. What was measured before it is void.
   read(now, played) {
     this.readings.push([now, now - played]);
@@ -22,7 +22,13 @@ export class Watch {
     const part = is => this.readings.filter(([at]) => is(at)).map(([, value]) => value);
     const late = part(at => at > now - 1000), before = part(at => at <= now - 1000);
     if (late.length < 5 || before.length < 20) { this.since = null; return false; }
-    const off = middle(late) - middle(before), side = Math.abs(off) > 8 ? Math.sign(off) : 0;
+    const off = middle(late) - middle(before);
+    // A larger buffer is noisier. What was usual in the last 30 s sets the limit, so in the first 8 s or so
+    // no stall can be told from noise.
+    const limit = this.usual.length < 50 ? Infinity : Math.max(8, 3 * middle(this.usual));
+    const side = Math.abs(off) > limit ? Math.sign(off) : 0;
+    this.usual.push(Math.abs(off));
+    if (this.usual.length > 300) this.usual.shift();
     if (!side) { this.since = null; return false; }
     if (this.since?.side !== side) this.since = {side, at: now};
     if (now - this.since.at < 1000) return false;

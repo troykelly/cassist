@@ -126,3 +126,9 @@ test('takes noise and drift for no stall', () => {
   assert.deepEqual(stalls(0, i => 15 * Math.sin(i * 2.4)), []);
   assert.deepEqual(stalls(0, i => i * 0.01), []);
 });
+test('takes the larger noise of a larger buffer for no stall, and still sees a large one', () => {
+  // Slow enough that a whole second lies on one side.
+  const noise = i => 25 * Math.sin(i * 0.25);
+  assert.deepEqual(stalls(0, noise), []);
+  assert.equal(stalls(120, noise).length, 1);
+});
