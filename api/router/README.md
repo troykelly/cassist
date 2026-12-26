@@ -493,7 +493,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
   heard can follow later. For this the engine compares, within one connection or one stream of a
   browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
-  wishes decide. A `stop` in an `apply` does the same when the list takes effect.
+  wishes decide. **What makes it quieter is still always done,** also a `stop` that was sent before
+  a `play` and overtaken by it: in doubt it is silent. A `stop` in an `apply` does the same when the
+  list takes effect.
 
 ## 4. The aim for outputs
 
@@ -1034,15 +1036,16 @@ keeps others out, and is checked before anything is read from the cookie or coun
   `ageMs`. Requests that only read are answered as usual. In some browsers the running clock stands
   still while the computer sleeps. So a page that sees its running clock and the time of day drift
   apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
-  without both. **A page sends a `requestId` with every `apply`, `transport` and `output`,** because
-  a browser may send a `POST` a second time by itself if a kept connection breaks. Only the steps of
-  a slider go without: they are always absolute values, never "5 more", so a repeated one does no
-  harm. **The limits are those of WebSocket, counted for each paired browser, all its tabs
-  together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24 requests in any
-  second; a `stop` is free of the last. More gets `rate_limited`. The engine works on one for at
-  most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says that nothing
-  came. A slider has at most one step on its way. A connection for requests rests at least 60
-  seconds before the engine closes it.
+  without both, and the page ends its old stream with it: otherwise an older `play` that is still
+  under way there could come after it. **A page sends a `requestId` with every `apply`, `transport`
+  and `output`,** because a browser may send a `POST` a second time by itself if a kept connection
+  breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
+  a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
+  all its tabs together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24
+  requests in any second; a `stop` is free of the last. More gets `rate_limited`. The engine works
+  on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says
+  that nothing came. A slider has at most one step on its way. A connection for requests rests at
+  least 60 seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
@@ -1300,8 +1303,9 @@ lines; `apply` makes those.
 
 **`check: true` is no promise.** It changes and opens nothing, and names the errors that can be
 known that way, and with `interrupts` what would fall silent. That a port is taken or a device is
-away shows only once the line is open, in its `problem`. With it, `in_use` is no error. A page may
-send it when somebody leaves a field, never at each key.
+away shows only once the line is open, in its `problem`. With it, `in_use` is no error; that
+settings or secrets cannot be kept now is one. A page may send it when somebody leaves a field,
+never at each key.
 
 **The kinds describe themselves,** so a new kind needs no new app. Each has a `direction`, a `group`
 (`home` or `studio`) and `fields`:
@@ -1335,8 +1339,10 @@ send it when somebody leaves a field, never at each key.
 - `line` is there if it is set up already. `sameAs` is the offer of the same device found in another
   way.
 - `add_line {offer}` takes address and format as they are now, and `settings` changes single fields.
-  An offer that is gone is `not_found`. **A device that goes and comes back keeps its line,** also
-  with another address, if its kind has an id of the device.
+  An offer that is gone is `not_found`. **If its address, port, path or protocol changes, it is a
+  new offer with a new id:** so a password that somebody has just typed for one address never goes
+  to another. **A device that goes and comes back keeps its line,** also with another address, if
+  its kind has an id of the device.
 - **Several speakers are several `add_line`, one after the other,** not all or none: one that fails
   holds up no other. A client adds only what stood on the screen as chosen at the tap, never what
   was found meanwhile.
@@ -1358,16 +1364,18 @@ here.
 - **While it sounds,** new settings, switching off and removing are `in_use` without `ifBusy:
   "replace"`. A new name is always possible.
 - An `id` that was removed never comes back for another thing.
-- **The same twice** (the same found device, or the same kind, direction and settings) is
-  `already_there` with its `id`, so an answer that was lost adds nothing twice. Secrets are not
-  compared, and nobody is told whether one was the same.
+- **The same twice** (the same found device, also if it was found in another way, or the same kind,
+  direction and settings) is `already_there` with its `id`, so an answer that was lost adds nothing
+  twice. Secrets are not compared. **Every secret that is sent counts as a change,** with a new
+  `revision` and `in_use` while it sounds, also if it is the one that is stored: so nobody learns
+  whether a guess was right.
 - **Accepted is not heard.** What is wrong comes afterwards as `problem`, and in `state`. The new
   settings stay; nothing goes back by itself. `waitingFor` is a fixed sentence while nothing is
   wrong and nothing sounds yet, such as "Waiting for sound from 192.0.2.20. Start it there now."
 - `managedBy` (`nmos`, `avdecc`): a controller sets it, and `locked` names the fields that nobody
   else changes meanwhile.
 - `startOn`: where an input begins when its sender begins. Null, which is the default: nothing
-  sounds by itself.
+  sounds by itself. At an output it is `invalid_request`.
 - `show` is what has to be typed into the other device. Never a secret.
 - An address at home is checked again at each connection, because a name can point somewhere else
   later.
@@ -1402,7 +1410,8 @@ confirm}]`.
   user name, protocol, encryption or its checking, network card. `name`, `enabled` and `startOn` are
   no settings and forget nothing.
 - With `make`, `null` means "make a new one". It comes back once, in `made`, only in this one
-  answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another.
+  answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another. Such
+  a secret can be replaced, and goes only with its line.
 - **At each login the engine compares again** what the secret was given for with what stands there
   now. If it differs, the secret is not sent, also not after a redirect, and `problem` says
   `secret_needed`.
