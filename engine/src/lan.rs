@@ -23,6 +23,8 @@ use zeroize::{Zeroize, Zeroizing};
 #[allow(dead_code)] // The errno values in its errors are read only by Debug.
 mod persist;
 #[cfg(all(test, target_os = "linux"))]
+pub(crate) use persist::FULL as FULL_DISK;
+#[cfg(all(test, target_os = "linux"))]
 mod restore_tests;
 #[cfg(test)]
 mod tests;

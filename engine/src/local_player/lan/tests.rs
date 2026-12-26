@@ -2382,8 +2382,8 @@ fn a_full_disk_at_a_new_start_locks_nobody_out_for_good() {
             until_running(&lan).await;
             let gone = paired_device(&home, &lan, Permission::Setup).await;
             let stays = paired_device(&home, &lan, Permission::Read).await;
-            let obstacle = home.path("pairings/controllers.json.tmp");
-            fs::create_dir(&obstacle).unwrap();
+            let full = home.path("pairings").join(crate::lan::FULL_DISK);
+            fs::write(&full, "").unwrap();
             let id = lan.devices().ok().unwrap().pop().unwrap().id;
             let removal = lan.remove_device(id, "ab12").await;
             assert_eq!(removal, Ok(AccessRemoval::NotSaved));
@@ -2392,7 +2392,7 @@ fn a_full_disk_at_a_new_start_locks_nobody_out_for_good() {
             until_failed(&lan, SAVE_UNKNOWN).await;
             assert!(turned_away(&home).await);
             sleep(QUICK.longest_pause * 3).await;
-            fs::remove_dir(&obstacle).unwrap();
+            fs::remove_file(&full).unwrap();
             until_running(&lan).await;
             assert_eq!(asked(&home, &gone).await, 401);
             assert_eq!(asked(&home, &stays).await, 200);
