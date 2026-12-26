@@ -40,7 +40,9 @@ permission denial and ACL rejection must not be treated as absence. Map
 authentication, trust and scope rejection to DENIED or REVOKED; terminal local
 blocking requires trusted repair, not a timer or network change. Following a
 new address under the v1 rule is an exception: a wrong certificate or pin does
-not block it. Scope-specific
+not block it. A refused login is another one: the same credential may be tried
+again by a timer, within the limits of
+[After a 401](../api/app-wire/local-player.md#after-a-401). Scope-specific
 ACL rejection can remain a route-local operation error; never retry via cloud.
 
 When remote is READY, `State.localReprobe()` can identify one separate,
