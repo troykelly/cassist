@@ -132,8 +132,15 @@ public final class StartTest {
         assertNull(start.read());
         start.takeAnother();
         assertEquals("closed is closed", Page.STEPS, start.page());
+        assertNull(start.codeAddress());
         start.code(code("192.168.1.99", 'h')); // The same Cassist, at another of its addresses.
         assertEquals(Page.CONFIRM, start.page());
+        assertEquals("the announced one", HOUSE, start.chosen().origin().host());
+        assertEquals("a message names the one in the code", "192.168.1.99:8443", start.codeAddress());
+        start.back();
+        start.code(code("music.example.invalid", 'h'));
+        assertEquals(Page.CONFIRM, start.page());
+        assertNull("a name from outside is not repeated", start.codeAddress());
     }
 
     /** Announced once on each card: all of its addresses are tried, not only those of one announcement. */

@@ -221,8 +221,9 @@
     <string name="refused_text">Perhaps it was used already or is too old: a code works once, for 5 minutes. Choose <b>Add a phone</b> again on the web page, then scan or paste the new one.</string>
     <string name="unreached_title">Cannot reach %1$s</string>
     <string name="unreached_text">Nothing answers at %1$s.\n\nIs that computer switched on, and is this phone on the same Wi‑Fi? A guest Wi‑Fi is often a separate network.\n\nIf that does not help, look in Cassist’s guide: %2$s</string>
-    <string name="unproven_title">This is not the right Cassist</string>
-    <string name="unproven_text">What answers at %1$s could not prove that it is the Cassist of this code, so nothing was sent to it. Check that the code and the address come from the same Cassist.</string>
+    <!-- One text with Home Assistant (browser-pairing-review, ha-screens-ux, 26 December). %1$s is the address in the code, never an announced one. -->
+    <string name="unproven_text">Could not confirm that this is your Cassist, so nothing was sent to it. Another device may have the address %1$s. Get a new code at the computer Cassist runs on, or on Cassist’s page at another address that you already use, not at this one.</string>
+    <string name="unproven_text_name">Could not confirm that this is your Cassist, so nothing was sent to it. Another device may have its address. Get a new code at the computer Cassist runs on, or on Cassist’s page at another address that you already use, not at the one in this code.</string>
     <string name="old_title">Update Cassist on the computer it runs on</string>
     <string name="old_text">This app needs a newer Cassist. The code was not used.\n\nInstall the updates on that computer. In Home Assistant: Settings, Updates. Or ask the person who set up Cassist.</string>
     <string name="store_title">This phone cannot save that now</string>

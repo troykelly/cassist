@@ -85,6 +85,12 @@ final class Start {
     /** The name of the Cassist that the code is from, or its number if nobody has told a name. */
     String name() { return names.getOrDefault(read.pin, read.origin.host()); }
 
+    /**
+     * The number and the port in the code: there the app connected, whatever address was announced or chosen. Null if the
+     * code has a name in place of a number, which is text from outside.
+     */
+    String codeAddress() { return read == null || read.origin.literal() == null ? null : read.origin.authority(); }
+
     /** The search costs power and speaks in the network, so it runs only while its page is seen. */
     void visible(boolean now) {
         if (now == visible) return;

@@ -401,7 +401,7 @@ final class StartScreen {
             case CODE_REFUSED, SENT_BEFORE -> sheet(R.string.refused_title, words(R.string.refused_text)).out(words(R.string.close));
             case CANNOT_REACH, NO_LOCAL_NETWORK -> new Sheet(activity, tapped, words(R.string.unreached_title, name), words(R.string.unreached_text, host, activity.getString(R.string.address_guide)), home::understood)
                     .primary(words(R.string.try_again), start::confirm).other(words(R.string.start_wifi_settings), this::wifi).out(words(R.string.cancel));
-            case NOT_CONFIRMED -> sheet(R.string.unproven_title, words(R.string.unproven_text, host)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
+            case NOT_CONFIRMED -> sheet(R.string.not_confirmed_title, start.codeAddress() == null ? words(R.string.unproven_text_name) : words(R.string.unproven_text, start.codeAddress())).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
             case UPDATE_NEEDED -> sheet(R.string.old_title, words(R.string.old_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
             case OTHER_PLAYER -> sheet(R.string.other_title, words(R.string.other_text)).out(words(R.string.close));
             case NOT_SAVED -> sheet(R.string.unsaved_title, words(R.string.unsaved_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
