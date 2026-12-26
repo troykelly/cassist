@@ -30,7 +30,7 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 
 | List | Fields |
 | --- | --- |
-| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `waitsFor`, `startsInMs`, `can`, `whenUnheard`, `pausedByStop`, `lead`, `health`, `duck`, `player` |
+| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `waitsFor`, `startsInMs`, `can`, `whenUnheard`, `pausedByStop`, `lead`, `health`, `duck`, `player`, `revision` |
 | `buses` | `id`, `name`, `media`, `channels`, `createdBy`, `state`, `reason`, `revision` |
 | `outputs` | `id`, `name`, `kind`, `media`, `channels`, `available`, `connection`, `reason`, `listeners`, `members`, `volume`, `volumeUnread`, `can`, `delayMs`, `sync`, `syncInSeconds`, `exactSync`, `stillHeard`, `correctionMs`, `correctionRange`, `health`, `revision` |
 | `groups` | `id`, `name`, `outputs: [ids]`, `together`, `volume`, `createdBy`, `revision` |
@@ -255,12 +255,19 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     in starts only if the list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
-- **Several clients:** `expect: {ID: REVISION}` for the outputs, buses and groups that a client has
-  looked at. If somebody changed one, all is refused with `stale`. **A `revision` changes** when a
-  route to it begins or ends, or its gain or mute changes; that of a group, when its name or outputs
-  change. Volume, name of an output, health and position do not count. **While a fade runs, the
-  moving `gain` is no news and changes no `revision`; its begin and its end are and do.** An id of
-  anything else is `invalid_request`. A change in the kitchen does not refuse one in the bedroom.
+- **Several clients:** `expect: {ID: REVISION}` for the inputs, outputs, buses and groups that a
+  client has looked at. If somebody changed one, all is refused with `stale`. **A `revision`
+  changes** when a route to it begins or ends, or its gain or mute changes; that of a group, when
+  its name or outputs change; that of an input, when a route from it begins or ends, when a command
+  changes its `state`, or when it gets another source. Volume, name of an output, health, position
+  and the next title do not count. **While a fade runs, the moving `gain` is no news and changes no
+  `revision`; its begin and its end are and do.** An id of anything else is `invalid_request`. A
+  change in the kitchen does not refuse one in the bedroom. **A tap that can stop or change sound
+  carries what the person saw:** the input, and the rooms and buses that he was shown. So "Stop Song
+  A?" ends no room that somebody added meanwhile, and new music does not reach one. **A plain `stop`
+  or `pause` without a question never carries `expect`:** silence is not refused. After `stale` a
+  client shows the new state and lets the person choose again; it never sends the tap again by
+  itself.
 - **State, not steps:** a route that exists, an `unroute` of one that is gone, a pause or a stop
   while nothing plays, `cancel_preparing` without anything to cancel: a success with
   `changed: false`. `resume`, `next`, `previous` and `seek` without a track are `not_active`.
@@ -490,7 +497,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   is left out in the same way. `warning` is `{code, message}` with a fixed sentence. `id`: for
   `playHere` the player; for `create...` what was made; for `route`, `setRoute`, `unroute` and
   `fade` the route; for `enqueue`, `moveQueued` and `dequeue` the player; for `crossfade` the new
-  route; else what was named. For changes of routes on a group it is null.
+  route; else what was named. For changes of routes on a group it is null. **`routes: {made: [ids],
+  ended: [ids]}`** names every route that this list began or ended, and `revisions: {ID: REVISION}`
+  has the new ones of all inputs, outputs and buses that it changed. Both are left out if empty. An
+  Undo takes back only these, with `expect` from these `revisions`.
 - A new `delayMs`, `forMs`, `syncInSeconds`, position or `leftMs` of a fade is no news if only time
   has passed. **A jump of the position is news:** a seek, a pause, a stall (section 11). `setupAt`
   in `state`, `changes` and `watch` is opaque and changes when the setup changed: whoever has that
@@ -830,13 +840,16 @@ also cannot check our pinned key. So the web interface needs its own way in, whi
 the others:
 
 1. **The engine serves the page itself,** from the same address as the API, over HTTPS. For the
-   first set-up the engine makes a certificate itself, and the browser warns; the page says so in
-   plain words, and to look for `https` before typing the code. Afterwards a real one comes by ACME,
-   with DNS-01 by default and Cloudflare first. **Port 80 only sends browsers on,** and never takes
-   a code or a cookie: it answers `GET` and `HEAD` whose `Host` is one of our addresses with 307 to
-   `https://`, the entry of our own list, and `/`. Path and query are dropped, with
-   `Cache-Control: no-store`. Any other `Host` gets 400 without a link. Never 301 or 308, because
-   browsers keep those.
+   first set-up the engine makes a certificate itself, and the browser warns. What to do then stands
+   where the owner gets the address, not on the page itself, because a false page could say the
+   same. The page where the code is typed has one line: "Check that the address begins with
+   https://". Beside every code for a browser stands the full address at which to enter it. No
+   client mentions the lock or "Not secure": browsers show that for the real Cassist too, as long as
+   its certificate is self-made. Afterwards a real one comes by ACME, with DNS-01 by default and
+   Cloudflare first. **Port 80 only sends browsers on,** and never takes a code or a cookie: it
+   answers `GET` and `HEAD` whose `Host` is one of our addresses with 307 to `https://`, the entry
+   of our own list, and `/`. Path and query are dropped, with `Cache-Control: no-store`. Any other
+   `Host` gets 400 without a link. Never 301 or 308, because browsers keep those.
 2. **A code of its own kind.** `cassist-engine player pair --browser`, or `make_code` (section 12),
    gives 8 characters, as `XXXX-XXXX`, from 32 that are hard to confuse. Case, spaces and the dash
    do not matter. It lives 5 minutes and works once. Section 12 says when it ends before that.

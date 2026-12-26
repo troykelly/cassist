@@ -1179,7 +1179,7 @@
       "propertyNames": {
        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
       },
-      "description": "For each output, bus or group you looked at: its id and the revision you saw. If one was changed since, all is refused."
+      "description": "For each input, output, bus or group you looked at: its id and the revision you saw. If one was changed since, all is refused."
      },
      "check": {
       "type": "boolean",
@@ -1305,6 +1305,32 @@
        "$ref": "#/defs/id"
       },
       "description": "Players whose present music would stop, in every room that hears them."
+     },
+     "routes": {
+      "type": "object",
+      "properties": {
+       "made": {
+        "type": "array",
+        "items": {
+         "$ref": "#/defs/id"
+        }
+       },
+       "ended": {
+        "type": "array",
+        "items": {
+         "$ref": "#/defs/id"
+        }
+       }
+      },
+      "required": [],
+      "description": "Every route that this list began or ended. An Undo takes back only these."
+     },
+     "revisions": {
+      "type": "object",
+      "additionalProperties": {
+       "$ref": "#/defs/at"
+      },
+      "description": "The new revision of each input, output and bus that this list changed."
      },
      "saved": {
       "$ref": "#/defs/word",
