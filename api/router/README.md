@@ -253,7 +253,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     without `ifLate`, or with `adjust`, the old sound goes on, and the fade begins when the new one
     is in sync. If that never happens, because an address fails or a sender is missing, the old
     sound stays, and the route of `in` shows the reason. A client shows that, and does not wait for
-    an end. What else plays there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
+    an end. The one exception is a drive that is lost during the fade (section 5). What else plays
+    there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
     and `mute: true` ends silent, and that gain counts when it is heard again. A player that comes
     in starts only if the list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
@@ -897,6 +898,9 @@ longer *lead*). The design:
     `next` by itself, `playHere` finds the player not idle, a song that was already fetched does not
     begin, and a speaker that comes back within its 10 seconds starts nothing. In a crossfade, `in`
     has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone.
+    If both come from the same drive, both end so, a moment apart. Said openly: a drive in the
+    network that just does not answer is noticed only after about 15 seconds. If the crossfade is
+    over before that, it has ended as usual: `out` is gone, `in` is paused, and the room is silent.
     `stop` is no `changed: false` here: the player is `stopped`, the `reason` goes, and the list
     stays.
   - **The drive, or the way to it, is lost:** the player stops when the sound that was read already
