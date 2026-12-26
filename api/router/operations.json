@@ -2197,7 +2197,7 @@
       "propertyNames": {
        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
       },
-      "description": "For a step up: for each output the volume that Cassist last told this client. Refused with stale if one is quieter now. Never with onlyDown."
+      "description": "For a step up, always together with expect: for each output the volume that Cassist last told this client. Refused with stale if one is quieter now by more than 2. Never with onlyDown."
      },
      "onlyDown": {
       "type": "boolean",
@@ -2262,6 +2262,12 @@
      }
     ],
     "dependentRequired": {
+     "expect": [
+      "from"
+     ],
+     "from": [
+      "expect"
+     ],
      "ask": [
       "requestId"
      ],
@@ -9170,7 +9176,7 @@
        "propertyNames": {
         "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
        },
-       "description": "For a step up: for each output the volume that Cassist last told this client. Refused with stale if one is quieter now. Never with onlyDown."
+       "description": "For a step up, always together with expect: for each output the volume that Cassist last told this client. Refused with stale if one is quieter now by more than 2. Never with onlyDown."
       },
       "onlyDown": {
        "type": "boolean",

@@ -452,23 +452,33 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - **The value is what Cassist last told this client for that output,** by the answer to its own
     step or by news, whichever is newer, never the number that it asked for. News counts only once
     the client shows it to the person: while a finger holds a slider, which then does not follow the
-    news, it stays the value at finger down, or what the answer to the own last step said.
+    news, it stays the value at finger down, or what the answer to the own last step said. An answer
+    to an older step no longer counts once the client has sent a later one for this output, or has
+    shown newer news.
   - If one of them is quieter now by more than 2, nothing is set: `stale`, `id` names the output,
     and `current` has its `volume` too. A louder room is no reason. The 2 is for rounding; a
     measurement may change it. One that is missing, although its volume is known: `invalid_request`.
   - `volumes: {OUTPUT: PERCENT}` in the answer names what each output was set to, for all of them
     whose volume is known, also in a repeated answer. A device with a volume of its own can report
     something else later; then that counts. Until it has reported, the engine compares `from` with
-    what was set, and a client shows that and does not jump back. A device that could not be reached
-    is not named.
+    what was set, and a client shows that and does not jump back. If it reports the old value again,
+    because it knows only coarse steps, the next press asks for one step more than the last one did,
+    with `from` as told: so nobody gets stuck. A device that could not be reached is not named.
   - **A client has at most one step up under way for each output,** and a group counts for all of
-    its outputs. More presses meanwhile are added up and go as one step after the answer. Turning
-    down, an absolute value, mute, `pause` and `stop` never wait, and they drop the steps up that
-    still wait. After `stale`, or without an answer in time, those are dropped too, and the client
-    begins again from `current` or `state`: the person sees the volume of now and presses again.
+    its outputs. More presses of a button meanwhile are added up and go as one step after the
+    answer, with the `ageMs` of the last press; of a slider only the newest position goes, without
+    `ageMs`, because it is where the finger is now. Turning down, an absolute value, mute, `pause`
+    and `stop` never wait, and they drop the steps up that still wait. After `stale`, or without an
+    answer in time, those are dropped too, and the client begins again from `current` or `state`:
+    the person sees the volume of now and presses again. **The same holds if the answer to a step
+    down says that the loudest of these outputs is quieter than was asked, by more than 2:** then
+    somebody else has turned it down. A finger that is still on the slider goes on from the volume
+    of now, by the way that it moves from there; its place on the slider does not count any more.
   - **A client that gets only an absolute value,** such as an automation or a slider of Home
     Assistant, sends it as it is, without `from`, `expect` and `onlyDown`: a new wish. Said openly:
-    it can make a room louder that somebody has just turned down.
+    it can make a room louder that somebody has just turned down. The same is the way for a group so
+    large that `from` and `expect` do not fit into 8 KiB, with ids of 22 characters more than about
+    100 outputs: a client offers no steps up there, only a value to choose.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
   turning down and up again. Each output has one remembered value, for all its groups and without
