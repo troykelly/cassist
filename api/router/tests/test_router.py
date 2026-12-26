@@ -537,7 +537,8 @@ class Router(unittest.TestCase):
             self.assertIn('Only with the right setup', details[name]['description'])
         for name, one in DOC['operations'].items():
             if name != 'details' and one['right'] != 'setup':
-                self.assertNotIn('hearing', json.dumps(one['answer']), name)
+                for word in ('"hearing"', '"others"'):
+                    self.assertNotIn(word, json.dumps(one['answer']), name)
         self.assertIn('other_sender', DOC['health'])
         self.assertNotRegex(DOC['health']['other_sender'], r'\d')  # Everybody sees this sentence.
 

@@ -815,18 +815,21 @@ the others:
    answer: `{paired: true, right}`.
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
-     never `paired: false`. A browser that is paired but has no access now gets 503 with
-     `no_access_now` and `Retry-After: 60`, here and for `watch`, `request` and `move`. It keeps its
-     cookie. The answer has the usual form of section 9 and, only with this type, `noAccess` beside
-     `error`: `{type, title, status, error, noAccess}`. The word is that of `pairings` in section
-     12. Under `/v1` the form is that of the [v1 API](../v1/README.md#errors-limits-and-cost),
-     without `error`. **`session` never deletes a cookie, also not with `paired: false`,** and a
-     page sends `leave` only after a tap. A pairing can come back, for example when the clock of the
-     computer Cassist runs on was wrong for a while. So a page that is not paired asks `session`
-     again when it is opened or seen, at most once a minute. The page calls it when it is loaded,
-     once a day while it stays open and has a stream, right after `arrive`, and after a `not_paired`
-     or a stream that ended without a reason. So a page that stays open for months does not lose the
-     cookie, and a paired tab that is seen again costs no further request.
+     never `paired: false`. A browser that is paired, but has no access now for another reason than
+     its end, such as `limit_unknown`, gets 503 with `no_access_now` and `Retry-After: 60`, here and
+     for `watch`, `request` and `move`. It keeps its cookie. One with `ended_by_clock` counts as not
+     paired until the clock is right. The answer has the usual form of section 9 and, only with this
+     type, `noAccess` beside `error`: `{type, title, status, error, noAccess}`. The word is that of
+     `pairings` in section
+     12. A client with a token gets the form of the [v1
+     API](../v1/README.md#errors-limits-and-cost), without `error`. **`session` never deletes a
+     cookie, also not with `paired: false`,** and a page sends `leave` only after a tap. A pairing
+     can come back, for example when the clock of the computer Cassist runs on was wrong for a
+     while. So a page that is not paired asks `session` again when it is opened or seen, at most
+     once a minute. The page calls it when it is loaded, once a day while it stays open and has a
+     stream, right after `arrive`, and after a `not_paired` or a stream that ended without a reason.
+     So a page that stays open for months does not lose the cookie, and a paired tab that is seen
+     again costs no further request.
    - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
      `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
      and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
@@ -1272,7 +1275,7 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   a refusal afterwards does.
 - **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
   Cassist does not know what this device may use. It has no access." That happens if an older
-  version runs again after a failed update; the device keeps its access and hears 503.
+  version runs again after a failed update; the device keeps its pairing and hears 503.
   `ended_by_clock`: the clock of the computer was wrong for a while; the device hears 401, and its
   access comes back once the clock is right. An open word: for one that it does not know, a client
   says "This device has no access now." Such a device can be removed like any other.
@@ -1478,11 +1481,12 @@ here.
 - **All or nothing:** the engine checks the new settings as a whole before it changes anything. A
   key that is left out stays as it is; `null` means the default and, for a secret, "none".
 - **`settings` has only what somebody chose.** What nobody chose is left out, also an ordinary
-  default, and is never `null`. What the engine picked for it stands in `show`, as text: "48 kHz (as
-  the programme)". So a client that reads the settings and sends them back changes nothing, and what
-  the engine picks can still follow a new name or a new description. A client shows a missing key as
-  "Automatic" or with its default, and below it what is in force; it sends only what the person
-  changed.
+  default, and is never `null`. What somebody chose stays there also if it is the same as the
+  default, such as `false` or 0, until `null` takes it back. What the engine picked for it stands in
+  `show`, as text: "48 kHz (as the programme)". So a client that reads the settings and sends them
+  back changes nothing, and what the engine picks can still follow a new name or a new description.
+  A client shows a missing key as "Automatic" or with its default, and below it what is in force; it
+  sends only what the person changed.
 - **Any older `revision` is refused** with `stale` and the whole line in `current`. A client shows
   it, keeps what the person has typed, and asks. It never sends the change again by itself.
 - **Switched off** (`enabled: false`): its sockets are closed; settings, name and routes stay. In
