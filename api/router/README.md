@@ -700,14 +700,16 @@ longer *lead*). The design:
   - **Only a new command that sends exactly this line there ends it,** whoever sends it, a person or
     an automation: a `route` for this pair, a `route` of the line to a group with this room, for
     each room of the group, or a `crossfade` with the line as `in`, at its `to`. It also counts
-    behind a `setRoutes` in the same list: a client in which a person chooses what a room plays
-    sends both, if that line is silent there. It must have been wished after this start of the
-    engine, and a `route` with `mute: true` does not count. Nothing else ends it: no `setRoute`,
-    also not with `mute: false`, no `setRoutes`, no `setGroup`, no volume, no command for another
-    line or room, and no further restart. After it, a route that somebody had muted is still muted,
-    and a client says so. If the line goes into a bus, the pair is line and bus, so the reason
-    stands at that route and the button at the room sends it: the line comes back in every room of
-    that bus, and a client says so before the tap.
+    behind a `setRoutes` in the same list: a client in which a person or an automation chooses what
+    a room plays always sends both, for each live line that was chosen, and only for a choice that
+    is made now. It does not first look whether the line is silent, because right after a restart
+    its picture can be old; if it is not silent, the `route` changes nothing. It must have been
+    wished after this start of the engine, and a `route` with `mute: true` does not count. Nothing
+    else ends it: no `setRoute`, also not with `mute: false`, no `setRoutes`, no `setGroup`, no
+    volume, no command for another line or room, and no further restart. After it, a route that
+    somebody had muted is still muted, and a client says so. If the line goes into a bus, the pair
+    is line and bus, so the reason stands at that route and the button at the room sends it: the
+    line comes back in every room of that bus, and a client says so before the tap.
   - **No client sends a `route` by itself,** neither after a reconnect nor after a new
     `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
     wish of a person. An AI agent sends it only if the person asked for that sound in the
