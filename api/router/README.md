@@ -740,15 +740,16 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   9); another Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has
   no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
   arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
-  volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut, a
-  mute or a lower level that was not saved yet is lost, and whoever then turns that sound on hears
-  it as loud as before. A `mute: false` from before a `stop` begins nothing: in a stopped room it
-  changes only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop`
-  is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that
-  is saved; after that it is a success with the warning `not_saved_yet`. **If the engine could not
-  note in memory either that something is not saved,** section 5 cannot help after a crash, and the
-  word is `not_guarded_yet` in place of `not_saved_yet`. **An `apply` waits in the same way** if it
-  makes live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller
+  volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut,
+  what was not saved yet can be lost. After a power cut live sound can then come back by itself, as
+  loud as before; after a crash it stays silent (section 5), and is as loud as before for whoever
+  turns it on. A `mute: false` from before a `stop` begins nothing: in a stopped room it changes
+  only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop` is
+  carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that is
+  saved; after that it is a success with the warning `not_saved_yet`. **If the engine could not note
+  in memory either that something is not saved,** section 5 cannot help after a crash, and the word
+  is `not_guarded_yet` in place of `not_saved_yet`. **An `apply` waits in the same way** if it makes
+  live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller
   `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for the whole list:
   done, but not on the disk yet. After a crash or a power cut the change itself can be lost. After a
   crash live sound stays silent all the same (section 5), unless the note in memory failed too;
