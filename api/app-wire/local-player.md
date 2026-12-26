@@ -723,7 +723,9 @@ adopts nothing, and stops unless the exception above applies.
 #### After a 401
 
 A `401` can be untrue for a while: if the clock of the computer Cassist runs on is far
-ahead for a night, the pairings end, and they come back once it is right again. So a
+ahead for a night, the pairings end. **From the version with the clock repair on, they come
+back once the clock is right again. With an engine before that they do not:** then a try
+after such a `401` cannot succeed, and the device has to be paired again. In both cases a
 client keeps the credential, says that access has ended, and may try the same one again:
 
 - **By itself** one hour after the last try, plus a random 0 to 50%, and only for 14 days
