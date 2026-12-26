@@ -829,10 +829,11 @@
    },
    "answer": {
     "valid": [
-     {"note": "The first line", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "change": 7, "aliveSeconds": 15, "changed": {"outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "idle", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}}
+     {"note": "The first line", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "change": 7, "aliveSeconds": 15, "changed": {"outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "idle", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}, "stream": "SYNTHETIC-STREAM-1"}}
     ],
     "invalid": [
-     {"note": "What does it contain?", "rule": "schema", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "aliveSeconds": 15}}
+     {"note": "What does it contain?", "rule": "schema", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "aliveSeconds": 15, "stream": "SYNTHETIC-STREAM-1"}},
+     {"note": "Which stream is this?", "rule": "schema", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "change": 7, "aliveSeconds": 15, "changed": {"outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "idle", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}}
     ]
    },
    "line": {
@@ -854,7 +855,7 @@
     "valid": [
      {"note": "A step of a slider", "body": {"op": "router.output", "body": {"id": "o1", "percent": 41}}},
      {"note": "A command has an id, because a browser may send it twice", "body": {"op": "router.transport", "body": {"input": "i1", "action": "next", "requestId": "req-1", "engineInstance": "engine-1"}}},
-     {"note": "With the time since the first line of its stream", "body": {"op": "router.transport", "tab": "SYNTHETIC-TAB-1", "sentMs": 734120, "body": {"output": "o1", "action": "stop"}}}
+     {"note": "With the time since the first line of its stream", "body": {"op": "router.transport", "stream": "SYNTHETIC-STREAM-1", "sentMs": 734120, "body": {"output": "o1", "action": "stop"}}}
     ],
     "invalid": [
      {"note": "Only operations of the router", "rule": "schema", "body": {"op": "localplayer.command", "body": {}}},

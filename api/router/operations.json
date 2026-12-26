@@ -3714,6 +3714,11 @@
      "type": {
       "const": "watch"
      },
+     "stream": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])",
+      "description": "A random value from the engine, new for each stream. It is no secret and gives no right."
+     },
      "engineInstance": {
       "$ref": "#/defs/id"
      },
@@ -3769,6 +3774,7 @@
     },
     "required": [
      "type",
+     "stream",
      "engineInstance",
      "at",
      "right",
@@ -3900,16 +3906,16 @@
      "body": {
       "type": "object"
      },
-     "tab": {
+     "stream": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])",
-      "description": "A random value that the page makes when it is loaded, and keeps only in memory."
+      "description": "That of the first line of the stream that this page has now."
      },
      "sentMs": {
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991,
-      "description": "Milliseconds in this page since the first line of the stream of this tab. See section 9."
+      "description": "Milliseconds in this page since the first line of this stream. See section 9."
      }
     },
     "required": [
@@ -3918,11 +3924,11 @@
     ],
     "additionalProperties": false,
     "dependentRequired": {
-     "tab": [
+     "stream": [
       "sentMs"
      ],
      "sentMs": [
-      "tab"
+      "stream"
      ]
     }
    },
@@ -4125,7 +4131,7 @@
   },
   "cancelled": {
    "status": 409,
-   "message": "This was dropped before it began, by a stop or because the client took it back.",
+   "message": "This was dropped before it began: by a stop, because the client took it back, or because it had waited too long.",
    "next": "If it is still wanted, send it again with a new requestId."
   },
   "too_large": {
