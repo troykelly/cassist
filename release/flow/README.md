@@ -80,8 +80,9 @@ nothing at the top of the repository can stand in for something else:
   variables but for the linker.
 - The first step also refuses a commit that has such a name at the top: a module of Python, `.cargo`
   or `rust-toolchain`. It refuses a `.gitattributes` in any folder too: with it, Git could write
-  other bytes into the checkout than the commit has, and call them unchanged. `bin/check` asks the same of
-  every change.
+  other bytes into the checkout than the commit has, and call them unchanged. Whoever needs such
+  lines puts them into `.git/info/attributes` on his own computer, which is never committed.
+  `bin/check` asks the same of every change.
 
 The build also runs the whole engine source of the approved commit, which is not on this list.
 

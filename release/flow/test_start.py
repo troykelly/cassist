@@ -110,7 +110,7 @@ class StartTest(unittest.TestCase):
         for path in (".gitattributes", "release/.gitattributes", "engine/src/.gitattributes"):
             with self.subTest(path=path):
                 self.refused_before(self.commit({path: "none text\n"}),
-                                    f"change files while it writes them out: {path}$")
+                                    f"{path}: with such a file, Git can .* Take it out of the commit.* .git/info/attributes")
                 self.do("reset", "--quiet", "--hard", "HEAD^")
 
     def test_working_copy_is_never_loaded(self):

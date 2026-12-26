@@ -107,7 +107,9 @@ def check_top(root, commit):
     # Git would write other bytes into the checkout than the commit has, and call it unchanged. The build runs from there.
     everything = git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")[:-1]
     attributes = [path for path in everything if path.split("/")[-1] == ".gitattributes"]
-    require(not attributes, f"Git could change files while it writes them out: {', '.join(attributes)}")
+    require(not attributes, f"{', '.join(attributes)}: with such a file, Git can write other bytes into the checkout than "
+                            "the commit has, and the release is built from the checkout. Take it out of the commit. If you "
+                            "need its lines on your own computer, put them into .git/info/attributes, which is never committed")
 
 
 def check_list(root, commit):
