@@ -374,17 +374,12 @@ class LocalPlayer(unittest.TestCase):
                 self.assertRegex(exception, r'^ (The only exception|Only for)')
                 for condition in ('`Cassist-Local-Player: 1`', *conditions):
                     self.assertIn(condition, exception)
-        self.assertEqual(len(table('### Exceptions in older documents')), 7)
+        self.assertEqual(len(table('### Exceptions in older documents')), 6)
 
-        # The seventh has its conditions in one place, which the older document names.
-        routing = flat(root / 'android/routing.md').split('terminal local blocking requires trusted repair, not a timer or network change.')[1]
-        self.assertIn('A refused login is another one: the same credential may be tried again by a timer, within the limits of '
-                      '[After a 401](../api/app-wire/local-player.md#after-a-401).', routing)
+        # A refused credential is no exception: only a person tries it again.
         again = flat(ROOT / 'local-player.md').split('#### After a 401')[1].split('A connection that never had a player watch')[0]
-        for condition in ('one hour after the last try, plus a random 0 to 50%, and only for 14 days', 'the client stores the present time in its place',
-                          'at most once a minute', 'Only for a pairing that has had a live player watch', 'never while a person is entering a new code',
-                          'whole check of the certificate first, and sends nothing to an address with another key',
-                          'A try that works, a new pairing, or removing this one ends the tries'):
+        for condition in ('**No timer tries the same credential again.**', 'keeps the pairing until a person removes it or pairs anew', 'at most once a minute',
+                          'whole check of the certificate first, and sends nothing to an address with another key'):
             self.assertIn(condition, again)
 
         # The contract itself states the same conditions.
