@@ -462,7 +462,11 @@ impl Fixture {
     fn wait_up_to(&self, limit: Duration, what: &str, ready: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + limit;
         while !ready(self) {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            if Instant::now() >= deadline {
+                // Tells why, for example by the reason that network control gives.
+                let (_, status, error) = self.client(&["status"]);
+                panic!("timed out waiting for {what}: {status}{error}");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
