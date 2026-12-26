@@ -43,8 +43,9 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
 sha2 = "=0.10.9"
 # Noise, for Sendspin, with the ciphers of ring. Never older than 0.10.3: three faults were repaired
-# up to there, and RustSec names only one of them.
-snow = { version = "=0.10.3", default-features = false, features = ["ring-resolver", "std", "use-curve25519"] }
+# up to there, and RustSec names only one of them. Without `std`, which changes nothing
+# with ring but would bring 14 packages into the lock file that are never built.
+snow = { version = "=0.10.3", default-features = false, features = ["ring-resolver"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 # WebRTC without sockets, threads or a clock of its own.
 str0m = { version = "=0.26.0", default-features = false }

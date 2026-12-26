@@ -71,7 +71,15 @@ and X25519 from `curve25519-dalek`, as `ring` has no lasting keys for it.
   change them on the way.
 - **A device that has lost its pairing** is noticed, and nobody goes on with it as if nothing had happened.
 - **Keys can change** while the connection lasts, for example after a pairing.
-- `snow` keeps keys in memory that it does not wipe.
+- **A key that was made with another server** ends the handshake. That is no lost pairing.
+- **One message that does not open ends the connection for good,** in both directions, as the specification demands.
+- **After 2 to the power of 32 messages with AES** the connection ends, and a server is told half way that it is time for a new
+  handshake. Our numbers are counted, so the standard would allow more; at 200 messages in a second this is 248 days.
+- **The name of the key** goes encrypted, but before that key is in use. So whoever learns the private key of the device later
+  can read which key was named. The specification accepts that. It must never go into the messages in the clear.
+- **Our private keys are wiped when they are dropped,** the lasting ones and those for one handshake. The arithmetic can leave
+  copies on the stack, and `snow` and `ring` do not wipe what they work out from the keys, such as those of the ciphers. The
+  same in pairing: the hashes and the arithmetic leave traces in memory.
 - **Tests:** both ciphers and all three kinds of keys, with both sides of our own. The specification publishes numbers only for
   the names of keys, so another program has to show the rest.
 
@@ -98,7 +106,8 @@ Which message may come and go at which moment, for both sides: the beginning, a 
 test lets two honest sides act at random, with messages that cross: neither may ever find a fault in the other.
 
 - **Each start of a source opens one stream at most,** and there is no second start while the first one counts. A stop
-  ends it. **A source that was never asked** closes the connection. After a stop, its sound can still be on its way, so
+  ends that, but not what the device may still do: after start, stop and start again, it may open two streams, and the
+  sound of both is used. **A source that was never asked** closes the connection. After a stop, its sound can still be on its way, so
   that is no fault, but it is marked to be thrown away. How long a source may go on so is not decided here: that needs a
   clock.
 - **A client can refuse a pairing** and then stays as it was. The server takes back what that activation had changed.

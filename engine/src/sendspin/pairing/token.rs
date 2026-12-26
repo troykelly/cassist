@@ -15,7 +15,8 @@ const MAX: usize = 1_024;
 
 /// What a token says.
 pub enum Token {
-    /// Whoever has it can pair with this device, at any time.
+    /// Whoever has it can pair with this device, at any time. Use the key only on a connection whose
+    /// client has this very `id`: the caller has to compare them.
     Device { id: Id, psk: Secret },
     /// The code of one pairing.
     Code(Code),
