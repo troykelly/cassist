@@ -47,7 +47,9 @@ In both cases the workflow stops and names the reason. Prepare a new version the
 ## What decides, and who approves it
 
 [`start.py`](start.py) has **the one list** of files that decide about a release. The owner
-approves every change to them, and `.github/CODEOWNERS` must name exactly the same files.
+approves every change to them, and `.github/CODEOWNERS` must name exactly the same files, plus
+those of `STAGING` in `start.py`. Those decide about the portal's staging site and not about a
+release, so a change to them does not stop a release that is already prepared.
 
 - Each job takes `start.py` from the commit and starts it before anything else. It checks the
   list, the owners and the files **before** any other release code runs.

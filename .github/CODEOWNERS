@@ -1,12 +1,14 @@
 # The owner approves every change to what decides about a release, once the ruleset for main demands it.
-# These are exactly the paths of OWNED in release/flow/start.py. A release stops if the two lists differ.
+# These are exactly the paths of OWNED and STAGING in release/flow/start.py. A release stops if the two lists differ.
 # See docs/releases.md.
 /.github/CODEOWNERS @troykelly
 /.github/workflows/ha-real-player.yml @troykelly
+/.github/workflows/portal-staging.yml @troykelly
 /.github/workflows/real-player.yml @troykelly
 /.github/workflows/release-build.yml @troykelly
 /.github/workflows/release-publish.yml @troykelly
 /.github/workflows/release.yml @troykelly
+/cloud/customer/staging/ @troykelly
 /hacs.json @troykelly
 /release/__init__.py @troykelly
 /release/authority/__init__.py @troykelly

@@ -36,6 +36,8 @@ OWNED = BUILD | {path for path in MODULES.values() if path} | {
     ".github/CODEOWNERS", ".github/workflows/release.yml", ".github/workflows/release-build.yml",
     ".github/workflows/release-publish.yml", ".github/workflows/ha-real-player.yml",
     ".github/workflows/real-player.yml"}
+# The owner approves these too. They decide about the portal's staging site, not about a release.
+STAGING = {".github/workflows/portal-staging.yml", "cloud/customer/staging/"}
 FOLDERS = {  # Exactly these files, and no others.
     "release/authority/": {"README.md", "__init__.py", "policy.py", "test_policy.py"},
     "release/inventory/": {"README.md", "preflight.py", "staged.py", "targets.json", "test_preflight.py",
@@ -105,8 +107,8 @@ def check_list(root, commit):
 def check_owners(text):
     lines = [line.split() for line in text.splitlines() if line.strip() and not line.startswith("#")]
     named = [line[0].removeprefix("/") for line in lines]
-    wrong = sorted(set(named) ^ OWNED) or [line[0] for line in lines if line != ["/" + line[0][1:], OWNER]]
-    require(not wrong and len(named) == len(OWNED),
+    wrong = sorted(set(named) ^ (OWNED | STAGING)) or [line[0] for line in lines if line != ["/" + line[0][1:], OWNER]]
+    require(not wrong and len(named) == len(OWNED | STAGING),
             f".github/CODEOWNERS and the list of release/flow/start.py differ: {', '.join(wrong) or 'a path is named twice'}")
 
 
