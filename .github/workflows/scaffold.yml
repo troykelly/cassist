@@ -148,6 +148,11 @@ jobs:
         # Reuses the release test program from bin/check, which cannot change cards itself.
         timeout-minutes: 5
         run: bin/check-network-cards
+      - name: Test the Debian package where mounting is allowed
+        # bin/check has no such right here and skips the tests that delete the owner's files.
+        # A skipped test fails this step.
+        timeout-minutes: 3
+        run: bin/check-debian-package
       - name: Qualify native Durable Objects and offline portal OIDC
         timeout-minutes: 5
         shell: bash
