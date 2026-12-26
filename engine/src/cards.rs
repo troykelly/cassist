@@ -33,6 +33,12 @@ pub struct Card {
     pub name: String,
     /// What it is, also in words for the owner. Who gets in is decided by `is_local` alone.
     pub seen: Seen,
+    /// Only for a bridge, bond or team that is `Unclear`: the name of one port that keeps all of
+    /// it closed. Always a port of its own, which can be taken out, and never a card below that. An
+    /// unknown one before a known one, then the lowest number, so that it does not change by
+    /// itself. What stands on the bridge, such as a VLAN, is `Unclear` too, but has none.
+    /// A name can hold signs that control a terminal, as `name` can: clean both before showing.
+    pub closed_by: Option<String>,
     /// Another number each time the card may have been away, however briefly: its link was
     /// lost, or it was switched off. Only "the same or not" means something.
     pub up: u64,
@@ -767,6 +773,7 @@ impl Reader {
                     index: link.index,
                     name: link.name.clone(),
                     seen,
+                    closed_by: closed_by(link, &links, seen),
                     up: *up,
                     addresses: Vec::new(),
                     networks: Vec::new(),
@@ -923,18 +930,9 @@ fn see(link: &Link, links: &[Link], depth: u8) -> Seen {
             .iter()
             .find(|other| Some(other.index) == link.below)
             .map_or(Seen::Unclear, of),
-        // One port that is at home is enough, whatever the others are. Without any, or with those
-        // of containers and virtual machines alone, there is nobody of the home.
         "bridge" | "bond" | "team" => {
-            let mut all = Seen::Virtual;
-            for port in links.iter().filter(|other| other.above == Some(link.index)) {
-                match of(port) {
-                    Seen::Home => return Seen::Home,
-                    Seen::Unclear => all = Seen::Unclear,
-                    _ => {}
-                }
-            }
-            all
+            let ports = links.iter().filter(|other| other.above == Some(link.index));
+            see_ports(ports.map(|port| (of(port), is_tun(port, links))))
         }
         // Such as "openvswitch", "macsec" or "batadv": a home can stand on these, but they do not
         // tell here.
@@ -942,8 +940,74 @@ fn see(link: &Link, links: &[Link], depth: u8) -> Seen {
     }
 }
 
+/// Whoever comes in by one port of a bridge, bond or team is in the same network as all others,
+/// and cannot be told apart. So beside a port of the home there may only be more of them, and
+/// those of containers and virtual machines on this computer. With anything else, such as a
+/// tunnel, a modem or what is not known, it is not at home, and the owner is told.
+///
+/// "tun" may be there, as most virtual machines have it. A VPN of that kind, which somebody has
+/// put into the bridge, looks the same: its members then count as at home.
+fn see_ports(ports: impl Iterator<Item = (Seen, bool)>) -> Seen {
+    let (mut home, mut foreign, mut unclear) = (false, None, false);
+    for (seen, is_tun) in ports {
+        match seen {
+            Seen::Home => home = true,
+            Seen::Virtual => {}
+            Seen::Tunnel if is_tun => {}
+            Seen::Unclear => unclear = true,
+            Seen::Tunnel | Seen::Mobile | Seen::Loopback | Seen::Other => foreign = Some(seen),
+        }
+    }
+    if unclear || home && foreign.is_some() {
+        Seen::Unclear
+    } else if home {
+        Seen::Home
+    } else {
+        // Without a port of the home there is nobody of it, and nothing to tell. But a bond of
+        // tunnels stays one: it can be a port of a bridge itself.
+        foreign.unwrap_or(Seen::Virtual)
+    }
+}
+
 fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
+/// Whether it is of the kind "tun", or a VLAN or the like on one. A bond of them alone is
+/// `Virtual` already.
+fn is_tun(link: &Link, links: &[Link]) -> bool {
+    let mut on = link;
+    // As deep as `see` looks.
+    for _ in 0..5 {
+        match on.kind.as_str() {
+            "tun" => return true,
+            "vlan" | "macvlan" => {}
+            _ => return false,
+        }
+        match links.iter().find(|other| Some(other.index) == on.below) {
+            Some(below) => on = below,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The port that keeps a whole bridge, bond or team closed. One that is not known is named before
+/// one that is known to lead elsewhere.
+fn closed_by(link: &Link, links: &[Link], seen: Seen) -> Option<String> {
+    if seen != Seen::Unclear || !matches!(link.kind.as_str(), "bridge" | "bond" | "team") {
+        return None;
+    }
+    let alone = |port: &Link| see_ports([(see(port, links, 1), is_tun(port, links))].into_iter());
+    let mut known = None;
+    for port in links.iter().filter(|other| other.above == Some(link.index)) {
+        match alone(port) {
+            Seen::Unclear => return Some(port.name.clone()),
+            Seen::Home | Seen::Virtual => {}
+            _ => known = known.or(Some(port)),
+        }
+    }
+    known.map(|port| port.name.clone())
 }
 
 /// Kind and value of each part. Ends at the first one that is wrong.

@@ -472,7 +472,7 @@ fn what_stands_on_an_unclear_card_is_unclear_too() {
         all.iter().filter(|one| one.2).map(|one| one.0).collect()
     };
     assert_eq!(unclear(&world.list()), [1, 2, 3, 4]);
-    // One port that is surely local is enough for a bridge, whichever comes first.
+    // One port that is unclear shuts a bridge, whichever comes first.
     for clear in ["card4", "card6"] {
         world.links = [is(3, "bridge", 0, 0), is(4, "", 0, 3), is(6, "", 0, 3)]
             .iter()
@@ -484,7 +484,7 @@ fn what_stands_on_an_unclear_card_is_unclear_too() {
         };
         world.reader.devices = [(4, known("card4")), (6, known("card6"))].into();
         let bridge = judged(&world.list())[0];
-        assert_eq!(bridge, (3, true, false), "only {clear} is clear");
+        assert_eq!(bridge, (3, false, true), "only {clear} is clear");
     }
 }
 
@@ -739,7 +739,8 @@ fn a_bridge_is_what_its_ports_are() {
         ("team", &[""], (true, false)),
         ("bond", &[], (false, false)),
         ("bridge", &["veth", "something new"], (false, true)),
-        ("bridge", &["something new", ""], (true, false)),
+        ("bridge", &["something new", ""], (false, true)),
+        ("bridge", &["", "something new"], (false, true)),
         // What is not known wins over what is known not to be at home, whichever comes first.
         ("bridge", &["something new", "veth"], (false, true)),
         ("bridge", &["tun", "something new"], (false, true)),
@@ -756,6 +757,290 @@ fn a_bridge_is_what_its_ports_are() {
         };
         let (_, local, is_unclear) = judged(&world.list())[0];
         assert_eq!((local, is_unclear), wanted, "{kind} {ports:?}");
+    }
+}
+
+/// Each kind of the table as a port beside a real card. The words are fixed here on purpose: a
+/// new kind in the table must not become a guest of the home by itself.
+#[test]
+fn only_known_guests_may_be_in_a_bridge_with_the_home() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    for &(kind, carries, _) in KINDS {
+        let is_card = matches!(kind, "" | "dsa" | "vlan" | "macvlan") && carries == ETHERNET;
+        let is_guest = matches!(
+            kind,
+            "tun"
+                | "veth"
+                | "netkit"
+                | "ipvlan"
+                | "ipvtap"
+                | "macvtap"
+                | "bridge"
+                | "dummy"
+                | "ifb"
+                | "vrf"
+        );
+        let wanted = if is_card || is_guest {
+            (1, true, false)
+        } else {
+            (1, false, true)
+        };
+        for on in ["bridge", "bond", "team"] {
+            for (real, other) in [(2, 3), (3, 2)] {
+                let mut port = a_link(&is(other, kind, real, 1), true);
+                port[2..4].copy_from_slice(&u16::to_ne_bytes(carries));
+                let mut world = World {
+                    links: vec![
+                        a_link(&is(1, on, 0, 0), true),
+                        a_link(&is(real, "", 0, 1), true),
+                        port,
+                    ],
+                    ..World::default()
+                };
+                let bridge = judged(&world.list())[0];
+                assert_eq!(bridge, wanted, "{on} with {kind:?} {carries}, at {other}");
+            }
+        }
+    }
+}
+
+/// The usual computers with virtual machines and containers must stay open. The kinds are from the
+/// sources of these programs, read and not tried.
+#[test]
+fn the_usual_bridges_stay_at_home() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    let card = is(2, "", 0, 1);
+    for (what, ports) in [
+        (
+            "Proxmox: a virtual machine, a container, one with firewall",
+            &["tun", "veth", "veth"][..],
+        ),
+        ("libvirt: two virtual machines", &["tun", "tun"]),
+        (
+            "Docker, LXC, Incus, systemd-nspawn: containers",
+            &["veth", "veth"],
+        ),
+        ("Incus: a container and a virtual machine", &["veth", "tun"]),
+        ("a second card and Wi-Fi", &["", ""]),
+        ("nothing else", &[]),
+    ] {
+        let mut links = vec![a_link(&is(1, "bridge", 0, 0), true), a_link(&card, true)];
+        for (index, port) in (3..).zip(ports) {
+            links.push(a_link(&is(index, port, 0, 1), true));
+        }
+        // What stands on it: a VLAN for the address, and the macvlan of a container.
+        links.push(a_link(&is(20, "vlan", 1, 0), true));
+        links.push(a_link(&is(21, "macvlan", 1, 0), true));
+        let mut world = World {
+            links,
+            ..World::default()
+        };
+        for card in world.list() {
+            let is_home = [1, 2, 20, 21].contains(&card.index);
+            let is_unclear = card.seen == Seen::Unclear || card.closed_by.is_some();
+            assert!(
+                (card.is_local() || !is_home) && !is_unclear,
+                "{what} {card:?}"
+            );
+        }
+    }
+    // Two cards as a bond, a VLAN on that, and it in a bridge with a machine.
+    let links = [
+        is(1, "bridge", 0, 0),
+        is(2, "", 0, 4),
+        is(3, "", 0, 4),
+        is(4, "bond", 0, 0),
+        is(5, "vlan", 4, 1),
+        is(6, "tun", 0, 1),
+    ];
+    let mut world = World {
+        links: links.iter().map(|is| a_link(is, true)).collect(),
+        ..World::default()
+    };
+    let home: Vec<_> = judged(&world.list()).iter().map(|one| one.1).collect();
+    assert_eq!(home, [true, true, true, true, true, false]);
+}
+
+/// Otherwise a tunnel would pass as a virtual cable, one step further down.
+#[test]
+fn a_bond_in_a_bridge_hides_nothing() {
+    let is = |index, kind, above| Is {
+        index,
+        kind,
+        below: 0,
+        above,
+        ups: 1,
+    };
+    for (inner, wanted) in [
+        ("", (1, true, false)),
+        ("veth", (1, true, false)),
+        ("vxlan", (1, false, true)),
+        ("wwan", (1, false, true)),
+        ("something new", (1, false, true)),
+    ] {
+        let mut world = World {
+            links: [
+                is(1, "bridge", 0),
+                is(2, "", 1),
+                is(3, "bond", 1),
+                is(4, inner, 3),
+            ]
+            .iter()
+            .map(|is| a_link(is, true))
+            .collect(),
+            ..World::default()
+        };
+        assert_eq!(judged(&world.list())[0], wanted, "{inner}");
+    }
+}
+
+/// A VLAN counts as what it stands on, and the owner is told which port it is.
+#[test]
+fn a_closed_bridge_names_its_port() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    for (on, low, closed_by) in [
+        ("vlan", "tun", None),
+        ("macvlan", "tun", None),
+        ("vlan", "veth", None),
+        ("vlan", "gretap", Some("card4")),
+        ("macvlan", "vxlan", Some("card4")),
+        ("vlan", "something new", Some("card4")),
+    ] {
+        let mut world = World {
+            links: [
+                is(1, "bridge", 0, 0),
+                is(3, "", 0, 1),
+                is(4, on, 5, 1),
+                is(5, low, 0, 0),
+            ]
+            .iter()
+            .map(|is| a_link(is, true))
+            .collect(),
+            ..World::default()
+        };
+        let list = world.list();
+        let bridge = list.iter().find(|card| card.index == 1).unwrap();
+        assert_eq!(bridge.closed_by.as_deref(), closed_by, "{on} on {low}");
+        assert_eq!(bridge.is_local(), closed_by.is_none(), "{on} on {low}");
+        // Only a bridge and the like has such a port.
+        assert!(list
+            .iter()
+            .all(|card| card.index == 1 || card.closed_by.is_none()));
+    }
+    // Once that port is gone, the bridge is home again. With two of them, the lower number is named.
+    let with = |ports: &[u32]| {
+        let mut links = vec![
+            a_link(&is(1, "bridge", 0, 0), true),
+            a_link(&is(3, "", 0, 1), true),
+        ];
+        let tunnels = ports
+            .iter()
+            .map(|port| a_link(&is(*port, "vxlan", 0, 1), true));
+        links.extend(tunnels);
+        links
+    };
+    let mut world = World {
+        links: with(&[7, 5]),
+        ..World::default()
+    };
+    for (ports, wanted) in [
+        (&[7, 5][..], (Seen::Unclear, Some("card5"))),
+        (&[5, 7], (Seen::Unclear, Some("card5"))),
+        (&[7], (Seen::Unclear, Some("card7"))),
+        (&[], (Seen::Home, None)),
+    ] {
+        world.links = with(ports);
+        let list = world.list();
+        let bridge = list.iter().find(|card| card.index == 1).unwrap();
+        assert_eq!(
+            (bridge.seen, bridge.closed_by.as_deref()),
+            wanted,
+            "{ports:?}"
+        );
+    }
+    // Without a port of the home, a bridge of tunnels is not at home, but nothing is wrong.
+    world.links = with(&[5]);
+    world.links.remove(1);
+    let list = world.list();
+    assert_eq!((list[0].seen, &list[0].closed_by), (Seen::Tunnel, &None));
+    // A VLAN on a closed bridge is closed too. The bridge names the port, once.
+    world.links = with(&[5]);
+    world.links.push(a_link(&is(8, "vlan", 1, 0), true));
+    let list = world.list();
+    let named: Vec<_> = list
+        .iter()
+        .filter(|card| card.closed_by.is_some())
+        .collect();
+    assert_eq!((named.len(), named[0].index), (1, 1));
+    let vlan = list.iter().find(|card| card.index == 8).unwrap();
+    assert_eq!(vlan.seen, Seen::Unclear);
+    // What is not known is named first, wherever it stands.
+    for ports in [["vxlan", "something new"], ["something new", "vxlan"]] {
+        let mut world = World {
+            links: vec![
+                a_link(&is(1, "bridge", 0, 0), true),
+                a_link(&is(2, "", 0, 1), true),
+                a_link(&is(3, ports[0], 0, 1), true),
+                a_link(&is(4, ports[1], 0, 1), true),
+            ],
+            ..World::default()
+        };
+        let list = world.list();
+        let unknown = if ports[0] == "vxlan" {
+            "card4"
+        } else {
+            "card3"
+        };
+        let bridge = list.iter().find(|card| card.index == 1).unwrap();
+        assert_eq!(bridge.closed_by.as_deref(), Some(unknown), "{ports:?}");
+    }
+}
+
+/// Such a tunnel has no kind of its own. Only its folder below /sys tells it.
+#[test]
+fn a_tunnel_without_a_kind_closes_a_bridge_too() {
+    let is = |index, kind, above| Is {
+        index,
+        kind,
+        below: 0,
+        above,
+        ups: 1,
+    };
+    for word in ["l2tpeth", "wwan", "bluetooth"] {
+        let mut world = World {
+            links: [is(1, "bridge", 0), is(2, "", 1), is(3, "", 1)]
+                .iter()
+                .map(|is| a_link(is, true))
+                .collect(),
+            ..World::default()
+        };
+        let device = device_of(&format!("DEVTYPE={word}\nINTERFACE=x\nIFINDEX=3\n"), 3, "x");
+        world.reader.devices = [(3, ("card3".to_owned(), device))].into();
+        let list = world.list();
+        let bridge = list.iter().find(|card| card.index == 1).unwrap();
+        assert_eq!(
+            (bridge.seen, bridge.closed_by.as_deref()),
+            (Seen::Unclear, Some("card3")),
+            "{word}"
+        );
     }
 }
 
