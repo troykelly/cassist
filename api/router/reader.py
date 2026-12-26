@@ -18,13 +18,13 @@ USUAL = {
     'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None},
 }
 del USUAL['routes']['channels']  # A route has none.
-PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skipped': None}
+PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skipped': None, 'sleep': None}
 # Objects inside an entry always come whole.
 INSIDE = {
     'fade': {'to': None},
     'health': {'forMs': None, 'message': None},
     'track': {'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None},
-    'queue': {'truncated': False},
+    'queue': {'truncated': False, 'item': None, 'revision': None},
     'modes': {'shuffle': False, 'applies': False},
     'tags': {'title': None, 'artist': None, 'album': None},
     'preparing': {'percent': None, 'error': None, 'heldBy': None},

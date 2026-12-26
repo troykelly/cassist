@@ -126,7 +126,7 @@ class Router(unittest.TestCase):
         """AI agents get no such rules, so each of these fields must say it in words."""
         for change in DOC['defs']['change']['oneOf']:
             self.assertTrue(change['title'] and change['description'])
-        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'byMs', 'placeMs', 'back', 'trackInstance', 'steps', 'mode', 'on', 'ask', 'ageMs', 'byHand'),
+        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'byMs', 'placeMs', 'back', 'trackInstance', 'steps', 'item', 'afterMs', 'mode', 'on', 'ask', 'ageMs', 'byHand'),
                              'output': ('percent', 'correctionMs'), 'apply': ('expect', 'check', 'ask', 'ageMs', 'byHand')}.items():
             for field in fields:
                 self.assertIn('description', DOC['operations'][name]['request']['properties'][field], field)
@@ -138,7 +138,7 @@ class Router(unittest.TestCase):
         self.assertLess(len(json.dumps(group)), 15 * 1024)
 
     def test_who_may_do_what(self):
-        rights = {'view': {'state', 'changes', 'watch', 'browse', 'details', 'log', 'leave'}, 'control': {'apply', 'transport', 'output', 'notices', 'confirm_notice'},
+        rights = {'view': {'state', 'changes', 'watch', 'browse', 'search', 'queue', 'details', 'log', 'leave'}, 'control': {'apply', 'transport', 'output', 'notices', 'confirm_notice'},
                   'setup': {'addresses', 'allow_address', 'remove_address', 'pairings', 'remove_pairing', 'make_code', 'cancel_code', 'networks', 'add_network', 'remove_network', *LINES,
                             'certificate', 'set_certificate', 'try_certificate', 'remove_certificate', 'dismiss_record'}}
         self.assertEqual({name: {one for one, operation in DOC['operations'].items() if operation['right'] == name} for name in rights}, rights)
@@ -173,7 +173,7 @@ class Router(unittest.TestCase):
 
     def test_no_agent_gets_a_tool_for_the_setup(self):
         tools = {name for name, one in DOC['operations'].items() if one['agents']}
-        self.assertEqual(tools, {'state', 'changes', 'browse', 'details', 'log', 'apply', 'transport', 'output'})
+        self.assertEqual(tools, {'state', 'changes', 'browse', 'search', 'queue', 'details', 'log', 'apply', 'transport', 'output'})
         self.assertFalse([name for name in tools if DOC['operations'][name]['right'] == 'setup'])
 
     def test_nobody_removes_himself_or_gives_setup_by_mistake(self):
@@ -197,7 +197,7 @@ class Router(unittest.TestCase):
             for one in [*part.get('anyOf', []), *([part['items']] if isinstance(part.get('items'), dict) else [])]:
                 yield from texts(one, path)
         ours = {'message', 'next', 'warning', 'secrets', 'range'}  # Written by the engine.
-        for name in ('pairings', 'notices', 'networks', 'certificate', *LINES):
+        for name in ('pairings', 'notices', 'networks', 'certificate', 'search', 'queue', *LINES):
             for path, bounded in texts(DOC['operations'][name]['answer'], name):
                 if path.rsplit('.', 1)[-1] not in ours:
                     self.assertTrue(bounded, path)
@@ -283,7 +283,7 @@ class Router(unittest.TestCase):
     def test_only_pause_and_stop_know_a_room(self):
         for part, more in ((DOC['operations']['transport']['request'], {}), ({'$ref': '#/defs/change'}, {'kind': 'transport'})):
             for action in DOC['words']['can.input']:
-                fields = {'seek': {'positionMs': 1, 'trackInstance': 1}, 'repeat': {'mode': 'all'}, 'shuffle': {'on': True}}.get(action, {})
+                fields = {'seek': {'positionMs': 1, 'trackInstance': 1}, 'repeat': {'mode': 'all'}, 'shuffle': {'on': True}, 'sleep': {'afterMs': 60000}}.get(action, {})
                 with self.subTest(action, alone=not more):
                     schema(part, {**more, 'action': action, 'input': 'i1', **fields})
                     if action in ('pause', 'stop'):
@@ -379,14 +379,14 @@ class Router(unittest.TestCase):
         self.assertEqual(DOC['defs']['health']['required'], ['state'])
 
     def test_the_paths_and_the_limits(self):
-        paths = {'state': 'state', 'changes': 'changes', 'watch': None, 'browse': 'library', 'details': 'details', 'log': 'log', 'apply': 'apply', 'transport': 'transport', 'output': 'output',
+        paths = {'state': 'state', 'changes': 'changes', 'watch': None, 'browse': 'library', 'search': 'search', 'queue': 'queue', 'details': 'details', 'log': 'log', 'apply': 'apply', 'transport': 'transport', 'output': 'output',
                  'addresses': 'addresses', 'allow_address': 'addresses/allow', 'remove_address': 'addresses/remove', 'pairings': 'pairings', 'remove_pairing': 'pairings/remove', 'leave': 'pairings/leave',
                  'make_code': 'codes/make', 'cancel_code': 'codes/cancel',
                  'notices': 'notices', 'confirm_notice': 'notices/confirm', 'networks': 'networks', 'add_network': 'networks/add', 'remove_network': 'networks/remove',
                  'certificate': 'certificate', 'set_certificate': 'certificate/set', 'try_certificate': 'certificate/try', 'remove_certificate': 'certificate/remove', 'dismiss_record': 'certificate/dismiss', **LINES}
         self.assertEqual({name: one['http'] and one['http']['path'].removeprefix('/v1/router/') for name, one in DOC['operations'].items()}, paths)
         self.assertEqual({name for name, one in DOC['operations'].items() if (one['http'] or {}).get('method') == 'get'},
-                         {'state', 'changes', 'browse', 'details', 'log', 'addresses', 'pairings', 'notices', 'networks', 'certificate', 'line_kinds', 'lines', 'folders'})
+                         {'state', 'changes', 'browse', 'queue', 'details', 'log', 'addresses', 'pairings', 'notices', 'networks', 'certificate', 'line_kinds', 'lines', 'folders'})
         self.assertEqual((DOC['operations']['changes']['request']['properties']['timeoutMs']['maximum'], DOC['messages']['request']['properties']['timeoutMs']['maximum']), (55000, 60000))
         for one in DOC['defs']['change']['oneOf']:
             for field in ('outputs', 'add', 'take'):
@@ -543,6 +543,21 @@ class Router(unittest.TestCase):
         for name in ('change_line', 'remove_line'):
             self.assertLessEqual({'id', 'revision'}, set(DOC['operations'][name]['request']['required']))
             self.assertIn('stale', DOC['operations'][name]['errors'])
+
+    def test_the_order_of_a_search(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        places = [text.index(f'`{word}`', text.index('one order for all sources')) for word in DOC['words']['search.match']]
+        self.assertEqual(places, sorted(places))
+        item = DOC['operations']['search']['answer']['properties']['sources']['items']['properties']['items']['items']
+        browse = DOC['operations']['browse']['answer']['properties']['items']['items']
+        self.assertEqual({name: item['properties'][name] for name in browse['properties']}, browse['properties'])
+        self.assertEqual(set(item['properties']) - set(browse['properties']), {'in', 'match'})
+        self.assertEqual(DOC['operations']['search']['http']['method'], 'post')  # Its text is never in an address.
+
+    def test_a_place_in_the_list_is_never_a_number(self):
+        changes = {one['properties']['kind']['const']: one['properties'] for one in DOC['defs']['change']['oneOf']}
+        for name in ('enqueue', 'moveQueued', 'dequeue'):
+            self.assertFalse([field for field, one in changes[name].items() if one.get('type') == 'integer'], name)
 
     def test_requests_are_closed_and_answers_open(self):
         for name, operation in DOC['operations'].items():

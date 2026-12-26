@@ -43,8 +43,8 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   means "not heard, and not known":** it never shows it as stopped or as well. A `url` has the
   commands of a player. **An `announcement` has only `play` and `stop`;** everything else is
   `unsupported`. `reason` and `forMs` say why and for how long.
-- `player`: null, or `track`, `queue`, `modes`, `tags`, `preparing`, `skipped` as section 11 says. A
-  book can be copied while something else still plays.
+- `player`: null, or `track`, `queue`, `modes`, `tags`, `preparing`, `skipped` as section 11 says,
+  and `sleep` (section 3). A book can be copied while something else still plays.
 - `can`: what works now, so that nobody has to guess.
 - `connection` can be `sending`, if nobody can know whether somebody listens. `listeners` is a
   number or null.
@@ -108,6 +108,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 | `crossfade` | `to` (output or bus), `out` and `in` (each an input or bus), `ms`, `curve`, `ifLate` |
 | `createGroup` | `name`, `outputs`, `ref` |
 | `setGroup` | `group`, `name`, `outputs`: exactly these; or `add`, `take` for some; `ifBusy`, `ifLate` |
+| `enqueue` | `input` or `output`, `source` (only an `id`), `at`: `end`, `next` or `now`, `ifBusy` (only with `output`) |
+| `moveQueued` | `input`, `item`, `after`: an item, or null for "it comes next" |
+| `dequeue` | `input`, and `items`, or `all: true` with `revision` |
 | `transport`, `setVolume` | As in section 3 |
 | `rename`, `setInput` | `name`; `whenUnheard`, `leadMs` |
 
@@ -167,6 +170,34 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 - **`source`** is what to play: an entry from `browse` (`{"id": ...}`) or a URL (`{"url": ...}`).
   For a book or an episode, `begin: "start"` plays it from the beginning; left out, it goes on where
   it was last heard.
+- **The list of a player** (`queue`): what plays now and later, in the order of playing, also with
+  shuffle. It has no past: the way back is `previous`.
+  - Each item has an `item` of its own, also the same track twice. **Places are said by neighbour,
+    never by number,** so two people do not get into each other's way. To take out what is gone is
+    `changed: false`. To move it, or to put something after what is gone, is `not_found`. Only `all:
+    true` needs the `revision` that the person saw, otherwise `stale`; it leaves what is begun.
+  - **What already plays never stumbles.** `begun: true`: the sound of an item is prepared already.
+    That is what plays, and some time before its end also the one after it. How long before depends
+    on the slowest room and can change, so a client expects no fixed time. To move it or take it out
+    is `already_begun`, although the one before it still plays. `at: "next"` and `after: null` mean
+    after the last one that is begun.
+  - **`at: "now"`** plays the new one at once, and the rest of the list stays behind it. If the list
+    is empty or has run out, whatever is added begins at once. A player that somebody has stopped or
+    paused with a list only takes `end` and `next`, and nothing sounds.
+  - A folder is added as its files, and a book as one item: shuffle moves it as a whole, and
+    `repeat` with `one` does nothing to it. While it plays, `position` and `length` count its files,
+    and `item` is the book.
+  - **With `output`:** the player that is heard there. If there is none, or something else plays,
+    the rules and the table of `playHere` count, with `ifBusy`. A player that plays on all of these
+    outputs is never busy for its own list.
+  - `play` with a `source` replaces the list. `stop` keeps it, and `play` then begins with the item
+    that was the last to play, or with the first one if the list had run out. What has been played
+    is not in the list any more, also if it repeats. After a restart of the engine it is gone, and
+    `queue` is null. At most 1,024 items; if one `enqueue` would be more, nothing of it is added:
+    `queue_full`.
+  - In `state`, `queue` has `item` and `revision`. **`revision` changes only when the list or its
+    order does,** also by shuffle, not with the next title. Only a client that shows the list reads
+    it again.
 - **Groups:** `route`, `unroute`, `setRoute`, `setRoutes`, `playHere`, `fade`, `crossfade` and
   `setVolume` take a group wherever they take an output. The engine turns that into ordinary routes
   to each of its outputs, **all of them or none.**
@@ -275,17 +306,19 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     | A plain `fade` on the route to this output, not on one into a bus | the fade ends, and the row of its input counts; the route of a player gets the louder end of the fade once the player is silent, so that the next music is not nearly silent | the fade goes on, and the row of its input counts |
     | What waits, joins or has no sender yet | the same as if it were heard, so it does not start later | the same |
     | A `play` or `playHere` for it that still waits | is dropped, also one for a group with this room; never one from the same list | is held, and ends paused at its place; a copy becomes `held` |
+    | A `route` to it that still waits | is dropped with `cancelled`, or a player that goes on elsewhere would be heard here after the stop | is made, and counts as if it were heard: its player pauses, in all its rooms; a live input goes on and is heard here, with the warning `live_goes_on`, or `unsupported` if no player reaches the room |
     | Nothing, only what is stopped already, or for `pause` an empty bus | `changed: false` | `changed: false` |
 
     A muted route counts too, so a pause never depends on a volume. **`pause` is `unsupported` only
     if a live input reaches the room, directly or through buses, and no player does,** also no
-    paused one; a stopped player does not count. Nobody shall believe that the room is silent. An
-    input or a bus as `output`, by `id` or `ref`, is `not_found`. If the members of a Google speaker
-    group are known, what goes to the group counts for each member, and the other way round; for
-    live sound, a bus and an announcement, `stop` in one member then ends the route to the group, so
-    all its rooms are silent, with the warning `whole_group`, and a client says so. If they are not
-    known, and such a group plays now, but is not itself the `output`: the warning `may_still_play`.
-    An answer has one warning; `may_still_play` goes before the others.
+    paused one; a stopped player does not count, unless a `play` for it still waits. Nobody shall
+    believe that the room is silent. An input or a bus as `output`, by `id` or `ref`, is
+    `not_found`. If the members of a Google speaker group are known, what goes to the group counts
+    for each member, and the other way round; for live sound, a bus and an announcement, `stop` in
+    one member then ends the route to the group, so all its rooms are silent, with the warning
+    `whole_group`, and a client says so. If they are not known, and such a group plays now, but is
+    not itself the `output`: the warning `may_still_play`. An answer has one warning;
+    `may_still_play` goes before the others.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
@@ -296,6 +329,17 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     first 3 seconds goes to the track before, later to the beginning of this one; only the first
     step looks at that. A client waits for the news before it turns round. Without `trackInstance`,
     each request is one step.
+    - **`next` with `item`,** without `trackInstance`: play this one of the list now, also from a
+      paused or stopped player. Those before it are skipped. It plays already: `changed: false`. It
+      is gone: `not_found`.
+  - **`sleep`: the sleep timer.** It needs something that plays (`not_active`). `afterMs` counts
+    from the wish; null ends the timer, and a new one replaces the old one. Then the engine fades
+    for 20 seconds and stops, also if the client is gone. **What somebody does wins over it:**
+    `stop`, `pause`, `play`, `resume`, `next`, `previous` and `seek` end the timer, and a fade that
+    runs. The fade is a level of its own, as with `duck`: volume and `gain` never change, so the
+    next `play` is as loud as before. A book keeps the place where the fade began. `player` has
+    `sleep: {leftMs}`; that it runs down is no news. **Only an engine that has it says `sleep` in
+    `can`;** without that no client shows it, and it is `unsupported`.
   - **`seek` has `trackInstance` and one of these:**
 
     | Field | To |
@@ -389,13 +433,35 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   lasting}`. `lasting` says whether the `id` may be stored. `kind` is `folder`, `track`, `book` or
   `episode`. A book or an episode that was begun has `placeMs`: about where it goes on, in the whole
   of it.
+- **`search`:** names in the music folders and on the music servers.
+  - `sources` has one entry for all music folders together, and one for each server. Without
+    `source` the answer comes when all are ready, at the latest after 1 second. **What is not ready
+    then goes on in the engine,** with `state: "searching"`. The same `text` with this `source` gets
+    that result, after at most 4 more seconds. So a slow server holds up nothing, and is not asked
+    twice. `reading`: the names of the folders are being read for the first time. `failed`: with
+    `error`, and with what is known here, such as finished copies.
+  - **A new search of the same client ends its old one** (`cancelled`), also our request to the
+    server. A client waits 300 ms after the last key, and sends nothing for an empty field.
+  - `items` are those of `browse`, with the same ids. `in` is only to show.
+  - **`match` gives one order for all sources:** `exact`, `begins`, `word` (a word in it begins so),
+    `contains`, `related` (only the person, the series or the podcast fits). An open word; one that
+    is not known counts as the last. Then by title, then by `id`. Capitals, accents and spaces at
+    the ends do not count: "cafe" is `exact` for "Café". Whoever shows one list, or lets a voice
+    take the first one, sorts by it across the sources; at the same word, music folders come first.
+  - What a server finds at all is up to the server. At most 20 from each source at first; the
+    folders give more with `cursor`. **`truncated`: there are more, and they cannot be paged,** or
+    its answer was too large. The best one can be missing then: "There are more. Type more letters."
+  - Searched are names of folders and files, and on a server titles, series and people. Not searched
+    is what stands inside music files.
+  - **Cassist writes no search text to any log,** and no error repeats it. Other programs may, such
+    as the server or a proxy before it.
 - **The answer of `apply`:** `{changed, results: [{changed, id, warning}]}`, one result for each
   change, in order. In a result, `changed` is left out if it is true, and `id` and `warning` if they
   are null, so `{}` means: done. The `changed` of the whole answer, and that of every other command,
   is left out in the same way. `warning` is `{code, message}` with a fixed sentence. `id`: for
   `playHere` the player; for `create...` what was made; for `route`, `setRoute`, `unroute` and
-  `fade` the route; for `crossfade` the new route; else what was named. For changes of routes on a
-  group it is null.
+  `fade` the route; for `enqueue`, `moveQueued` and `dequeue` the player; for `crossfade` the new
+  route; else what was named. For changes of routes on a group it is null.
 - A new `delayMs`, `forMs`, `syncInSeconds`, position or `leftMs` of a fade is no news if only time
   has passed. **A jump of the position is news:** a seek, a pause, a stall (section 11). `setupAt`
   in `state`, `changes` and `watch` is opaque and changes when the setup changed: whoever has that
@@ -454,9 +520,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 
     | Command | What counts as newer |
     | --- | --- |
-    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
-    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
-    | **`stop`, `pause`, `cancel_preparing`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
+    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, `enqueue` that begins a sound, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
+    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle`, `sleep` | The same value of the same output, route or player; for a group, of one of its rooms |
+    | Any other `enqueue`, `moveQueued` | A `play` with a `source`, or a `dequeue` with `all`, for the same player |
+    | **`stop`, `pause`, `cancel_preparing`, `dequeue`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
 
     - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **In the
       first row, a wish of another client from up to 5 seconds before counts too,** because it may
@@ -870,7 +937,8 @@ above. `messages` in operations.json has the form of each message, and the examp
 - At most 4 requests are open at a time. One more place is only for `router.transport` with `action:
   "stop"`, by input or by output. **An `ask` for a `requestId` that is still open on the same
   connection takes none,** at most one at a time for each, otherwise `rate_limited`. A stop inside
-  `apply` is an ordinary change.
+  `apply` is an ordinary change. **One more place is only for `search`,** one at a time: it never
+  waits before a volume or a `stop`, nor takes their place.
 - **Over WebSocket, a request has at most 8 KiB, all of it; a longer one closes the connection**
   with 1009, so a client counts first. Over HTTP it gets `too_large`. The older limit of 4 KiB for
   the body does not hold here. With ids of 22 characters, 80 routes fit, and a group of 200 outputs;
@@ -917,7 +985,8 @@ that the player is routed to, and `volume` is that of the kitchen.
   always has the real value, such as `mute: false` or `can: []`, and null only where the value is
   null.
 - Objects inside an entry come whole: `health`, `lead`, `fade`, `duck`, and in `player` each of
-  `track`, `queue`, `modes`, `tags`, `preparing`, `skipped`. Only `player` itself is merged.
+  `track`, `queue`, `modes`, `tags`, `preparing`, `skipped`, `sleep`. Only `player` itself is
+  merged.
 - **Usual values:** null, if a field can be null (but `channels` is 2, and null is sent); empty for
   lists; `media` `["audio"]`; `available` true; everything else that is true or false: false;
   `gain`, `correctionMs`, `positionMs` and `sampleAgeMs` 0.
@@ -1003,8 +1072,8 @@ keeps others out, and is checked before anything is read from the cookie or coun
   stays good. With `takeOver: true` the stream that began first ends with `taken_over`. **A page
   that reads `taken_over` never begins again by itself,** also not when it is seen again, or two
   tabs would throw each other out for ever. It sends `takeOver` only right after a tap. Browsers
-  open 6 connections to one address. So a page has at most one request on its way besides a `stop`;
-  then a `stop` nearly always gets out at once, also from another tab.
+  open 6 connections to one address. So a page has at most one request on its way besides a `stop`
+  and a `search`; then a `stop` nearly always gets out at once, also from another tab.
 - **A tab has one stream.** A new one with the same `tab` replaces the old one, which ends with
   `replaced`, and only then the engine counts. If the stream that the page uses now ends with
   `replaced`, because an old request came late, it begins again with the usual pauses. A page does
@@ -1038,11 +1107,11 @@ keeps others out, and is checked before anything is read from the cookie or coun
   a browser may send a `POST` a second time by itself if a kept connection breaks. Only the steps of
   a slider go without: they are always absolute values, never "5 more", so a repeated one does no
   harm. **The limits are those of WebSocket, counted for each paired browser, all its tabs
-  together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24 requests in any
-  second; a `stop` is free of the last. More gets `rate_limited`. The engine works on one for at
-  most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says that nothing
-  came. A slider has at most one step on its way. A connection for requests rests at least 60
-  seconds before the engine closes it.
+  together:** 4 open requests, one more place for a `stop` and one for a `search`, 16 `browse` and
+  24 requests in any second; a `stop` is free of the last. More gets `rate_limited`. The engine
+  works on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it
+  says that nothing came. A slider has at most one step on its way. A connection for requests rests
+  at least 60 seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
