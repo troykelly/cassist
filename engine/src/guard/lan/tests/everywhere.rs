@@ -597,8 +597,9 @@ fn a_change_of_the_network_ends_the_long_pauses_after_a_failure() {
             until("the first save", || !*lan.unsaved.borrow()).await;
             fs::create_dir(home.path("identity/new.tmp")).unwrap();
             tell.send_replace(cards(&[("192.168.1.20", false), ("10.0.0.7", false)]));
-            // By now, a pause takes more than a second.
-            sleep(Duration::from_millis(1500)).await;
+            // They double from 20 ms on, so by now one takes 5 s. On a slow computer it can still
+            // be the one before: then this proves less, but does not fail.
+            sleep(Duration::from_secs(6)).await;
             assert!(*lan.unsaved.borrow());
             tell.send_replace(cards(&[("192.168.1.20", false), ("10.0.0.8", false)]));
             let new: IpAddr = [10, 0, 0, 8].into();
@@ -607,7 +608,8 @@ fn a_change_of_the_network_ends_the_long_pauses_after_a_failure() {
             })
             .await;
             fs::remove_dir(home.path("identity/new.tmp")).unwrap();
-            let soon = Duration::from_millis(1000);
+            // Shorter than that pause, and long enough for a busy disk.
+            let soon = Duration::from_secs(4);
             until_within(soon, "the save", || !*lan.unsaved.borrow()).await;
         })
         .await;
