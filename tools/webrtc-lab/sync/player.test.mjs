@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {Player, Watch} from './player.mjs';
+import {Player, Target, Watch} from './player.mjs';
 
 const RATE = 48000, PACKET = 960, BLOCK = 128;
 
@@ -131,4 +131,35 @@ test('takes the larger noise of a larger buffer for no stall, and still sees a l
   const noise = i => 25 * Math.sin(i * 0.25);
   assert.deepEqual(stalls(0, noise), []);
   assert.equal(stalls(120, noise).length, 1);
+});
+
+// Readings of the output time, `noise` ms to both sides, every 0.1 s. An alarm comes at 20 s.
+function targets(noise, stall) {
+  const target = new Target(), given = [];
+  for (let i = 0; i < 500; i++) {
+    if (i === 200) target.doubt();
+    target.read((i >= 195 ? stall : 0) + noise * Math.sin(i * 0.45));
+    given.push(target.value());
+  }
+  return given;
+}
+test('a false alarm moves the target by less than 5 ms, also with a noisy output', () => {
+  for (const noise of [10, 20, 40]) {
+    const given = targets(noise, 0);
+    const before = given[199];
+    assert.ok(given.slice(200).every(one => Math.abs(one - before) < 5), `${noise}`);
+  }
+});
+test('after a real stall the target is right, within 6 s if the output is quiet, and 21 s if it is not', () => {
+  for (const [noise, seconds] of [[5, 6], [10, 21], [20, 21], [40, 21]]) {
+    const given = targets(noise, 30);
+    assert.ok(given.slice(200 + seconds * 10).every(one => Math.abs(one - 30) < 5), `${noise}`);
+    assert.ok(given.slice(200 + seconds * 10).length > 50 || seconds === 21);
+  }
+});
+test('gives no target before there are enough readings', () => {
+  const target = new Target();
+  for (let i = 0; i < 9; i++) { target.read(1); assert.equal(target.value(), null); }
+  target.read(1);
+  assert.equal(target.value(), 1);
 });

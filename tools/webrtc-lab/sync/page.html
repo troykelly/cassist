@@ -115,8 +115,7 @@ async function main() {
   report.line = line;
   // What the browser says about its output jumps by many ms on a busy computer, while the sound itself
   // runs evenly. So the middle of the last 5 seconds counts, not the last word.
-  const {Watch} = await import('/player.mjs'), watch = new Watch();
-  let said = [];
+  const {Target, Watch} = await import('/player.mjs'), watch = new Watch(), target = new Target();
   const end = performance.now() + settings.seconds * 1000;
   for (let turn = 0; performance.now() < end; turn++) {
     if (turn % 2 === 0) await clock.ask();
@@ -125,15 +124,13 @@ async function main() {
     const engine = performanceTime + clock.offset();
     report.outputs.push([contextTime * RATE, engine, context.outputLatency, performance.now() + clock.offset(), context.currentTime * RATE]);
     // Opus gives the sound 312 frames late, and time stamp 0 is the first frame of the line.
-    if (performanceTime > 0) said.push(engine - contextTime * 1000);
     if (watch.read(performance.now(), context.currentTime * 1000)) {
-      // What was said before it is void. Until there is enough of it anew, it plays on as it was.
       tell('stall of the output', Math.round(performance.now()));
-      said = said.slice(-10);
+      target.doubt();
     }
-    if (said.length > 50) said.shift();
-    if (said.length >= 10) {
-      const middle = said.toSorted((a, b) => a - b)[said.length >> 1];
+    if (performanceTime > 0) target.read(engine - contextTime * 1000);
+    const middle = target.value();
+    if (middle !== null) {
       const frame = (contextTime * 1000 + middle - line.due_ns / 1e6) * RATE / 1000 + 312;
       for (const {player} of all) player.port.postMessage({at: contextTime * RATE, frame});
     }

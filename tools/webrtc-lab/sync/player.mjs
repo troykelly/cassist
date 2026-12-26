@@ -11,6 +11,32 @@ const MINUTE = 60 * 48000;
 
 const middle = values => values.toSorted((a, b) => a - b)[values.length >> 1];
 
+// Where the output is, from what the browser says about it, read about every 0.1 s. The middle of the last
+// readings counts: of 5 s if they are quiet, of up to 20 s if they are noisy, as they are with a large buffer.
+// After an alarm the old value stays until there are as many new readings. A false alarm must not move
+// the sound, and a few readings of a noisy output would.
+export class Target {
+  constructor() { this.readings = []; this.held = null; }
+  read(value) {
+    this.readings.push(value);
+    if (this.readings.length > 200) this.readings.shift();
+  }
+  // What was read before is void.
+  doubt() {
+    this.held = this.value();
+    this.readings = [];
+  }
+  value() {
+    if (this.readings.length < 10) return this.held;
+    const all = middle(this.readings), usual = middle(this.readings.map(one => Math.abs(one - all)));
+    // Twice the noise needs four times the readings.
+    const enough = Math.max(50, Math.min(200, Math.round(1.7 * usual * usual)));
+    if (this.held !== null && this.readings.length < enough) return this.held;
+    this.held = null;
+    return middle(this.readings.slice(-enough));
+  }
+}
+
 // Whether the output was held up: its own count then falls back against the clock of the computer. One
 // reading is up to 25 ms off, so the middle of the last second is compared with that of the 4 s before.
 export class Watch {
