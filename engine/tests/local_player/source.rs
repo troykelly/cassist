@@ -1249,9 +1249,7 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
     assert_eq!(command(&mut device, &cancel), accepted);
     device.until("nothing to wait for", |shown| shown["preparing"].is_null());
     assert_eq!(device.shown["track"]["title"], "own");
-    fixture.wait("the end of the copy", |fixture| {
-        in_cache(fixture) == 0
-    });
+    fixture.wait("the end of the copy", |fixture| in_cache(fixture) == 0);
     let none = json!({"outcome": "rejected", "reason": "not_active"});
     assert_eq!(command(&mut device, &cancel), none);
 
