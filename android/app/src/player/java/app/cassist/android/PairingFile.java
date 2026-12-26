@@ -61,17 +61,20 @@ class PairingFile {
 
     /** Checked on creation, and without private content in its errors and its text. */
     record Pairing(String origin, String pin, String bearer, String permission, long expiresAtUnixSeconds,
-                   long pairedAtUnixSeconds, boolean wasLive, String followed) {
-        /** <code>followed</code>: another address at which this Cassist has answered since, or null. */
+                   long pairedAtUnixSeconds, boolean wasLive, String followed, long refusedSince) {
+        /**
+         * <code>followed</code>: another address at which this Cassist has answered since, or null.
+         * <code>refusedSince</code>: when it first said that it does not know this phone, or 0.
+         */
         Pairing {
             if (!isOrigin(origin) || followed != null && !isOrigin(followed) || !matches(pin, PairingClient.SECRET) || !matches(bearer, PairingClient.SECRET) ||
                     !matches(permission, "read|control") || expiresAtUnixSeconds < 1 || expiresAtUnixSeconds > MAX_TIME ||
-                    pairedAtUnixSeconds < 0 || pairedAtUnixSeconds > MAX_TIME)
+                    pairedAtUnixSeconds < 0 || pairedAtUnixSeconds > MAX_TIME || refusedSince < 0 || refusedSince > MAX_TIME)
                 throw new IllegalArgumentException("Invalid pairing");
         }
 
         Pairing(String origin, String pin, String bearer, String permission, long expiresAtUnixSeconds, long pairedAtUnixSeconds, boolean wasLive) {
-            this(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, wasLive, null);
+            this(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, wasLive, null, 0);
         }
 
         private static boolean isOrigin(String text) {
@@ -85,13 +88,16 @@ class PairingFile {
         }
 
         private Pairing live() {
-            return new Pairing(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, true, followed);
+            return new Pairing(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, true, followed, refusedSince);
         }
         private Pairing at(String next) {
-            return new Pairing(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, wasLive, next);
+            return new Pairing(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, wasLive, next, refusedSince);
+        }
+        private Pairing refused(long since) {
+            return new Pairing(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, wasLive, followed, since);
         }
         /** The same one, wherever it is and whether it has worked or not. */
-        private boolean same(Pairing other) { return live().at(null).equals(other.live().at(null)); }
+        private boolean same(Pairing other) { return live().at(null).refused(0).equals(other.live().at(null).refused(0)); }
 
         @Override public String toString() { return "Pairing"; }
     }
@@ -220,6 +226,13 @@ class PairingFile {
         Content old = read();
         if (old.pairing != null && !old.pairing.wasLive && old.pairing.same(worked))
             write(new Content(old.pairing.live(), old.sent, old.open));
+    }
+
+    /** This Cassist has refused this phone since then, or knows it again (0). Nothing if another pairing is stored meanwhile. */
+    synchronized void refused(Pairing worked, long since) throws Failed {
+        Content old = read();
+        if (old.pairing != null && old.pairing.same(worked) && old.pairing.refusedSince != since)
+            write(new Content(old.pairing.refused(since), old.sent, old.open));
     }
 
     /** This Cassist answers at another address now. Nothing if another pairing is stored meanwhile. */
@@ -362,7 +375,7 @@ class PairingFile {
                 .append("\",\"bearer\":\"").append(p.bearer).append("\",\"permission\":\"").append(p.permission)
                 .append("\",\"expiresAt\":").append(p.expiresAtUnixSeconds).append(",\"pairedAt\":").append(p.pairedAtUnixSeconds)
                 .append(",\"wasLive\":").append(p.wasLive)
-                .append(",\"followed\":").append(p.followed == null ? "null" : "\"" + p.followed + "\"").append('}');
+                .append(",\"followed\":").append(p.followed == null ? "null" : "\"" + p.followed + "\"").append(",\"refusedSince\":").append(p.refusedSince).append('}');
         return text.append('}').toString().getBytes(StandardCharsets.US_ASCII);
     }
 
@@ -375,11 +388,11 @@ class PairingFile {
         if (open && sent.isEmpty()) throw WatchJson.bad();
         if (body.get("pairing") == null) return new Content(null, sent, open);
         var p = WatchJson.obj(body.get("pairing"));
-        WatchJson.fields(p, "origin", "pin", "bearer", "permission", "expiresAt", "pairedAt", "wasLive", "followed");
+        WatchJson.fields(p, "origin", "pin", "bearer", "permission", "expiresAt", "pairedAt", "wasLive", "followed", "refusedSince");
         return new Content(new Pairing(WatchJson.string(p.get("origin"), ".+"), WatchJson.string(p.get("pin"), ".+"),
                 WatchJson.string(p.get("bearer"), ".+"), WatchJson.string(p.get("permission"), ".+"),
                 WatchJson.number(p.get("expiresAt"), 1, MAX_TIME), WatchJson.number(p.get("pairedAt"), 0, MAX_TIME),
-                flag(p.get("wasLive")), p.get("followed") == null ? null : WatchJson.string(p.get("followed"), ".+")), sent, open);
+                flag(p.get("wasLive")), p.get("followed") == null ? null : WatchJson.string(p.get("followed"), ".+"), WatchJson.number(p.get("refusedSince"), 0, MAX_TIME)), sent, open);
     }
 
     private static boolean flag(Object value) throws IOException {

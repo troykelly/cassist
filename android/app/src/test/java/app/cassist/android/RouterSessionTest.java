@@ -62,11 +62,14 @@ public final class RouterSessionTest {
     private RouterLink.Events events;
     private RouterReader reader;
     private int cancelled, rests;
+    private long stored;
     private Fake link;
     private RouterSession session;
 
-    private RouterSession session(boolean wasLive) {
-        var around = new PlayerRuntime.Around(() -> now, () -> 0, () -> 0, (delay, work) -> {
+    private RouterSession session(boolean wasLive) { return session(wasLive, 0); }
+
+    private RouterSession session(boolean wasLive, long refused) {
+        var around = new PlayerRuntime.Around(() -> now, () -> 1_800_000_000_000L + now / 1_000_000, () -> 0, (delay, work) -> {
             var timer = new Timer(now + delay * 1_000_000, work);
             timers.add(timer);
             return () -> timers.remove(timer);
@@ -83,7 +86,8 @@ public final class RouterSessionTest {
         }, around, new RouterSession.Observer() {
             @Override public void changed() { }
             @Override public void wasLive() { told.add("live"); }
-        }, wasLive);
+            @Override public void refused(long since) { told.add(since == 0 ? "known again" : "refused"); stored = since; }
+        }, wasLive, refused);
         session.start();
         return session;
     }
@@ -92,6 +96,123 @@ public final class RouterSessionTest {
         link = new Fake(instance, events);
         openings.get(openings.size() - 1).complete(link);
         return link;
+    }
+
+    @org.junit.Before public void on() { RouterSession.afterRefusal = true; }
+    @org.junit.After public void off() { RouterSession.afterRefusal = false; }
+
+    @Test public void untilTheEngineIsProvenARefusedPhoneTriesNothing() {
+        off();
+        refused();
+        int before = openings.size();
+        advance(DAY);
+        session.stop();
+        session.start();
+        assertEquals(before, openings.size());
+        assertTrue(timers.isEmpty());
+        session.retry();
+        assertEquals("a person", before + 1, openings.size());
+        openings.clear();
+        timers.clear();
+        session(true, 1_799_999_000L);
+        assertEquals("as before: the first try of a new start", Access.CONNECTING, session.access());
+        assertEquals(1, openings.size());
+    }
+
+    @Test public void theClockOfThisPhoneWasTheWrongOne() {
+        long year = 365 * DAY / 1000;
+        session(true, 1_800_000_000L + year);
+        refuse(Refusal.UNAUTHORIZED, 0);
+        assertTrue("now, not in a year", Math.abs(stored - 1_800_000_000L) < 60);
+        int hours = 0;
+        for (int before = openings.size(); hours < 1000; hours++, before = openings.size()) {
+            advance(HOUR);
+            if (openings.size() == before) break;
+            refuse(Refusal.UNAUTHORIZED, 0);
+        }
+        assertEquals(14 * 24, hours);
+    }
+
+    @Test public void aLongerWaitThatWasAskedForCountsMore() {
+        refused();
+        advance(HOUR);
+        refuse(Refusal.UNAVAILABLE, 3 * HOUR);
+        int before = openings.size();
+        advance(3 * HOUR - 1);
+        assertEquals(before, openings.size());
+        advance(1);
+        assertEquals(before + 1, openings.size());
+    }
+
+    private static final long HOUR = 3_600_000, DAY = 24 * HOUR;
+
+    private void refused() {
+        live();
+        link.lose(false);
+        advance(2000);
+        refuse(Refusal.UNAUTHORIZED, 0);
+        assertEquals(Access.UNKNOWN_PHONE, session.access());
+        assertEquals("refused", told.get(told.size() - 1));
+    }
+
+    @Test public void aRefusalCanBeUntrueForANight() {
+        refused();
+        long since = stored;
+        for (var answer : new Refusal[]{Refusal.UNAVAILABLE, Refusal.NOT_CONFIRMED, Refusal.UNAUTHORIZED}) {
+            int before = openings.size();
+            advance(HOUR);
+            assertEquals(before + 1, openings.size());
+            refuse(answer, 0);
+            assertEquals("nothing but success changes the text", Access.UNKNOWN_PHONE, session.access());
+        }
+        assertEquals("the first one counts", since, stored);
+        advance(HOUR);
+        connect("engine-2").live();
+        assertEquals(Access.LIVE, session.access());
+        assertEquals("known again", told.get(told.size() - 1));
+        link.lose(false);
+        assertEquals(Access.WAITING, session.access());
+    }
+
+    @Test public void afterTwoWeeksOnlyWhenTheAppIsOpened() {
+        refused();
+        int hours = 0;
+        for (int before = openings.size(); hours < 1000; hours++, before = openings.size()) {
+            advance(HOUR);
+            if (openings.size() == before) break;
+            refuse(Refusal.UNAUTHORIZED, 0);
+        }
+        assertEquals(14 * 24, hours);
+        assertTrue(timers.isEmpty());
+        session.stop();
+        session.start();
+        connect("engine-1").live();
+        assertEquals(Access.LIVE, session.access());
+    }
+
+    @Test public void whoOpensTheAppOftenDoesNotTryOften() {
+        refused();
+        int before = openings.size();
+        for (int n = 0; n < 12; n++) {
+            session.stop();
+            assertTrue("nothing runs in the pocket", timers.isEmpty());
+            session.start();
+            session.retry();
+            if (openings.size() > before && !openings.get(openings.size() - 1).isDone()) refuse(Refusal.UNAUTHORIZED, 0);
+            advance(10_000);
+        }
+        assertEquals("two minutes", before + 1, openings.size());
+        assertEquals(Access.UNKNOWN_PHONE, session.access());
+    }
+
+    @Test public void theRefusalIsKnownAfterTheAppWasEnded() {
+        session(true, 1_800_000_000L - DAY / 1000);
+        assertEquals("said at once, and not after another try", Access.UNKNOWN_PHONE, session.access());
+        assertEquals("opened by a person", 1, openings.size());
+        refuse(Refusal.UNAUTHORIZED, 0);
+        assertTrue("the time of the first one stays", told.isEmpty());
+        advance(HOUR);
+        assertEquals(2, openings.size());
     }
 
     @Test public void aPairingThatNeverWorkedDoesNotLookOn() {
@@ -127,8 +248,10 @@ public final class RouterSessionTest {
         assertEquals(before + 1, openings.size());
         refuse(Refusal.UNAUTHORIZED, 0);
         before = openings.size();
-        advance(600_000);
-        assertEquals("and without that it stops", before, openings.size());
+        advance(3_599_999);
+        assertEquals("and without that only after an hour", before, openings.size());
+        advance(1);
+        assertEquals(before + 1, openings.size());
     }
 
     private void refuse(Refusal why, long wait) { openings.get(openings.size() - 1).completeExceptionally(new NotConnected(why, wait)); }
@@ -219,6 +342,7 @@ public final class RouterSessionTest {
     }
 
     @Test public void onlyTheseEndIt() {
+        off();
         Object[][] cases = {{Refusal.UNAUTHORIZED, Access.UNKNOWN_PHONE}, {Refusal.NOT_CONFIRMED, Access.NOT_CONFIRMED}, {Refusal.UPDATE_NEEDED, Access.UPDATE_NEEDED}};
         for (Object[] one : cases) {
             openings.clear();

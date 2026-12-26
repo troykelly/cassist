@@ -243,7 +243,17 @@ public final class PairingFileTest {
         file().follow(OLD, place);
         assertEquals(1, writes);
         file().markLive(OLD); // This one does not know the address, and must not lose it.
-        stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true, place.uri().toString()), true);
+        stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true, place.uri().toString(), 0), true);
+        writes = 0;
+        file().refused(NEW, 1_950_000_000L);
+        assertEquals(0, writes);
+        file().refused(OLD, 1_950_000_000L);
+        file().refused(OLD, 1_950_000_000L);
+        assertEquals(1, writes);
+        assertEquals(1_950_000_000L, file().load().pairing().refusedSince());
+        assertEquals("the address stays", place.uri().toString(), file().load().pairing().followed());
+        file().refused(OLD, 0);
+        assertEquals(0, file().load().pairing().refusedSince());
         file().save(NEW, false);
         assertNull(file().load().pairing().followed());
     }

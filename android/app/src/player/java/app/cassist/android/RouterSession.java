@@ -35,6 +35,8 @@ final class RouterSession {
         void changed();
         /** This pairing has worked. Called once. */
         void wasLive();
+        /** Store it with the pairing: when the engine first refused this phone, in seconds since 1970, or 0 if it works again. */
+        void refused(long since);
     }
 
     /** How a wish ended. <code>reply</code> has the answer after DONE, <code>refusal</code> the reason after REFUSED. */
@@ -43,7 +45,8 @@ final class RouterSession {
     }
 
     private static final long[] PAUSES_MS = {2_000, 4_000, 8_000, 16_000, 32_000, 60_000};
-    private static final long STEADY_MS = 60_000, AGAIN_MS = 5_000, LONGEST_AGAIN_MS = 30_000, EARLY_MS = 2_000, UPDATE_MS = 15 * 60_000, LONGEST_MS = TimeUnit.DAYS.toMillis(365);
+    private static final long STEADY_MS = 60_000, AGAIN_MS = 5_000, LONGEST_AGAIN_MS = 30_000, EARLY_MS = 2_000, UPDATE_MS = 15 * 60_000,
+            REFUSED_MS = 60 * 60_000, OPENED_MS = 60_000, LONGEST_MS = TimeUnit.DAYS.toMillis(365);
 
     private final RouterConnection.Connector connector;
     private final PlayerRuntime.Around around;
@@ -55,6 +58,15 @@ final class RouterSession {
     private boolean started, watched;
     /** The person was told why, and it tries on by itself all the same. */
     private boolean goesOn;
+    /** "After a 401" in local-player.md: it can be untrue for a while, so the same pairing is tried again. */
+    private static final long REFUSED_SECONDS = TimeUnit.DAYS.toSeconds(14);
+    /**
+     * Off, until the engine has a test for each way of removing a device: a gap there would let a removed phone back in.
+     * Only the tests switch it on. Without it, everything is as before: after a 401 only a person tries again.
+     */
+    static boolean afterRefusal = false;
+    private long refusedSince;
+    private Long lastTry;
     private RouterConnection link;
     private Now events;
     private Runnable opening;
@@ -67,11 +79,29 @@ final class RouterSession {
     private boolean misread;
     private Runnable pause = () -> { }, steady = () -> { };
 
-    RouterSession(RouterConnection.Connector connector, PlayerRuntime.Around around, Observer observer, boolean wasLive) {
+    /** @param refusedSince what {@link Observer#refused} said last for this pairing */
+    RouterSession(RouterConnection.Connector connector, PlayerRuntime.Around around, Observer observer, boolean wasLive, long refusedSince) {
         this.connector = connector;
         this.around = around;
         this.observer = observer;
         watched = wasLive;
+        this.refusedSince = refusedSince;
+        if (refusedSince != 0 && afterRefusal) access = Access.UNKNOWN_PHONE;
+    }
+
+    /** The person was told so, and it stays until a try works. */
+    private boolean refused() { return afterRefusal && refusedSince != 0 && access == Access.UNKNOWN_PHONE; }
+
+    /** Not twice within a minute, however often somebody opens the app. */
+    private boolean tooSoon() { return lastTry != null && now() - lastTry < nanos(OPENED_MS); }
+
+    private void tryAfterAnHour() {
+        pause.run();
+        long today = Math.max(1, around.wallMillis().getAsLong() / 1000);
+        if (refusedSince > today) observer.refused(refusedSince = today); // Then the clock of this phone was the wrong one.
+        if (!watched || today - refusedSince >= REFUSED_SECONDS) return; // Then only when the app is opened.
+        long asked = engineNotBefore == null ? 0 : TimeUnit.NANOSECONDS.toMillis(engineNotBefore - now());
+        pause = later((long) (Math.max(REFUSED_MS, asked) * (1 + around.chance().getAsDouble() * 0.5)), this::attempt);
     }
 
     Access access() { return access; }
@@ -85,7 +115,8 @@ final class RouterSession {
         if (started) return;
         started = true;
         if (updateAt != null) pause = later(Math.max(0, TimeUnit.NANOSECONDS.toMillis(updateAt - now()) + 1), this::attempt);
-        else if (access == Access.CONNECTING || access == Access.WAITING || goesOn) attemptWhenAllowed();
+        else if (refused() && !goesOn && tooSoon()) tryAfterAnHour();
+        else if (access == Access.CONNECTING || access == Access.WAITING || goesOn || refused() && watched) attemptWhenAllowed();
     }
 
     /** Nobody looks any more. Leaves no timer, and soon no connection. */
@@ -112,6 +143,8 @@ final class RouterSession {
         if (access == Access.WAITING) {
             if (lastEarly != null && now() - lastEarly < nanos(EARLY_MS)) return;
             lastEarly = now();
+        } else if (refused()) {
+            if (tooSoon()) return;
         } else if (access != Access.CONNECTING) access = Access.CONNECTING;
         connector.person();
         goesOn = false;
@@ -177,7 +210,7 @@ final class RouterSession {
         updateAt = null;
         long left = engineNotBefore == null ? 0 : engineNotBefore - now();
         if (left > 0) {
-            access = Access.WAITING;
+            if (!refused()) access = Access.WAITING;
             pause = later(TimeUnit.NANOSECONDS.toMillis(left) + 1, this::attempt);
         } else attempt();
     }
@@ -186,6 +219,7 @@ final class RouterSession {
         if (link != null) { begin(); return; }
         if (opening != null || closing != null) return; // The end of the old one goes on: a phone has one connection.
         updateAt = null;
+        lastTry = now();
         var mine = events = new Now();
         RouterLink.Opening attempt;
         try { attempt = connector.open(reader, mine); }
@@ -224,6 +258,7 @@ final class RouterSession {
     private void live(Map<String, Object> answer) {
         access = Access.LIVE;
         goesOn = false;
+        if (refusedSince != 0) observer.refused(refusedSince = 0);
         right = answer.get("right") instanceof String text ? text : null;
         engineNotBefore = null;
         steady.run();
@@ -237,8 +272,18 @@ final class RouterSession {
     }
 
     private void failed(Throwable error) {
+        boolean other = !(error instanceof Player.NotConnected known) || known.refusal != Player.Refusal.UNAUTHORIZED;
+        if (refused() && !goesOn && other) { // Nothing but success changes what the person was told.
+            if (error instanceof Player.NotConnected busy) askedToWait(busy.retryAfterMs);
+            tryAfterAnHour();
+            return;
+        }
         if (error instanceof Player.NotConnected refused) switch (refused.refusal) {
-            case UNAUTHORIZED: end(Access.UNKNOWN_PHONE, refused.goesOn); return;
+            case UNAUTHORIZED:
+                if (refusedSince == 0) observer.refused(refusedSince = Math.max(1, around.wallMillis().getAsLong() / 1000));
+                end(Access.UNKNOWN_PHONE, refused.goesOn);
+                if (!goesOn && afterRefusal) tryAfterAnHour();
+                return;
             case NOT_CONFIRMED: end(Access.NOT_CONFIRMED, refused.goesOn); return;
             case UPDATE_NEEDED: end(Access.UPDATE_NEEDED, refused.goesOn); return;
             default: askedToWait(refused.retryAfterMs);
@@ -250,6 +295,7 @@ final class RouterSession {
         dropLink();
         steady.run();
         if (goesOn) { comeBack(); return; } // What the person was told stays until something works.
+        if (refused()) { tryAfterAnHour(); return; }
         if (!watched) {
             access = Access.NO_ANSWER;
         } else {
