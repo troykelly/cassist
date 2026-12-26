@@ -250,7 +250,11 @@ If Status says that the versions do not match, update both sides: the player on 
 
 If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reload**.
 
-If Status says "No access. This Cassist does not know our limits" or "This device has no access now", Cassist answers but does not let Home Assistant in at the moment. Your pairing is kept, so do not pair again. Home Assistant connects by itself soon after access is back. If it has never been connected with this pairing, select **Reload** as described above once access is back.
+If Status says "No access. This Cassist does not know our limits", Cassist on the computer that plays is older than the limit that this device was given. Update it. Home Assistant then connects by itself.
+
+If Status says "This device has no access now", Cassist gives no reason that Home Assistant knows. Ask the person who installed Cassist.
+
+In both cases your pairing is kept, so do not pair again. It still ends if it is not used for 90 days, and this time counts as not used. If Home Assistant has never been connected with this pairing, select **Reload** as described above once access is back.
 
 ## Who can see your names and titles
 
