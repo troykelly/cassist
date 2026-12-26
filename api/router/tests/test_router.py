@@ -64,7 +64,7 @@ def rules(value, page=False):
 class Router(unittest.TestCase):
     def parts(self):
         for operation, sides in EXAMPLES.items():
-            if operation == 'sequences':
+            if operation in ('sequences', 'repeats'):
                 continue
             if operation == 'browser':
                 for name, parts in sides.items():
@@ -87,7 +87,7 @@ class Router(unittest.TestCase):
     def test_the_description_itself(self):
         for _, _, part, _ in self.parts():
             Draft202012Validator.check_schema({'defs': DOC['defs'], **part})
-        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'browser', 'sequences'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'browser', 'sequences', 'repeats'}, set(EXAMPLES))
         self.assertEqual(set(DOC['browser']), set(EXAMPLES['browser']))
 
     def test_every_example(self):
@@ -124,8 +124,8 @@ class Router(unittest.TestCase):
         """AI agents get no such rules, so each of these fields must say it in words."""
         for change in DOC['defs']['change']['oneOf']:
             self.assertTrue(change['title'] and change['description'])
-        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'trackInstance', 'mode', 'on'), 'output': ('percent', 'correctionMs'),
-                             'apply': ('expect', 'check', 'ask')}.items():
+        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'byMs', 'placeMs', 'back', 'trackInstance', 'steps', 'mode', 'on', 'ask', 'ageMs'),
+                             'output': ('percent', 'correctionMs'), 'apply': ('expect', 'check', 'ask', 'ageMs')}.items():
             for field in fields:
                 self.assertIn('description', DOC['operations'][name]['request']['properties'][field], field)
 
@@ -212,11 +212,11 @@ class Router(unittest.TestCase):
             self.assertFalse(one['request']['additionalProperties'], name)
         # The exact fields: a page never says what it may do or where it goes, and no answer shows a secret beside the ticket.
         asked = {'pair': {'code', 'name', 'retryNonce'}, 'session': set(), 'leave': set(), 'move': {'to'}, 'arrive': {'ticket'},
-                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body'}}
+                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body', 'stream', 'sentMs'}}
         self.assertEqual({name: set(one['request']['properties']) for name, one in browser.items()}, asked)
         told = {'pair': {'paired', 'right'}, 'move': {'url', 'ticket', 'leftMs'}, 'arrive': {'moved'}, 'request': {'body', 'change'}}
         self.assertEqual({name: set(browser[name]['answer']['properties']) for name in told}, told)
-        self.assertEqual([set(one['properties']) for one in browser['session']['answer']['oneOf']], [{'paired'}, {'paired', 'right', 'saved'}])
+        self.assertEqual([set(one['properties']) for one in browser['session']['answer']['oneOf']], [{'paired', 'leaving'}, {'paired', 'right', 'saved'}])
         self.assertEqual(browser['move']['request']['properties']['to']['enum'], ['name', 'number'])
         for name in ('watch', 'move', 'request'):
             self.assertIn('not_paired', browser[name]['errors'], name)
@@ -231,6 +231,14 @@ class Router(unittest.TestCase):
         self.assertNotIn('change', browser['request']['answer']['required'])
         apart = {'router.watch', 'router.changes', 'router.leave'}  # They have ways of their own here.
         self.assertEqual(set(browser['request']['request']['properties']['op']['enum']), set(DOC['messages']['request']['properties']['op']['enum']) - apart)
+
+    def test_the_limits_for_a_code_are_those_of_the_text(self):
+        limits, text = DOC['browser']['pair']['limits'], ' '.join((ROOT / 'README.md').read_text().split())
+        for name, sentence in {'triesPerSecond': 'at most {} tries a second', 'triesPerAddress': 'one address has at most {} a second', 'repeatSeconds': 'the same session for {} seconds',
+                               'nameBytes': 'a name of at most {} bytes'}.items():
+            self.assertIn(sentence.format(limits[name]), text)
+        self.assertEqual(limits['codeSeconds'], 5 * 60)
+        self.assertIn('It lives 5 minutes and works once.', text)
 
     def test_each_line_of_a_stream_has_one_meaning(self):
         for case in EXAMPLES['browser']['watch']['line']['valid']:
@@ -285,6 +293,77 @@ class Router(unittest.TestCase):
                         with self.assertRaises(ValidationError):
                             schema(part, {**more, 'action': action, **ends, **fields})
 
+    def test_a_jump_goes_to_one_place(self):
+        ways = {'positionMs': 1, 'byMs': -30000, 'placeMs': 1, 'back': True}
+        for part, more in ((DOC['operations']['transport']['request'], {}), ({'$ref': '#/defs/change'}, {'kind': 'transport'})):
+            seek = {**more, 'action': 'seek', 'input': 'i1'}
+            for name, value in ways.items():
+                with self.subTest(name, alone=not more):
+                    schema(part, {**seek, 'trackInstance': 1, name: value})
+                    for bad in ({name: value}, {'trackInstance': 1, **dict(list(ways.items())[:2]), name: value}, {'trackInstance': 1, name: value, 'steps': 1}):
+                        if len(set(bad) & set(ways)) == 2 or 'steps' in bad or 'trackInstance' not in bad:
+                            with self.assertRaises(ValidationError, msg=bad):
+                                schema(part, {**seek, **bad})
+                    with self.assertRaises(ValidationError):
+                        schema(part, {**more, 'action': 'pause', 'input': 'i1', name: value})
+            for action in ('next', 'previous'):
+                schema(part, {**more, 'action': action, 'input': 'i1', 'trackInstance': 1, 'steps': 20})
+                for bad in ({'steps': 1}, {'trackInstance': 1, 'steps': 0}, {'trackInstance': 1, 'steps': 21}):
+                    with self.assertRaises(ValidationError, msg=bad):
+                        schema(part, {**more, 'action': action, 'input': 'i1', **bad})
+
+    def test_when_it_was_sent(self):
+        for name in ('request', 'watchAck'):
+            self.assertIn('sentMs', DOC['messages'][name]['properties'])
+            self.assertNotIn('sentMs', DOC['messages'][name]['required'])
+        stop = {'op': 'router.transport', 'body': {'output': 'o1', 'action': 'stop'}}
+        for more, good in (({}, True), ({'stream': 'a', 'sentMs': 0}, True), ({'stream': 'a'}, False), ({'sentMs': 0}, False), ({'stream': 'a', 'sentMs': -1}, False), ({'tab': 'a'}, False)):
+            if good:
+                schema(DOC['browser']['request']['request'], {**stop, **more})
+            else:
+                with self.assertRaises(ValidationError, msg=more):
+                    schema(DOC['browser']['request']['request'], {**stop, **more})
+
+    def test_an_age_belongs_to_an_id(self):
+        id = {'requestId': 'r', 'engineInstance': 'e'}
+        for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
+            part = DOC['operations'][operation]['request']
+            schema(part, {**body, **id, 'ageMs': 1})
+            schema(part, {**body, **id, 'ageMs': 1, 'ask': True})
+            with self.assertRaises(ValidationError):
+                schema(part, {**body, 'ageMs': 1})
+        for more in ('ask', 'ageMs'):
+            with self.assertRaises(ValidationError):
+                schema(DOC['operations']['apply']['request'], {'changes': [{'kind': 'unroute', 'route': 'r1'}], **id, more: True if more == 'ask' else 1, 'check': True})
+
+    def test_the_repeats_can_be_played(self):
+        """Their form, not their truth: that is for each engine and each client, who fill in what begins with @."""
+        outcomes = {'done', 'unchanged', 'repeated'}
+        for case in EXAMPLES['repeats']['engine']:
+            with self.subTest(case['note']):
+                self.assertIn(case['begins'], ('stopped', 'playing', 'paused', 'third', 'slow'))
+                times = [step['atMs'] for step in case['steps']]
+                self.assertEqual(times, sorted(times))
+                for step in case['steps']:
+                    fill = {'@player': 'i1', '@kitchen': 'o1', '@engine': 'engine-1', '@album': 'tide', '@track': 7, '@other': 'o2', '@all': 'g1'}
+                    body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
+                    schema(DOC['operations'][step['op']]['request'], body)
+                    self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
+                self.assertIn(case['then']['state'], DOC['words']['input.state'])
+                self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms', 'volume'})
+        for case in EXAMPLES['repeats']['client']:
+            with self.subTest(case['note']):
+                self.assertEqual([step for step in case['steps'] if 'says' in step], case['steps'][-1:])
+                self.assertIn(case['steps'][-1]['says'], ('done', 'refused', 'not_done', 'unsure'))
+                for step in case['steps'][:-1]:
+                    kind, = set(step) - {'atMs'}
+                    self.assertIn(kind, ('sends', 'hears', 'lost', 'connected', 'then', 'nothing'))
+                    if kind == 'sends' and step['atMs'] and 'ask' not in step['sends']:
+                        self.assertEqual(step['sends'], {'ageMs': step['atMs']})
+                        self.assertLess(step['atMs'], 10_000)
+                    if kind == 'hears':
+                        self.assertIn(step['hears'], outcomes | set(DOC['errors']))
+
     def test_a_change_has_the_fields_of_the_whole(self):
         for name in ('input', 'bus', 'output', 'group', 'route'):
             whole, change = DOC['defs'][name], DOC['defs'][f'{name}Change']
@@ -311,7 +390,7 @@ class Router(unittest.TestCase):
             for field in ('outputs', 'add', 'take'):
                 self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
         for name in ('apply', 'transport', 'output'):
-            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId']})
+            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
         self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):

@@ -10,18 +10,18 @@ It needs Python and no packages. One of its tests also needs `openssl`, and is l
 tools/fake-engine/server.py --port 8787 --page FOLDER --world home
 ```
 
-The page and the API are on the same address: WebSocket at `/v1/app`, for a paired browser at `/v1/browser/app`, HTTP under `/v1/router/`, the page at `/`.
+The page and the API are on the same address: WebSocket at `/v1/app`, HTTP under `/v1/router/`, the page at `/`, and what a page uses under `/v1/browser/`.
 
 | Option | Meaning |
 | --- | --- |
 | `--world` | `empty`, `home` (5 outputs), `studio` (12 outputs) or `crowded` (200 outputs with long and foreign names) |
 | `--right` | `view`, `control` or `setup` (left out): what every client may do |
 | `--real-fades` | A fade and a crossfade take their time, and `gain`, `leftMs` and `fade` move with it. Without it, they are at their end at once. |
-| `--need-pairing` | A browser pairs with the printed code, as in section 6 of the API text. It works once, for 5 minutes and 5 tries. Such a browser has only the WebSocket, not `/v1/router/`. |
+| `--need-pairing` | A browser pairs with the printed code, as in section 6 of the API text. It works once, within 5 minutes. Such a browser has only `/v1/browser/`. Without this option, every browser counts as one paired browser. |
 | `--certificate` | A PEM file with a certificate and its key, for HTTPS |
 | `--allow-origin` | Another address that a page may come from, for example a development server |
 
-Pairing of browsers is still a proposal. Over plain HTTP the cookie is called `cassist` and is not `Secure`; with `--certificate` it is `__Host-cassist`, as in the text.
+Over plain HTTP the cookie is called `cassist` and is not `Secure`; with `--certificate` it is `__Host-cassist`, as in the text.
 
 ## Make something go wrong
 
@@ -31,12 +31,16 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | --- | --- | --- |
 | `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync` and `syncInSeconds`; for an input, `sending`. |
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
-| `/fake/disconnect` | `{}` | Every WebSocket is cut. |
+| `/fake/disconnect` | `{}` | Every WebSocket and every stream is cut, without a word. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |
-| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. Every connection is cut, and a client learns its `right` when it begins again. |
+| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. Every WebSocket is cut, streams end with `right_changed`, and a client learns its `right` when it begins again. |
 | `/fake/code` | `{}` | Gives a new code for a browser. |
-| `/fake/remove-sessions` | `{}` | Every paired browser is removed and cut. |
-| `/fake/restart` | `{}` | The engine starts again: players are stopped, live lines go on. |
+| `/fake/remove-sessions` | `{}` | Every paired browser is removed, and its streams end with `removed`. |
+| `/fake/disk` | `{"works": false}` | A removal cannot be saved: `leave` answers `not_on_disk` and keeps the cookie, and `session` says `leaving`. |
+| `/fake/end` | `{"code": "moved"}` | Every stream of a browser ends with this word, for example `taken_over`, `moved` or `removed`. The pairing stays. |
+| `/fake/silent` | `{}` | The streams that are open now stay open, but nothing comes any more, not even `alive`. |
+| `/fake/lose` | `{"what": "answer", "times": 1}` | The next requests under `/v1/browser/`, also `pair` and `session` but not `watch`, are carried out, but their answer is lost and the connection ends. With `request`, they are not carried out. A browser may send such a request again by itself: `times` says how many are lost. |
+| `/fake/restart` | `{}` | The engine starts again: every connection is cut, players are stopped, live lines go on, `change` begins at 0, and a code is gone. Browsers stay paired. |
 
 To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays. Pause and Stop by room follow the table in section 3 of the API text; nothing is slow here, so there is never a waiting `play`.
 
@@ -44,8 +48,13 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 
 - It checks no token: any one is a client of its own, and several connections with the same one are allowed. Without `--need-pairing`, `/v1/app` also takes a client without `Authorization` and one with `Origin`. So a forgotten token shows only at a real engine.
 - Its 401 is not the closed form of [the app protocol](../../api/app-wire/README.md).
-- Nothing is ever in `preparing`, and nothing is slow.
-- Not there yet: the setup of Cassist (section 12) and the way for browsers that is being decided.
+- Nothing is ever in `preparing`, so there is no `finding`, and nothing is slow.
+- Two made-up books, in `books`, with chapters of 20 minutes. Their places live only in memory, also over `/fake/restart`; the way back after a jump ends with a stop, unlike at the engine.
+- A request for a room does not wait 2 seconds or 10 seconds anywhere, so `still_working` never comes over the network.
+- Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.
+- `setupMissing` never comes.
+- The page gets the same `Content-Security-Policy` as from the engine, so inline scripts and styles do not work here either.
+- Not there yet: the setup of Cassist (section 12). Its operations are `unsupported_operation`, except those for addresses.
 
 A wrong request with a good `id` gets `invalid_request` or `unknown_field`, as at the engine. A wrong `id`, `type`, `watchAck` or `watchClose` ends the connection, and a message of more than 8 KiB does it with 1009. A client that reads nothing holds up the others for up to about 20 seconds. It serves no file or folder whose name begins with a dot.
 

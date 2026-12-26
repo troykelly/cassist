@@ -186,6 +186,9 @@ struct State {
     /// Tests set this to end the worker with an error.
     #[cfg(test)]
     fails: std::sync::atomic::AtomicBool,
+    /// Tests set this to make the next connection panic with the pairings locked.
+    #[cfg(test)]
+    breaks: std::sync::atomic::AtomicBool,
 }
 
 impl State {
@@ -237,6 +240,8 @@ impl State {
             use_interval: USE_INTERVAL,
             #[cfg(test)]
             fails: false.into(),
+            #[cfg(test)]
+            breaks: false.into(),
         })
     }
 
@@ -540,6 +545,12 @@ impl LocalService {
         let _ = self.terminal.clone().changed().await;
     }
 
+    /// The hash of the public key that TLS shows here, as in a pairing code. Public: every
+    /// handshake shows the key.
+    pub fn pin(&self) -> &str {
+        &self.state.identity.pin
+    }
+
     /// Synchronous counterpart used at command boundaries. A terminal
     /// observation stays terminal, including before the thread is joinable.
     #[doc(hidden)]
@@ -824,6 +835,10 @@ async fn run(
                 if state.maintain_authority(false) {
                     expiry = state.output_deadline();
                 }
+                #[cfg(target_os = "linux")]
+                if pairing::needs_a_new_start(&state) {
+                    return Err(io::Error::other("local authority failed"));
+                }
                 // No timer of its own: this one wakes anyway.
                 if now >= next_use {
                     next_use = now + state.use_interval;
@@ -866,6 +881,11 @@ async fn run(
                 let tls = tls.clone();
                 let state = Arc::clone(&state);
                 tasks.spawn(async move {
+                    #[cfg(test)]
+                    if state.breaks.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _authority = state.authority.lock();
+                        panic!("synthetic panic");
+                    }
                     let result = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
                         let Ok(mut stream) = tls.accept(socket).await else { return None };
                         if state.identity.accepts_sni(stream.get_ref().1.server_name()) {

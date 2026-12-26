@@ -178,7 +178,15 @@ pub(super) enum State {
 pub(super) struct Percent(u8);
 
 impl Percent {
+    /// The only one that leaves every sample as it is.
     pub(super) const FULL: Self = Self(100);
+    /// Of a player whose volume nobody ever set: 18 dB below the full one. This and `QUIET` are
+    /// only for sound that Cassist itself makes quieter. A device with a volume of its own keeps
+    /// that, and Cassist never raises it by itself.
+    pub(super) const FIRST: Self = Self(50);
+    /// If somebody set a volume that cannot be read: 27 dB below the full one. That can still be
+    /// heard, so nobody turns up the amplifier in vain, and startles nobody.
+    pub(super) const QUIET: Self = Self(35);
 
     pub(super) fn get(self) -> u8 {
         self.0
@@ -202,6 +210,17 @@ impl From<Percent> for u8 {
     }
 }
 
+/// Where the volume comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VolumeFrom {
+    /// Somebody set it, in this run or before.
+    Choice,
+    /// Nobody ever did.
+    Nobody,
+    /// Somebody may have, but it could not be read.
+    Unread,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Status {
     pub(super) state: State,
@@ -217,6 +236,7 @@ pub(super) struct Status {
     /// position jumped, even if several changes were noticed as one.
     pub(super) seeks: u64,
     pub(super) volume: Percent,
+    pub(super) volume_from: VolumeFrom,
     pub(super) modes: Modes,
     /// Rises with each real pause and resume, and when the position turns out
     /// to be more than a second from where it should be by then.

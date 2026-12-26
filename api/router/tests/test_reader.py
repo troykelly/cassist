@@ -57,7 +57,7 @@ class Engine:
         elif kind == 'routes':
             entry.update(self.random.choice(({'mute': True}, {'mute': False}, {'gain': self.random.randrange(-900, 121)}, {'fade': None}, {'fade': {'to': None, 'leftMs': 5, 'curve': 'linear'}})), revision=f'r{self.random.random()}')
         elif kind == 'inputs':
-            part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None}}, {'tags': None},
+            part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None}}, {'tags': None},
                                        {'tags': {'title': 'y', 'artist': None, 'album': None}}, {'queue': {'position': 1, 'length': 2, 'truncated': False}}, {'preparing': {'id': 'b', 'title': 'z', 'state': 'copying', 'percent': None, 'error': None}}))
             entry['player'] = {**entry['player'], **part}
             state = self.random.choice(('playing', 'paused', 'waiting'))
@@ -216,7 +216,7 @@ class Small(unittest.TestCase):
             self.assertEqual(set(part['properties']) - set(part['required']), set(usual), name)
             for field, value in usual.items():
                 inner = part['properties'][field]
-                expected = None if 'anyOf' in inner or 'anyOf' in defs.get(inner.get('$ref', '')[7:], {}) else {'boolean': False, 'integer': 0}[inner['type']]
+                expected = {'track.skip': 'track', 'track.skipSeconds': 30}.get(f'{name}.{field}', None if 'anyOf' in inner or 'anyOf' in defs.get(inner.get('$ref', '')[7:], {}) else {'boolean': False, 'integer': 0}.get(inner.get('type')))
                 self.assertEqual((type(value), value), (type(expected), expected), f'{name}.{field}')
 
     def test_two_clients_drag_the_same_slider(self):

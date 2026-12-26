@@ -12,7 +12,7 @@
 //! ring's own copies, here and in the TLS server, cannot be wiped.
 #![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
-use super::{backup::stopped::Stopped, server::thread_builder};
+use super::{backup::stopped::Stopped, server::thread_builder, volume};
 use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
@@ -302,7 +302,7 @@ pub(super) struct Folder {
 }
 
 /// A folder that may not be durable yet, and may have somebody inside. It gives
-/// out neither the key nor the pairings before `settle`.
+/// out neither the key nor the pairings before `settle`, only the volume.
 #[must_use]
 pub(super) struct Unsettled(Folder);
 
@@ -310,6 +310,12 @@ impl Unsettled {
     /// See `Folder::lifeline`. The lock is there already.
     pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
         self.0.lifeline()
+    }
+
+    /// See `Folder::volume`. The only content that may be read before `settle`: it is no secret,
+    /// and decides about nothing else.
+    pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
+        self.0.volume()
     }
 
     /// Makes sure that the folder is durable and closed, and that nobody else is
@@ -391,15 +397,25 @@ impl Folder {
     }
 
     fn settle(self) -> Result<Self, Error> {
+        self.settle_after(|folder| folder.is_entered(START_LOOK))
+    }
+
+    /// `look` is whether somebody else is inside.
+    fn settle_after(self, look: impl FnOnce(&Self) -> Result<bool, Error>) -> Result<Self, Error> {
         // Also if nothing was made: an earlier player may have stopped before this.
         step(Step::SyncState, || fsync(&self.state))?;
         if self.closed_at.is_some() {
-            if !self.is_closed()? || !self.is_untouched() {
+            let stays_closed = || Ok::<_, Error>(self.is_closed()? && self.is_untouched());
+            if !stays_closed()? {
                 return Err(Error::NotClosed);
             }
             // Only now, as nobody else gets in from here on.
-            if self.is_entered()? {
+            if look(&self)? {
                 return Err(Error::Entered);
+            }
+            // Unless somebody opened it during the look, and came in behind it.
+            if !stays_closed()? {
+                return Err(Error::NotClosed);
             }
         }
         // Left by a crash. Nothing ever used it.
@@ -423,7 +439,8 @@ impl Folder {
     }
 
     /// Whether nobody opened the directory since, not even for a moment. Does not
-    /// wait for a disk.
+    /// wait for a disk. Older kernels count this time in steps of up to 10 ms: whoever
+    /// opens and closes it within the step in which it was closed is not noticed.
     pub(super) fn is_untouched(&self) -> bool {
         let same = changed_at(&self.state).is_ok_and(|time| Some(time) == self.closed_at);
         same && self.has_closed_mode() == Ok(true)
@@ -433,7 +450,7 @@ impl Folder {
     /// helper. One that this user may not look at is no way for a helper either:
     /// both have the same rights. Any other failure is no proof. Can hang if a
     /// program uses a dead network drive.
-    pub(super) fn is_entered(&self) -> Result<bool, Error> {
+    pub(super) fn is_entered(&self, limit: Duration) -> Result<bool, Error> {
         // If something else is mounted there, it has another way in.
         let mount = mount_of(&self.state)?;
         if mount_of(&*self.identity)? != mount || mount_of(&self.pairings)? != mount {
@@ -468,7 +485,7 @@ impl Folder {
                 }
             }
         }
-        someone_stays_in(&inside)
+        someone_stays_in(&inside, limit)
     }
 
     /// The directory of the pairings, as the next start will find it.
@@ -684,7 +701,7 @@ impl Folder {
     }
 
     pub(super) fn save_volume(&self, percent: u8) -> Result<(), Error> {
-        let text = format!("{percent}\n");
+        let text = volume::written(percent);
         replace_private(
             &self.identity,
             NEW_VOLUME,
@@ -694,10 +711,14 @@ impl Folder {
         )
     }
 
-    /// `None` if there is none, or nothing that can be used.
-    pub(super) fn volume(&self) -> Option<u8> {
-        let text = self.read(VOLUME).ok()??;
-        std::str::from_utf8(&text).ok()?.trim_end().parse().ok()
+    /// `None` if none was ever saved.
+    pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
+        let read = read_private(&self.identity, VOLUME, self.owner, volume::LONGEST)?;
+        let Some(content) = read else {
+            return Ok(None);
+        };
+        let percent = volume::parse(&content).ok_or(Error::UnsafeFile)?;
+        Ok(Some(percent.get()))
     }
 
     /// The time of the last backup, and whether the pairings were changed since.
@@ -778,6 +799,32 @@ pub(super) struct Exported {
     pub(super) pairings: Option<Zeroizing<Vec<u8>>>,
 }
 
+/// How often to open a file that has lost its name, and the pause before each new try.
+const MOST_OPENED: u32 = 100;
+const OPEN_PAUSE: Duration = Duration::from_millis(1);
+
+/// Opens a file again if it was replaced meanwhile, for example by a save during a
+/// backup. During the replacement, an open can still give the old file, many times in a
+/// row, so there is a pause. Checks nothing else.
+fn open_named(
+    mut open: impl FnMut() -> Result<Option<OwnedFd>, Error>,
+) -> Result<Option<(OwnedFd, FileStat)>, Error> {
+    for opened in 1.. {
+        let Some(file) = open()? else {
+            return Ok(None);
+        };
+        let stat = fstat(&file)?;
+        if stat.st_nlink != 0 {
+            return Ok(Some((file, stat)));
+        }
+        if opened == MOST_OPENED {
+            break;
+        }
+        std::thread::sleep(OPEN_PAUSE);
+    }
+    Err(Error::Unavailable(Errno::ESTALE))
+}
+
 /// The content of a private file of ours, with at most one byte more than
 /// allowed. Neither a key nor a certificate can be that long.
 pub(super) fn read_private(
@@ -786,21 +833,26 @@ pub(super) fn read_private(
     owner: u32,
     most: usize,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
-    let file = match step(Step::OpenFile, || {
-        // Nonblocking, so that a FIFO is refused instead of waited for.
-        let flags = OFlag::O_RDONLY
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_NOCTTY
-            | OFlag::O_CLOEXEC;
-        openat(folder, name, flags, Mode::empty())
-    }) {
-        Ok(file) => file,
-        Err(Errno::ENOENT) => return Ok(None),
-        Err(Errno::ELOOP | Errno::ENXIO | Errno::EACCES) => return Err(Error::UnsafeFile),
-        Err(error) => return Err(error.into()),
+    let opened = open_named(|| {
+        let file = step(Step::OpenFile, || {
+            // Nonblocking, so that a FIFO is refused instead of waited for.
+            let flags = OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY
+                | OFlag::O_CLOEXEC;
+            openat(folder, name, flags, Mode::empty())
+        });
+        match file {
+            Ok(file) => Ok(Some(file)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(Errno::ELOOP | Errno::ENXIO | Errno::EACCES) => Err(Error::UnsafeFile),
+            Err(error) => Err(error.into()),
+        }
+    })?;
+    let Some((file, stat)) = opened else {
+        return Ok(None);
     };
-    let stat = fstat(&file)?;
     if !is_private(&stat, SFlag::S_IFREG, 0o600, owner) || stat.st_nlink != 1 {
         return Err(Error::UnsafeFile);
     }
@@ -1068,8 +1120,13 @@ fn is_elsewhere(line: &[u8], inside: &HashSet<(u64, u64)>) -> bool {
     !disk.starts_with("btrfs ") && device.is_some_and(is_other)
 }
 
-/// For all looks together. After that, nobody knows.
-const LOOK_LIMIT: Duration = Duration::from_secs(2);
+/// For all looks together, before the key is used or written. After that, nobody knows.
+/// No helper runs yet then, so whoever has left before the end cannot have let one in. A
+/// look ends once it has found nobody. It takes this long only on a computer that is very
+/// busy, or beside a program with very many threads and open files.
+pub(super) const START_LOOK: Duration = Duration::from_secs(10);
+/// The same while the service runs. That look opens nothing, and comes again.
+pub(super) const LATER_LOOK: Duration = Duration::from_secs(2);
 
 /// A process that is just being started has everything open for a moment, and does
 /// not count. Nor does one that cannot be looked at for a moment, for example because
@@ -1079,8 +1136,8 @@ const LOOK_LIMIT: Duration = Duration::from_secs(2);
 /// another process, as one look that finds nobody is enough; one that moves what it has
 /// open between two numbers; and one in a removed folder that nobody may look into. All
 /// of them were inside before the folder was closed, and run as the same user.
-fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
-    let until = Instant::now() + LOOK_LIMIT;
+fn someone_stays_in(inside: &HashSet<(u64, u64)>, limit: Duration) -> Result<bool, Error> {
+    let until = Instant::now() + limit;
     stays(10, Duration::from_millis(50), until, || {
         someone_is_in(&processes()?, inside, until)
     })

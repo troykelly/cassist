@@ -282,6 +282,7 @@ again."
 The player did not understand this command. It may be an older version.
 Restart the player. Then run this again."
         }
+        "player_starting" => "The player is starting. Wait a few seconds. Then run this again.",
         "busy" | "request_timed_out" | "shutting_down" => {
             "The player is busy or stopping. Wait a few seconds. Then run this again."
         }
@@ -380,6 +381,7 @@ mod tests {
             "confirmation_unavailable",
             "malformed_request",
             "busy",
+            "player_starting",
             "something_new",
         ] {
             let text = refused(error);

@@ -58,8 +58,9 @@ The API runner may download locked public Python dependencies on a cold cache.
 It compiles the local TLS fixture offline with Cargo and starts only a synthetic
 loopback listener. It needs no external service, credentials or generated files
 in the checkout.
-CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
-before enabling their checks on `main`.
+`bin/check-shell` runs ShellCheck on every shell script, in `bin/check` and in CI.
+Missing checks are errors; merge prerequisite features before enabling their checks
+on `main`.
 
 `bin/check-confined-ffmpeg` runs what depends on the processor. First come the tests in
 `engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the
@@ -291,8 +292,9 @@ virtual machine with Debian 13 it does what an owner does: the real installer bu
 engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
 sound goes into ALSA's loopback card, and its other end is recorded and compared with the
 source, sample by sample: four formats, a folder without gaps, the part after a jump, and
-a file after a restart of the service. After a pause of two
-seconds, more than 0.8 seconds must be silent. With network control on, `ffmpeg` and `aplay`
+a file after a restart of the service. That is at volume 100, which leaves the sound as it
+is. Before, a fresh player must say that its volume is 50, and sound an eighth as loud, again
+sample by sample. After a pause of two seconds, more than 0.8 seconds must be silent. With network control on, `ffmpeg` and `aplay`
 must run with their limits, sound the same, and `aplay` must need nothing that is refused.
 This player is started by hand. The same machine also runs the tests of the installer's
 protection that need systemd 257, which GitHub's runners do not have.

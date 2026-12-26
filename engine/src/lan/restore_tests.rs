@@ -115,6 +115,15 @@ impl Fake {
 
     /// Starts a new process from what the disk holds now.
     fn start(&self, unix_seconds: u64) -> Result<Player, StoreError> {
+        self.start_after(unix_seconds, Arc::default())
+    }
+
+    /// The same process goes on, and only the service in it starts again.
+    fn start_after(
+        &self,
+        unix_seconds: u64,
+        removals: Arc<Removals>,
+    ) -> Result<Player, StoreError> {
         let loaded = {
             let content = self.0.lock().unwrap();
             Loaded {
@@ -129,7 +138,8 @@ impl Fake {
             monotonic: Instant::now(),
             unix_seconds,
         };
-        let (authority, store) = LanAuthority::start_with(now, Box::new(self.clone()), &loaded)?;
+        let (authority, store) =
+            LanAuthority::start_with(now, Box::new(self.clone()), &loaded, &removals)?;
         Ok(Player::new(authority, store, now))
     }
 }
@@ -1708,7 +1718,7 @@ impl Player {
         nonce: u8,
         replaces: Option<ControllerId>,
     ) -> Result<PairingReceipt, RedeemError> {
-        self.enter_as(Typist::Network, code, nonce, replaces)
+        self.enter_as(Typist::Network(None), code, nonce, replaces)
     }
 
     fn enter_as(
@@ -1838,7 +1848,7 @@ fn tries_at_browser_codes_are_limited_each_second() {
         let full = player.enter_as(typist, &code, 1, None).unwrap_err();
         assert_eq!(full, PairingError::Capacity.into());
     };
-    flood(Typist::Network, "2222-2222");
+    flood(Typist::Network(None), "2222-2222");
     let other = player.code(Permission::Read);
     player.enter_as(Typist::Here, &other, 1, None).unwrap();
     player.advance(1);
@@ -2253,4 +2263,320 @@ fn a_code_makes_only_the_kind_of_pairing_that_it_is_for() {
         again("https://cassist.example:8443"),
         Err(PairingError::InvalidGrant)
     );
+}
+
+fn device_code(
+    player: &Player,
+    maker: ControllerId,
+    right: Permission,
+    for_browser: bool,
+) -> Result<DeviceCode, DeviceCodeRefused> {
+    let mut authority = player.authority.lock().unwrap();
+    authority.issue_device_code(player.now(), maker, right, for_browser)
+}
+
+fn browser_code(made: Result<DeviceCode, DeviceCodeRefused>) -> Zeroizing<String> {
+    match made {
+        Ok(DeviceCode::Browser(made)) => made.code,
+        Ok(DeviceCode::Client(_)) => panic!("for a client"),
+        Err(refused) => panic!("{refused:?}"),
+    }
+}
+
+#[test]
+fn a_device_with_setup_makes_codes_that_give_less_and_end_with_it() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, setup) = player.pair(Permission::Setup);
+    let (_, other) = player.pair(Permission::Setup);
+    let (_, control) = player.pair(Permission::Control);
+    let maker = setup.controller_id;
+    let refused = |maker, right| device_code(&player, maker, right, true).err();
+    let forbidden = Some(DeviceCodeRefused::Forbidden);
+    assert_eq!(refused(control.controller_id, Permission::Read), forbidden);
+    assert_eq!(refused(ControllerId([9; 16]), Permission::Read), forbidden);
+    assert_eq!(refused(maker, Permission::Setup), forbidden);
+
+    // One code waits at a time. A new one ends the own one, of either kind.
+    let first = browser_code(device_code(&player, maker, Permission::Control, true));
+    let Ok(DeviceCode::Client(long)) = device_code(&player, maker, Permission::Read, false) else {
+        panic!("no code");
+    };
+    assert_eq!(player.enter(&first, 1, None).unwrap_err(), NOT_VALID);
+    let waiting = Some(DeviceCodeRefused::Waiting);
+    assert_eq!(refused(other.controller_id, Permission::Read), waiting);
+    let paired = player.redeem(&long, 1).unwrap();
+    assert_eq!(paired.permission, Permission::Read);
+    let list = player.authority.lock().unwrap().paired_controllers();
+    let from = CodeFrom::Client(maker);
+    assert!(list[0].made_for.code_from == from && list[0].controller_id == paired.controller_id);
+
+    // It can be taken back, and only by its maker.
+    let code = browser_code(device_code(&player, maker, Permission::Control, true));
+    let cancel = |id| player.authority.lock().unwrap().cancel_device_code(id);
+    assert!(!cancel(other.controller_id));
+    assert!(cancel(maker) && !cancel(maker));
+    assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+
+    // Whoever sits at this computer goes first, with either kind of code.
+    for app in [true, false] {
+        let code = browser_code(device_code(&player, maker, Permission::Control, true));
+        if app {
+            player.issue(Permission::Read);
+        } else {
+            player.code(Permission::Read);
+        }
+        assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+        assert_eq!(refused(maker, Permission::Read), waiting);
+        player.advance(GRANT_SECS);
+    }
+
+    // It ends with its maker: removed, or ended by itself.
+    let code = browser_code(device_code(&player, maker, Permission::Control, true));
+    let mut authority = player.authority.lock().unwrap();
+    assert!(authority.revoke_controller_immediately(maker));
+    drop(authority);
+    assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+    assert_eq!(refused(maker, Permission::Read), forbidden);
+}
+
+/// Without access at once, but listed until no restart can bring it back.
+#[test]
+fn a_removed_device_is_listed_until_its_removal_is_saved() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, first) = player.pair(Permission::Setup);
+    let (_, second) = player.pair(Permission::Read);
+    let removed = |player: &Player| {
+        let list = player.authority.lock().unwrap().removed_controllers();
+        list.iter().map(|entry| entry.number).collect::<Vec<_>>()
+    };
+    disk.plan(&[Outcome::Old(Cause::NoSpace), Outcome::Unknown(false)]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert!(!player.accepts(&first.access_token));
+    assert_eq!((removed(&player), player.numbers()), (vec![1], vec![2]));
+    {
+        let authority = player.authority.lock().unwrap();
+        let who = |token| authority.removed_with(token, &Kind::Client);
+        assert_eq!(who(&first.access_token), Some(first.controller_id));
+        assert_eq!(who(&second.access_token), None);
+        let as_browser = authority.removed_with(&first.access_token, &at(PLACE));
+        assert_eq!(as_browser, None);
+    }
+    // An unknown result is none. A restart now brings it back.
+    player.maintain().unwrap_err();
+    assert_eq!(removed(&player), [1]);
+    assert_eq!(disk.start(START + 1).unwrap().numbers(), [2, 1]);
+
+    // One that is removed during a save is not in it.
+    let (other, id) = (player.clone(), second.controller_id);
+    disk.during(move || {
+        assert!(other
+            .authority
+            .lock()
+            .unwrap()
+            .revoke_controller_immediately(id));
+    });
+    player.maintain().unwrap();
+    // Both stay until somebody has looked whether that save is where a restart looks.
+    let anywhere = Directory::new();
+    let confirm = || {
+        let confirmed = player
+            .store
+            .confirm_removals(&player.authority, &anywhere.descriptor());
+        assert_eq!(confirmed, Ok(true));
+    };
+    assert_eq!(removed(&player), [2, 1]);
+    confirm();
+    assert_eq!(removed(&player), [2]);
+    confirm();
+    assert_eq!(removed(&player), [2], "it is not on the disk yet");
+    player.maintain().unwrap();
+    confirm();
+    assert!(removed(&player).is_empty());
+    assert!(disk.start(START + 1).unwrap().numbers().is_empty());
+}
+
+/// Both are in one save, so the replaced one is never listed as a removal that waits.
+#[test]
+fn a_replaced_browser_is_no_open_removal() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let first = player.enter(&player.code(Permission::Read), 1, None);
+    let id = Some(first.unwrap().controller_id);
+    player.enter(&player.code(Permission::Read), 1, id).unwrap();
+    let authority = player.authority.lock().unwrap();
+    assert!(authority.removed_controllers().is_empty());
+}
+
+/// One guest that only guesses leaves the tries of everybody else alone.
+#[test]
+fn one_address_has_few_tries_of_its_own() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = player.code(Permission::Control);
+    let from = |last: u8| Typist::Network(Some([192, 168, 1, last].into()));
+    let full = RedeemError::from(PairingError::Capacity);
+    let wrong = |typist| player.enter_as(typist, "2222-2222", 1, None).unwrap_err();
+    for _ in 0..CODE_TRIES_PER_ADDRESS {
+        assert_eq!(wrong(from(66)), NOT_VALID);
+    }
+    // The same guest by another way of writing his address.
+    let mapped = std::net::Ipv4Addr::new(192, 168, 1, 66).to_ipv6_mapped();
+    for _ in 0..200 {
+        assert_eq!(wrong(from(66)), full);
+        assert_eq!(wrong(Typist::Network(Some(mapped.into()))), full);
+    }
+    // Not even the right code, and it is not used up by that.
+    let refused = player.enter_as(from(66), &code, 1, None).unwrap_err();
+    assert_eq!(refused, full);
+    player.enter_as(from(7), &code, 1, None).unwrap();
+    // Many addresses together still have the limit of all.
+    let code = player.code(Permission::Control);
+    let tried = CODE_TRIES_PER_ADDRESS + 1;
+    for last in 0..CODE_TRIES_PER_SECOND - tried {
+        assert_eq!(wrong(from(100 + last as u8)), NOT_VALID);
+    }
+    assert_eq!(player.enter_as(from(8), &code, 1, None).unwrap_err(), full);
+    player.advance(1);
+    player.enter_as(from(66), &code, 1, None).unwrap();
+}
+
+/// A save has counted the removals, and still runs. Meanwhile somebody else wants to confirm
+/// an earlier save. That has to wait, or the count would be wrong.
+#[test]
+fn removals_are_never_confirmed_while_a_save_runs() {
+    for second_is_a_removal in [true, false] {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let (first, _) = player.pair(Permission::Read);
+        let (second, _) = player.pair(Permission::Read);
+        let anywhere = Arc::new(Directory::new());
+        let removed = || {
+            let authority = player.authority.lock().unwrap();
+            let list = authority.removed_controllers();
+            list.iter().map(|entry| entry.number).collect::<Vec<_>>()
+        };
+        player.revoke(first.id).saved.unwrap();
+        assert_eq!(removed(), [1]);
+
+        let (sender, begun) = std::sync::mpsc::channel();
+        let (other, place) = (player.clone(), Arc::clone(&anywhere));
+        disk.during(move || {
+            let confirm = std::thread::spawn(move || {
+                let directory = place.descriptor();
+                other.store.confirm_removals(&other.authority, &directory)
+            });
+            // Long enough for it to get through, if anything let it.
+            std::thread::sleep(Duration::from_millis(50));
+            sender.send(confirm).unwrap();
+        });
+        if second_is_a_removal {
+            player.revoke(second.id).saved.unwrap();
+        } else {
+            player.pair(Permission::Read);
+        }
+        assert_eq!(begun.recv().unwrap().join().unwrap(), Ok(true));
+        assert!(removed().is_empty(), "both were in the last save");
+        // Another one is not, and is never taken for one that is.
+        let (third, _) = player.pair(Permission::Read);
+        disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+        assert!(player.revoke(third.id).saved.is_err());
+        let store = &player.store;
+        let confirmed = store.confirm_removals(&player.authority, &anywhere.descriptor());
+        assert_eq!(confirmed, Ok(true));
+        assert_eq!(removed().len(), 1);
+    }
+}
+
+/// However the service ended: whoever was removed stays out of the next one in this process,
+/// although the disk still has him.
+#[test]
+fn a_new_start_in_the_same_process_leaves_out_whom_it_removed() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let removals = Arc::clone(&player.authority.lock().unwrap().removals);
+    let (grant, gone) = player.pair(Permission::Setup);
+    let (_, stays) = player.pair(Permission::Read);
+    // Nobody knows whether this one is on the disk. It never got its token.
+    disk.plan(&[Outcome::Unknown(true), Outcome::Old(Cause::NoSpace)]);
+    let lost = player.issue(Permission::Setup);
+    player.redeem(&lost, 1).unwrap_err();
+    disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert_eq!(disk.count(), 3);
+
+    let again = disk.start_after(START + 1, Arc::clone(&removals)).unwrap();
+    assert!(!again.accepts(&gone.access_token) && again.accepts(&stays.access_token));
+    assert_eq!(again.numbers(), [2]);
+    assert_eq!(disk.count(), 1, "its first save takes them out");
+    let much_later = disk.start(START + 2).unwrap();
+    assert_eq!(much_later.numbers(), [2]);
+    // Only the end of the whole process forgets them.
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, gone) = player.pair(Permission::Setup);
+    disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert!(disk.start(START + 1).unwrap().accepts(&gone.access_token));
+}
+
+/// Nobody is kept in memory for longer than a start could still find him on the disk.
+#[test]
+fn a_removal_is_forgotten_once_its_save_is_where_a_start_looks() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let anywhere = Directory::new();
+    let kept = || player.authority.lock().unwrap().removals.all().len();
+    let confirm = || {
+        let store = &player.store;
+        let confirmed = store.confirm_removals(&player.authority, &anywhere.descriptor());
+        assert_eq!(confirmed, Ok(true));
+    };
+    // Browsers that pair again, which nobody ever lists as removed.
+    let mut last = None;
+    for _ in 0..100 {
+        let receipt = player.enter(&player.code(Permission::Read), 1, last);
+        last = Some(receipt.unwrap().controller_id);
+        player.advance(1);
+    }
+    assert_eq!(kept(), 99);
+    confirm();
+    assert_eq!(kept(), 0);
+
+    // One that is not saved stays, also beside others that are.
+    let (first, gone) = player.pair(Permission::Setup);
+    let (second, _) = player.pair(Permission::Read);
+    disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+    assert!(player.revoke(first.id).saved.is_err());
+    confirm();
+    assert_eq!(kept(), 1);
+    let removals = Arc::clone(&player.authority.lock().unwrap().removals);
+    let again = disk
+        .start_after(START + 200, Arc::clone(&removals))
+        .unwrap();
+    assert!(!again.accepts(&gone.access_token));
+    // Its first save is without him. Only the look at the place was missing.
+    assert_eq!(removals.all().len(), 1);
+    let confirmed = again
+        .store
+        .confirm_removals(&again.authority, &anywhere.descriptor());
+    assert_eq!(confirmed, Ok(true));
+    assert!(removals.all().is_empty());
+    again.revoke(second.id).saved.unwrap();
+    assert_eq!(
+        removals.all().len(),
+        1,
+        "saved, but nobody has looked where"
+    );
+
+    // Nobody knows whether this one is on the disk. The next complete save tells.
+    disk.plan(&[Outcome::Unknown(true), Outcome::Old(Cause::NoSpace)]);
+    let lost = again.issue(Permission::Setup);
+    again.redeem(&lost, 1).unwrap_err();
+    let confirmed = again
+        .store
+        .confirm_removals(&again.authority, &anywhere.descriptor());
+    assert_eq!(confirmed, Ok(true));
+    assert_eq!(removals.all().len(), 1, "the lost one");
 }

@@ -40,9 +40,17 @@ cassist-engine player status
 
 With several speakers, a new volume is heard after a little more than half a second. The volume
 applies to everything that is played, and stays after an update or a restart of the player. With
-network control on, it also stays after a restart of the computer. Without it, the volume is then
-100 again, which leaves the sound exactly as it is, and also after you log out, unless your
-services go on then. The volume of the sound card is not touched.
+network control on, it also stays after a restart of the computer. Without it, the volume is
+forgotten then, and also after you log out, unless your services go on then. The volume of the
+sound card is not touched.
+
+A player whose volume nobody has set starts at 50. Only 100 leaves the sound exactly as it is in
+the file. If the player does not know the volume that you had set, it starts at 35, and `status`
+says so until you set the volume. That happens if its file is damaged, if the disk is missing or too
+slow, or if you turned network control off again and then restarted the computer. 35 is quiet, but
+not silent. The volume you had set is not overwritten, and counts again at the next start that can
+read it. Both numbers are only for the player's own volume: Cassist never raises the volume of a
+device by itself.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
@@ -57,6 +65,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `volume` | Only if it is not 100 |
+| `volumeUnread` | `true`, only if the player does not know the volume that was set, until somebody sets one |
 | `repeat` | `all` or `one`, only if it is on |
 | `shuffle` | `true`, only if it is on |
 | `error` | Error category, or null |
@@ -336,17 +345,28 @@ without `--state` in between. A backup program saves the closed folder empty, so
 ends until the next start. The player closes the folder again when it starts.
 
 If it cannot close the folder, network control stays off. This happens as root, on a disk
-without file modes, and on network drives. It also stays off if another program of yours,
-such as a terminal, is inside the folder. `status` says which it is. If the player cannot
+without file modes, and on network drives. `status` says which it is. If the player cannot
 even close it again, the music still plays, and a damaged music file could then reach the
-key. A version of the
-player from before this change refuses a closed folder with `identity_unsafe_directory`:
-run `chmod 700` before you go back to it. That version runs `ffmpeg` without limits, so treat
-the key as exposed from then on.
+key.
+
+At its start, the player also looks whether another program of yours, such as a terminal, is
+inside the folder. This matters for a player that you start by hand: network control then
+stays off until the next start. The installed service runs apart from your other programs, so
+one of them inside the folder is no danger there and changes nothing.
+
+The look can take up to 10 seconds if the computer is very busy, and only then does the music
+wait for it. If that is not enough, network control stays off, and `status` says so: start the
+player again when the computer is calm. Once your music folder has been opened, every command
+answers that the player is starting, until it is ready. Before that, for example while a network
+drive or a sleeping disk does not answer, a command still says that no player is running.
+
+A version of the player from before this change refuses a closed folder with
+`identity_unsafe_directory`: run `chmod 700` before you go back to it. That version runs
+`ffmpeg` without limits, so treat the key as exposed from then on.
 
 If the disk hangs in the very moment in which the player has the folder open at its start,
 the music waits until it answers. This protects the key. In all other cases, a problem
-with the folder does not hold up the music for more than about 25 seconds.
+with the folder does not hold up the music for more than about 35 seconds.
 
 A helper program that a damaged music file took over could outlive the player. So every
 helper keeps two locks: one on the state folder, and one on the folder `helpers` beside the
@@ -404,7 +424,7 @@ replaced.
 - `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
   player on each device, and pair it again.
 
-A backup does not hold the volume. So after a restore it can be 100: set it before you play music.
+A backup does not hold the volume. So after a restore it can be 50 again: set it before you play music.
 
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
@@ -562,7 +582,7 @@ If the name with `-old` already exists, use another one. On each device, remove 
 first, then pair it again: until then, the device trusts the old key. In Home Assistant, check
 your automations and dashboards afterwards. Do not use the old folder or a backup of it again.
 
-The new folder does not have the old volume, so it can be 100 again: set it before you play music.
+The new folder does not have the old volume, so it can be 50 again: set it before you play music.
 
 ### Several speakers
 

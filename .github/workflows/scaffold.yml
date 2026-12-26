@@ -130,6 +130,8 @@ jobs:
             printf 'Checking source evidence for %s\n' "$target"
             python3 -B -m release.rights.engine --commit "$commit" --target "$target" --output "$output/$target"
           done
+      - name: ShellCheck
+        run: bin/check-shell
       - name: Check repository and run synthetic tests
         run: bin/check
       - name: Run the tests that need multicast in a loopback-only network namespace
@@ -179,14 +181,6 @@ jobs:
         # Replace the step shell so that cancellation reaches the script.
         timeout-minutes: 12
         run: exec android/check-player target/release/cassist-engine
-      - name: ShellCheck
-        run: |
-          shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
-            .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
-            api/app-wire/tests/check android/check-routing android/check-watch \
-            android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug \
-            android/check-platform-adapter android/platform/check android/check-app android/check-player \
-            android/player-tests/check-processes android/player-tests/processes.sh
       - name: Observe cross-linked Linux ARM64 engine
         run: python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
       - name: Observe native Linux x64 link and synthetic activation

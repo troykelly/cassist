@@ -720,6 +720,12 @@ Otherwise start the player with the options --state FOLDER and
 Its --device must begin with plughw:. With --speakers, it needs no --device."
                 .into()
         }
+        "player_starting" => {
+            return "\
+The player is starting. On a very busy computer that can take about a minute.
+Wait a few seconds. Then run this again."
+                .into()
+        }
         "lan_starting" => {
             return "\
 Network control of this player is still starting.
@@ -1258,18 +1264,29 @@ again:
    Otherwise: start it with --state and --lan-address as before.",
             ),
         ),
-        "identity_no_space" | "pairing_save_no_space" => (
+        "identity_no_space" => (
             "The disk with the player's state folder is full.",
             Restart("Free some space there."),
+        ),
+        "pairing_save_no_space" => (
+            "The disk with the player's state folder is full.",
+            Retries("Free some space there. Do not restart the player for that."),
         ),
         "identity_unavailable" | "pairing_store_unavailable" => (
             "The player's state folder could not be read or written.",
             Restart(DISK),
         ),
-        "pairing_save_unknown"
-        | "pairing_save_failed"
-        | "pairing_save_invalid"
-        | "pairing_save_too_large" => ("The pairings could not be saved.", Restart(DISK)),
+        "pairing_save_unknown" | "pairing_save_failed" => (
+            "The pairings could not be saved. The disk may be full.",
+            Retries(
+                "\
+Check the disk with the player's state folder. Do not restart the player for
+that: it would forget which devices were removed while the disk had no room.",
+            ),
+        ),
+        "pairing_save_invalid" | "pairing_save_too_large" => {
+            ("The pairings could not be saved.", Restart(DISK))
+        }
         "identity_failed" => ("The player could not make or use its key.", Check),
         _ => return None,
     };

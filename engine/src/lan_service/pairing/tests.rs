@@ -20,7 +20,7 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 /// One synthetic player: its identity, address and pairing directory. They stay
 /// the same when the service restarts.
 pub(in crate::lan_service) struct Fixture {
-    path: PathBuf,
+    pub(in crate::lan_service) path: PathBuf,
     pub(in crate::lan_service) listener: TcpListener,
     leaf: CertificateDer<'static>,
     key: Vec<u8>,
@@ -60,11 +60,16 @@ impl Fixture {
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     pub(in crate::lan_service) fn start(&self) -> Result<LocalService, PairingStartError> {
+        self.start_after(&Arc::default())
+    }
+
+    /// In the process of an earlier service, whose removals these are.
+    fn start_after(&self, removals: &Arc<Removals>) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
             Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
-        let state = open(identity, self.directory(), given(None))?;
+        let state = open(identity, self.directory(), given(None), removals)?;
         LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
     }
 }
@@ -265,7 +270,7 @@ fn start_save(
         introduction: crate::lan::Introduction::default(),
         browser: None,
     };
-    start_or_join(state, &Arc::new(request))
+    start_or_join(state, &Arc::new(request), None)
 }
 
 /// Another thread panics while it holds what `hold` returns.
@@ -1714,7 +1719,7 @@ fn the_service_counts_open_connections_by_itself() {
     let origin = format!("https://{address}");
     let (identity, tls) =
         Identity::configure(address, &origin, fixture.leaf.clone(), &fixture.key()).unwrap();
-    let mut state = open(identity, fixture.directory(), given(None)).unwrap();
+    let mut state = open(identity, fixture.directory(), given(None), &Arc::default()).unwrap();
     Arc::get_mut(&mut state).unwrap().use_interval = Duration::from_millis(20);
     let listener = fixture.listener.try_clone().unwrap();
     let service = LocalService::listen_with_pairings(listener, state, tls).unwrap();
@@ -1876,4 +1881,194 @@ fn a_new_try_never_gets_the_result_of_one_that_has_ended() {
     assert!(service.revoke_grant(grant.id).unwrap());
     let answer = again(&enter);
     assert_eq!(status(&answer), 200, "{answer}");
+}
+
+/// Two others are being saved. A right code waits for its turn, and is not turned away.
+#[test]
+fn a_right_code_waits_for_its_turn_at_the_disk() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grants = [player(&service), player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    let held = pairings(&service).store.hold_disk();
+    let first = [&grants[0], &grants[1]].map(|grant| start_save(&service.state, grant, 1).unwrap());
+    assert_eq!(slots.available_permits(), 0);
+    thread::scope(|scope| {
+        let third = scope.spawn(|| redeem_grant(&service, &grants[2], 1));
+        thread::sleep(PLACE_WAIT / 4);
+        assert!(!third.is_finished());
+        drop(held);
+        let answer = third.join().unwrap();
+        assert_eq!(status(&answer), 201, "{answer}");
+    });
+    wait_for("the saves", || {
+        first.iter().all(|save| *save.borrow() == Some(Ok(())))
+    });
+}
+
+fn request_for(grant: &PairingHandoff) -> Arc<PairingRequest> {
+    Arc::new(PairingRequest {
+        grant: Secret::parse(&secret(grant)).unwrap(),
+        retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([1; 32])).unwrap(),
+        introduction: crate::lan::Introduction::default(),
+        browser: None,
+    })
+}
+
+/// How often the runtime had to look at it: waiting must cost nothing.
+async fn counted<T>(work: impl std::future::Future<Output = T>) -> (T, u64) {
+    let mut work = std::pin::pin!(work);
+    let mut polls = 0;
+    let result = std::future::poll_fn(|cx| {
+        polls += 1;
+        work.as_mut().poll(cx)
+    })
+    .await;
+    (result, polls)
+}
+
+fn small_runtime() -> tokio::runtime::Runtime {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_time().build().unwrap()
+}
+
+/// More right codes than places: each gets its turn, in the order in which they came, and
+/// none hands its place on.
+#[test]
+fn right_codes_wait_in_order_and_cost_nothing_meanwhile() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let requests = [(); 3].map(|()| request_for(&player(&service)));
+    let slots = &pairings(&service).redeems;
+    // One stays taken all the time.
+    let _taken = Arc::clone(slots).try_acquire_owned().unwrap();
+    let first = Arc::clone(slots).try_acquire_owned().unwrap();
+    let begun = Instant::now();
+    let results = small_runtime().block_on(async {
+        let free = async {
+            tokio::time::sleep(PLACE_WAIT / 10).await;
+            drop(first);
+        };
+        let [a, b, c] = requests
+            .each_ref()
+            .map(|request| counted(redeem(&service.state, request)));
+        let (a, b, c, ()) = tokio::join!(a, b, c, free);
+        [a, b, c]
+    });
+    assert!(begun.elapsed() < PLACE_WAIT, "{:?}", begun.elapsed());
+    for (result, polls) in results {
+        assert!(result.is_ok(), "{result:?}");
+        assert!(polls < 20, "{polls}");
+    }
+    let list = service.paired_controllers().unwrap();
+    assert_eq!(list.len(), 3);
+}
+
+/// Somebody else used the same code while this one waited, for example its own first try.
+/// A 429 would say that the code was not used.
+#[test]
+fn a_code_that_was_used_while_it_waited_gets_no_429() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let (used, unused) = (
+        request_for(&player(&service)),
+        request_for(&player(&service)),
+    );
+    let slots = &pairings(&service).redeems;
+    let _taken = [(); REDEEM_SLOTS].map(|()| Arc::clone(slots).try_acquire_owned().unwrap());
+    let (result, still) = small_runtime().block_on(async {
+        let other = async {
+            tokio::time::sleep(PLACE_WAIT / 10).await;
+            let store = &pairings(&service).store;
+            let authority = &service.state.authority;
+            let paired = store.redeem(
+                authority,
+                ClockSample::now,
+                &used.grant,
+                &used.retry_nonce,
+                &used.introduction,
+                None,
+            );
+            assert!(paired.is_ok());
+        };
+        let both = tokio::join!(
+            redeem(&service.state, &used),
+            redeem(&service.state, &unused),
+            other
+        );
+        (both.0, both.1)
+    });
+    assert!(
+        result.is_ok(),
+        "the caller then finds the receipt: {result:?}"
+    );
+    assert!(matches!(still, Err(Problem::RateLimited)));
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
+}
+
+/// However a service ends, its owner starts the next one from the disk. Nobody stays locked
+/// out by that, and nobody who was removed gets in, although the disk could not be written.
+#[test]
+fn a_removed_device_stays_out_however_the_service_ends() {
+    let end_by = |service: &LocalService, way: &str| match way {
+        // A thread fails while it changes the pairings.
+        "pairings" => panic_holding(|| service.state.authority.lock().unwrap()),
+        // The service itself fails, for example its listener.
+        "service" => service.fail_soon(),
+        // Its owner stops it, for example because the clock was changed.
+        _ => {}
+    };
+    for way in ["pairings", "service", "owner"] {
+        let (fixture, removals) = (Fixture::new(), Arc::default());
+        let service = fixture.start_after(&removals).unwrap();
+        let (gone, stays) = (player(&service), player(&service));
+        let tokens = [&gone, &stays].map(|grant| pair(&service, grant));
+        settled(&service);
+        let blocker = fixture.path.join("controllers.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        let (found, save) = revoke(&service, &fixture, gone.id);
+        assert!(found && matches!(save, RevocationSave::NotSaved(Some(_))));
+        settled(&service);
+        end_by(&service, way);
+        if way == "pairings" {
+            assert_eq!(upgrade(&service, &tokens[1]), 503);
+        }
+        if way != "owner" {
+            wait_for("the end of the service", || service.is_terminated());
+        }
+        assert!(service.shutdown().is_err(), "{way}");
+        fs::remove_dir(&blocker).unwrap();
+        assert!(stores(&fixture, gone.id), "{way}: a test of nothing");
+
+        let service = fixture.start_after(&removals).unwrap();
+        assert_eq!(upgrade(&service, &tokens[0]), 401, "{way}");
+        assert_eq!(upgrade(&service, &tokens[1]), 101, "{way}");
+        assert!(!stores(&fixture, gone.id), "{way}");
+        service.shutdown().unwrap();
+    }
+}
+
+/// A request that panics ends the service too, with whatever it had locked.
+#[test]
+fn a_service_that_a_request_broke_starts_again_without_the_removed_device() {
+    let (fixture, removals) = (Fixture::new(), Arc::default());
+    let service = fixture.start_after(&removals).unwrap();
+    let (gone, stays) = (player(&service), player(&service));
+    let tokens = [&gone, &stays].map(|grant| pair(&service, grant));
+    settled(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let _ = revoke(&service, &fixture, gone.id);
+    settled(&service);
+    service
+        .state
+        .breaks
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(service.address).unwrap();
+    wait_for("the end of the service", || service.is_terminated());
+    assert!(service.shutdown().is_err());
+    fs::remove_dir(&blocker).unwrap();
+    let service = fixture.start_after(&removals).unwrap();
+    assert_eq!(upgrade(&service, &tokens[0]), 401);
+    assert_eq!(upgrade(&service, &tokens[1]), 101);
 }

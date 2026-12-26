@@ -17,6 +17,7 @@ const LONG: Duration = Duration::from_secs(20);
 /// Short pauses, and patience that no healthy start here uses up.
 const QUICK: Timing = Timing {
     claim: Duration::from_millis(300),
+    longer_look: Duration::ZERO,
     first_pause: Duration::from_millis(20),
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
@@ -2319,4 +2320,154 @@ fn the_log_names_a_user_only_in_the_form_that_an_id_has() {
     let line = |user| format!("setup_code_made: home_assistant, lost, user {user}");
     let expected = [known, "unknown", "unknown", "unknown", "unknown"].map(line);
     assert_eq!(home.said.lines(), expected);
+}
+
+/// What the page in Home Assistant can do for an owner who has no other way.
+#[test]
+fn a_device_can_be_removed_when_every_place_is_taken() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        assert_eq!(lan.devices().err(), Some(AccessTrouble::Starting));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, Permission::Setup).await;
+            for _ in 1..MAX_PAIRINGS {
+                paired_device(&home, &lan, Permission::Read).await;
+            }
+            assert_eq!(lan.access().unwrap_err(), AccessTrouble::Full);
+            let devices = || lan.devices().ok().unwrap();
+            assert_eq!(devices().len(), MAX_PAIRINGS);
+            assert!(devices().iter().all(|device| device.last_used.is_none()));
+            assert_eq!(asked(&home, &token).await, 200);
+            let first = devices().pop().unwrap();
+            assert!(first.last_used.is_some() && !first.removed);
+            assert_eq!((&*first.name, first.right), ("", Permission::Setup));
+
+            // The disk refuses: it has no access all the same, and stays in the list.
+            let obstacle = home.path("pairings/controllers.json.tmp");
+            fs::create_dir(&obstacle).unwrap();
+            let removal = lan.remove_device(first.id, "ab12").await;
+            assert_eq!(removal, Ok(AccessRemoval::NotSaved));
+            assert_eq!(asked(&home, &token).await, 401);
+            // The oldest one, so it stays the last: the list is in one order, newest first.
+            let shown = devices();
+            assert_eq!(shown.len(), MAX_PAIRINGS);
+            assert!(shown.last().is_some_and(|d| d.id == first.id && d.removed));
+            assert!(shown[..MAX_PAIRINGS - 1]
+                .iter()
+                .all(|device| !device.removed));
+            fs::remove_dir(&obstacle).unwrap();
+            for expected in [AccessRemoval::Saved, AccessRemoval::Gone] {
+                let removal = lan.remove_device(first.id, "ab12").await;
+                assert_eq!(removal, Ok(expected));
+            }
+            assert_eq!(devices().len(), MAX_PAIRINGS - 1);
+            assert_eq!(lan.access().unwrap().reason, AccessReason::Lost);
+        })
+        .await;
+    });
+    // Once, and without a name.
+    let said = home.said.lines();
+    let removals = said
+        .iter()
+        .filter(|line| line.starts_with("device_removed: "));
+    let removals: Vec<_> = removals.collect();
+    assert_eq!(removals.len(), 1);
+    assert!(removals[0].ends_with(", user ab12"), "{removals:?}");
+}
+
+/// The disk is full: a removal is not saved, then the service fails, and the next start can
+/// not save either. Nobody has to restart the player for that, which would forget who was
+/// removed.
+#[test]
+fn a_full_disk_at_a_new_start_locks_nobody_out_for_good() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let gone = paired_device(&home, &lan, Permission::Setup).await;
+            let stays = paired_device(&home, &lan, Permission::Read).await;
+            let full = home.path("pairings").join(crate::lan::FULL_DISK);
+            fs::write(&full, "").unwrap();
+            let id = lan.devices().ok().unwrap().pop().unwrap().id;
+            let removal = lan.remove_device(id, "ab12").await;
+            assert_eq!(removal, Ok(AccessRemoval::NotSaved));
+            service(&lan).fail_soon();
+            // The reason is shown meanwhile, and nobody gets in.
+            until_failed(&lan, SAVE_UNKNOWN).await;
+            assert!(turned_away(&home).await);
+            sleep(QUICK.longest_pause * 3).await;
+            fs::remove_file(&full).unwrap();
+            until_running(&lan).await;
+            assert_eq!(asked(&home, &gone).await, 401);
+            assert_eq!(asked(&home, &stays).await, 200);
+        })
+        .await;
+    });
+    assert_eq!(numbers_on_the_disk(&home), 1);
+}
+
+fn numbers_on_the_disk(home: &Home) -> usize {
+    home.stored().matches("\"number\":").count()
+}
+
+/// Nobody knows yet whether somebody is inside. Until the look has ended, no helper gets
+/// its orders, and the player has neither the key nor the pairings.
+#[test]
+fn the_start_waits_for_a_slow_look_and_opens_nothing_after_it_gave_up() {
+    static ENDS: AtomicBool = AtomicBool::new(false);
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    fn slowly(folder: identity::Unsettled) -> Result<Folder, identity::Error> {
+        while !ENDS.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        FOUND.store(true, Ordering::SeqCst);
+        folder.settle()
+    }
+    let slow = System {
+        settle: slowly,
+        ..FREE
+    };
+    let (home, other) = (Home::new(), Home::new());
+    let device = audio("plughw:0");
+    block_on(async {
+        // Slower than the two seconds of before, and in time.
+        let lan = home.player(&home.runtime.0, slow);
+        {
+            let mut claim = pin!(lan.claim(&device));
+            assert!(timeout(Duration::from_millis(2_500), &mut claim)
+                .await
+                .is_err());
+            assert!(lan.claimed().is_none());
+            ENDS.store(true, Ordering::SeqCst);
+            drop(claim.await);
+        }
+        assert_eq!(claim_failure(&lan), None);
+        drop(lan);
+
+        // It never ends in time. The music goes on without network control, and what the
+        // look finds later changes nothing.
+        ENDS.store(false, Ordering::SeqCst);
+        FOUND.store(false, Ordering::SeqCst);
+        let home = other;
+        let lan = Arc::new(home.player(&home.runtime.0, slow));
+        let begun = Instant::now();
+        let helpers = lan.claim(&device).await;
+        assert!(begun.elapsed() >= 2 * CHECK_LIMIT, "{:?}", begun.elapsed());
+        assert_eq!(claim_failure(&lan), Some(STATE_NOT_READY));
+        let left = Arc::downgrade(&helpers.lifelines);
+        with_running(&lan, async {
+            until_failed(&lan, STATE_NOT_READY).await;
+            ENDS.store(true, Ordering::SeqCst);
+            until("the end of the look", || left.strong_count() == 1).await;
+            assert!(FOUND.load(Ordering::SeqCst));
+            assert_eq!(claim_failure(&lan), Some(STATE_NOT_READY));
+            assert!(lan.folder().is_none());
+        })
+        .await;
+        assert!(!home.path("identity/key.der").exists(), "nothing was made");
+        assert!(!home.path("pairings/controllers.json").exists());
+    });
 }
