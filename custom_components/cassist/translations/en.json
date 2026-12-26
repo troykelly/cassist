@@ -233,6 +233,8 @@
           "not_confirmed": "Not connected. See Repairs",
           "update_needed": "Cassist versions do not match. Update both",
           "no_answer": "No answer. Check the player, then reload Cassist",
+          "limit_unknown": "No access. This Cassist does not know our limits",
+          "no_access_now": "This device has no access now",
           "failed_missing": "File is gone. Choose another",
           "failed_no_permission": "File may not be read. Change its permissions",
           "failed_not_playable": "Not a playable file. Choose another",

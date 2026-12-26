@@ -250,6 +250,8 @@ If Status says that the versions do not match, update both sides: the player on 
 
 If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reload**.
 
+If Status says "No access. This Cassist does not know our limits" or "This device has no access now", Cassist answers but does not let Home Assistant in at the moment. Your pairing is kept, so do not pair again. Home Assistant connects by itself soon after access is back. If it has never been connected with this pairing, select **Reload** as described above once access is back.
+
 ## Who can see your names and titles
 
 Everyone who uses this Home Assistant can see the names of your folders and files. For what plays, it shows the title, artist and album that the file itself names, or else the name of the file, and keeps them in its history. An older player shows only file names. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.

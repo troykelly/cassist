@@ -36,6 +36,21 @@ _REFUSALS = json.loads(
 UPGRADE_DENIAL = _REFUSALS["response"].encode("ascii")
 UPGRADE_RATE_LIMITED = _REFUSALS["rate_limited"].encode("ascii")
 UPGRADE_UNAVAILABLE = _REFUSALS["unavailable"].encode("ascii")
+_NO_ACCESS = json.loads(
+    (Path(__file__).parents[3] / "api/app-wire/no-access-now.example.json").read_text(encoding="utf-8"),
+)
+NO_ACCESS_LATER = _NO_ACCESS["later"].encode("ascii")  # with a word and a field that nobody knows yet
+
+
+def no_access(old: str = "", new: str = "") -> bytes:
+    """The contract's answer to a device without access for now, or one with another body."""
+    head, body = _NO_ACCESS["response"].split("\r\n\r\n")
+    changed = body.replace(old, new) if old else body
+    assert not old or changed != body
+    length = f"Content-Length: {len(body)}\r\n"
+    assert length in head + "\r\n"
+    head = (head + "\r\n").replace(length, f"Content-Length: {len(changed)}\r\n")
+    return (head + "\r\n" + changed).encode("ascii")
 
 
 def alternative_name(san):

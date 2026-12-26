@@ -42,6 +42,17 @@ class Unavailable(ClientError):
         self.retry_after = retry_after
 
 
+class NoAccessNow(Unavailable):
+    """The engine knows this device, but gives it no access for now. The credential stays good.
+
+    ``reason`` is an open word, for example ``limit_unknown``; empty if it cannot be read.
+    """
+
+    def __init__(self, retry_after: int | None = None, reason: str = "") -> None:
+        super().__init__(retry_after)
+        self.reason = reason
+
+
 class ProtocolFailure(ClientError):
     """The authenticated peer did not follow the negotiated protocol."""
 
@@ -540,6 +551,16 @@ async def _upgrade_refusal(reader, check, head, data, *, player=False):
                 raise ProtocolFailure
         elif isinstance(event, h11.EndOfMessage) and len(body) == size and not check.trailing_data[0]:
             problem = _json(body)
+            if (
+                head.status_code == 503 and isinstance(problem, dict)
+                and problem.get("type") == "/problems/no_access_now"
+                and type(problem.get("status")) is int and problem["status"] == 503
+            ):
+                # The type decides. A newer engine may add a word or a field, and
+                # that must not look like versions that do not match.
+                reason = problem.get("noAccess")
+                known = isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason)
+                raise NoAccessNow(retry_after, reason if known else "")
             if (
                 _fields(problem, {"type", "title", "status"})
                 and problem["type"] == kind and problem["title"] == title

@@ -28,7 +28,9 @@ from custom_components.cassist import (
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist.const import COMMANDS, DOMAIN
 from custom_components.cassist.runtime import Access
+from custom_components.cassist.sensor import status
 from custom_components.cassist.storage import PairingFile, Recovery, StorageFailed
+from custom_components.cassist.tests.loopback_fixture import NO_ACCESS_LATER, no_access
 from custom_components.cassist.tests.runtime_fixture import (
     DAY,
     NAME,
@@ -194,6 +196,50 @@ class RepairsTest(RuntimeCase):
         self.assertEqual(self.issues(), {"no_connection"})
         await self.unload(self.entry)
         self.assertEqual(self.issues(), set())
+
+    async def test_no_access_for_now_is_no_other_version_and_ends_by_itself(self):
+        await self.live()
+        for answer, shown in (
+            (no_access(), "limit_unknown"),
+            (NO_ACCESS_LATER, "no_access_now"),
+            (no_access("}", ',"more":1}'), "limit_unknown"),
+        ):
+            with self.subTest(answer=answer):
+                self.engine.upgrade = answer
+                await self.engine.drop()
+                await self.attempt_failed()
+                await self.try_after(60)
+                for _ in range(3):  # for days: no repair, and the pairing stays
+                    self.assertEqual((self.player.access, status(self.player)), (Access.WAITING, shown))
+                    self.assertEqual(self.issues(), set())
+                    self.assertGreaterEqual(self.player._timers["retry"].when - self.time.now, 60)
+                    await self.try_after(DAY)
+                self.assertFalse(self.reauth.called)
+                self.assertIsNotNone(await self.pairings.pairing(self.entry.data["pairing"]))
+                self.engine.upgrade = "accept"
+                self.time.advance(60)
+                await self.until(lambda: self.player.access is Access.LIVE)
+                self.assertNotEqual(status(self.player), shown)
+
+    async def test_a_silence_after_no_access_counts_from_its_own_beginning(self):
+        await self.silent()
+        await self.try_after(DAY)
+        self.assertEqual(self.issues(), {"no_connection"})
+        self.engine.upgrade = no_access()
+        await self.try_after(60)
+        self.assertEqual((self.issues(), status(self.player)), (set(), "limit_unknown"))
+        self.engine.upgrade = "503"
+        await self.try_after(60)
+        self.assertEqual((self.issues(), status(self.player)), (set(), "reconnecting"))
+        await self.try_after(DAY)
+        self.assertEqual(self.issues(), {"no_connection"})
+
+    async def test_no_access_for_now_proves_a_player_never_live(self):
+        flow = await self.not_confirmed(watched=False)
+        self.engine.upgrade = no_access()
+        self.assertIs((await flow.async_step_confirm({}))["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual((self.issues(), status(self.player)), (set(), "limit_unknown"))
+        self.assertNotIn("retry", self.player._timers)  # the contract allows no other try
 
     async def test_a_short_outage_writes_nothing(self):
         with patch.object(PairingFile, "set_flags", wraps=self.pairings.set_flags) as write:

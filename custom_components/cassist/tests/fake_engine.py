@@ -446,7 +446,9 @@ class FakeEngine:
             await reader.read(1)
             return
         refusal = None
-        if self.upgrade == "503":
+        if isinstance(self.upgrade, bytes):
+            refusal = self.upgrade
+        elif self.upgrade == "503":
             refusal = UPGRADE_UNAVAILABLE
         elif self.upgrade == "401" or token not in self._tokens:
             refusal = UPGRADE_DENIAL
