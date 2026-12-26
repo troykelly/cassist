@@ -702,12 +702,13 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - The engine keeps at least 256 answers for each client. If there are more, it drops the oldest
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
     `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
-    `stop` is taken even then, also one with a greater `ageMs`: stopped twice is better than not at
-    all. **A `stop` whose id the engine can no longer judge, because old ids had to go, is carried
-    out if its `ageMs` is 0 or missing, and it had no delay:** then it is a new press. Otherwise it
-    can be the repeat of an old one, and gets `outcome_unknown`, so that it cannot silence new
-    music. This is only for `stop`, never with another `engineInstance`. An `ask` for such an id
-    does nothing either, and gets `outcome_unknown`.
+    `stop` is taken even then, also a repeated one, as long as the engine is sure that it has not
+    run yet. If it then has no room for the id, the next repeat is one that it can no longer judge:
+    **A `stop` whose id the engine can no longer judge, because old ids had to go, is carried out if
+    its `ageMs` is 0 or missing, and it had no delay:** then it is a new press. Otherwise it can be
+    the repeat of an old one, and gets `outcome_unknown`, so that it cannot silence new music. This
+    is only for `stop`, never with another `engineInstance`. An `ask` for such an id does nothing
+    either, and gets `outcome_unknown`.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
