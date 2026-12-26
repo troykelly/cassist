@@ -192,7 +192,10 @@ def public_engines(entries):
     Give it every record in release/releases/ of the release's own commit, also that of a deleted release.
     The formats are the words of `--on-trial`: every store of the new engine, with 0 if that engine does not have it.
     """
-    lines = []
+    entries, lines = list(entries), []
+    sums = [value for entry in entries for value in entry["engines"].values()]
+    # At home the whole list would be refused, and nobody could go back.
+    require(len(sums) == len(set(sums)), "two releases have the same engine. Prepare the new one from another commit")
     for entry in sorted(entries, key=lambda entry: Version.parse(entry["version"])):
         gone = entry["formats"].keys() - STORES.keys()
         require(not gone, f"{entry['version']} has a store that this release does not know: {', '.join(sorted(gone))}")
@@ -394,6 +397,10 @@ def parse_old(data):
     object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format", "formats", "engines",
                          "never_below"),
                 "earlier release record", extra=True)
+    try:
+        Version.parse(record["version"]), Version.parse(record["never_below"])
+    except (TypeError, ValueError) as error:
+        raise Invalid("earlier release record: invalid version") from error
     # A step of root reads the list that is made from these.
     _formats(record["formats"], "earlier release record")
     object_keys(record["engines"], set(record["targets"]) & ENGINES.keys(), "earlier engines")

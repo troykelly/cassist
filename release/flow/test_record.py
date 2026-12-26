@@ -29,8 +29,7 @@ def example(files=None):
         "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
         "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
         "player_protocol": PROTOCOL, "pairing_format": 1, "formats": FORMATS, "never_below": VERSION,
-        "engines": {"engine-linux-amd64": records.sha256(b"synthetic amd64"),
-                    "engine-linux-arm64": records.sha256(b"synthetic arm64")},
+        "engines": records.engine_sums(files or complete_files(), VERSION, gate.ALWAYS),
         "hosted_tests": {job: {"commit": COMMIT, "runs": {
             suffix: {**row, "tests_run": 12, "tests_skipped": 0} for suffix, row in runs.items()}}
                          for job, runs in EXPECTED.items()}, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
@@ -136,14 +135,15 @@ class RecordTest(unittest.TestCase):
                 records.check_notes({**notes(), "never_below": {**good, **change}}, VERSION)
 
     def test_list_of_public_engines(self):
-        def entry(version, formats):
-            return {**example(), "version": version, "formats": formats}
-        amd64, arm64 = (example()["engines"][target] for target in sorted(records.ENGINES))
+        def entry(version, formats, digits="ab"):
+            return {**example(), "version": version, "formats": formats,
+                    "engines": {target: digit * 64 for target, digit in zip(sorted(records.ENGINES), digits)}}
+        amd64, arm64 = "a" * 64, "b" * 64
         self.assertEqual(records.public_engines([]), b"")
         # The order is by version, not by text, and a store that an old engine did not have is 0.
-        self.assertEqual(records.public_engines([entry("2026.12.24.10", FORMATS), entry("2026.12.24.9", {"pairings": 2})]).decode(),
-                         f"{amd64} amd64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
-                         f"{arm64} arm64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
+        self.assertEqual(records.public_engines([entry("2026.12.24.10", FORMATS), entry("2026.12.24.9", {"pairings": 2}, "cd")]).decode(),
+                         f"{'c' * 64} amd64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
+                         f"{'d' * 64} arm64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
                          f"{amd64} amd64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1\n"
                          f"{arm64} arm64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1\n")
         with self.assertRaisesRegex(Invalid, "a store that this release does not know: other"):

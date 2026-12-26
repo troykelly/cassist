@@ -119,15 +119,24 @@ def read_format(git, commit, name):
     return records.store_format(name, source.decode())
 
 
-def check_never_below(git, version, lowest, public):
-    """A release that was deleted, or approved and never published, holds its limit too."""
-    records.check_never_below(version, lowest, public)
-    for path in git.text("ls-tree", "-r", "--name-only", git.main(), "--", "release/releases/").splitlines():
+def approved_before(git, version):
+    """Every older record on main, also of a release that was deleted, or approved and never published."""
+    paths = git.text("ls-tree", "-r", "--name-only", git.main(), "--", "release/releases/").splitlines()
+    entries = []
+    for path in paths:
         if path.endswith(".json"):
-            entry = records.parse_old(git.file(git.main(), path))
-            require(Version.parse(entry["version"]) >= version
-                    or Version.parse(entry["never_below"]) <= Version.parse(lowest),
-                    f"never_below: lower than in the record of {entry['version']}")
+            try:
+                entries.append(records.parse_old(git.file(git.main(), path)))
+            except Invalid as error:
+                raise Invalid(f"{path}: {error}") from error
+    return [entry for entry in entries if Version.parse(entry["version"]) < version]
+
+
+def check_never_below(git, version, lowest, public):
+    records.check_never_below(version, lowest, public)
+    for entry in approved_before(git, version):
+        require(Version.parse(entry["never_below"]) <= Version.parse(lowest),
+                f"never_below: lower than in the record of {entry['version']}")
 
 
 def check_list(git, commit, on_main):
@@ -180,6 +189,8 @@ def make_record(state, git, version, commit, files, run, jobs, blockers):
         "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
+    if None not in entry["formats"].values():  # The next release must be able to list it.
+        blockers.attempt(records.public_engines, [*approved_before(git, version), entry])
     if not blockers:  # Otherwise it only repeats what is known.
         blockers.attempt(records.parse, records.encode(entry))
         blockers.attempt(records.check_texts, entry)

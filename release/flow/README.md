@@ -130,7 +130,7 @@ fails. The release provides what that needs:
   `release/releases/` of the release's own commit, previews and deleted releases too. One line for each:
   `<SHA-256> <processor> <version> pairings=4,web=1,router=1,book-places=1`. `0` means that this
   engine does not have the store. A release is refused if a public release is missing in its own commit,
-  or stands there with another engine or format. **No package has the list yet.**
+  or stands there with another engine or format, or if two releases have the same engine. **No package has the list yet.**
 
 ## Three test jobs
 

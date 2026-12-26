@@ -70,9 +70,10 @@ def hosted(commit):
         **{f"tests_skipped{suffix}": "0" for suffix in runs}}} for job, runs in EXPECTED.items()}}
 
 
-def engine(version, commit, target, *, network_control=True, installer=b"synthetic installer", change=None, extra=None):
+def engine(version, commit, target, *, network_control=True, installer=b"synthetic installer", change=None, extra=None,
+           body=None):
     arch, rust = records.ENGINES[target]
-    folder, files = f"cassist-engine-{version}-linux-{arch}", {"cassist-engine": b"synthetic " + arch.encode()}
+    folder, files = f"cassist-engine-{version}-linux-{arch}", {"cassist-engine": (body or f"synthetic {commit}").encode() + arch.encode()}
     if installer is not None:
         files["install"] = installer
     about = {"schema": 1, "version": version, "commit": commit, "target": rust,
@@ -112,6 +113,7 @@ def with_build(jobs, version, files):
 
 def built(version, commit, **options):
     names = records.file_names(version, gate.ALWAYS)
+    # Like the real one, the made-up engine is another for each commit.
     files = {names[target]: engine(version, commit, target, **options) for target in records.ENGINES}
     return {**files, records.INTEGRATION: package(version)}
 
@@ -912,6 +914,18 @@ class LaterReleaseTest(FlowCase):
         with self.assertRaisesRegex(Invalid, "lower than in the record of 2026.12.24.1"):
             self.prepare("2026.12.24.2")
 
+    def test_two_releases_never_have_the_same_engine(self):
+        """A checksum that stands twice on the list takes the way back from everybody."""
+        with self.assertRaisesRegex(Invalid, "two releases have the same engine"):
+            self.prepare("2026.12.24.1", body=f"synthetic {self.old}")
+        gone = next(iter(self.api.releases))  # Also if the older one was deleted.
+        del self.api.releases[gone], self.api.tags[VERSION]
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1", "2026.12.24.1"))})
+        self.api.green(self.source)
+        with self.assertRaisesRegex(Invalid, "two releases have the same engine"):
+            self.prepare("2026.12.24.1", body=f"synthetic {self.old}")
+        self.prepare("2026.12.24.1")
+
     def test_a_record_that_was_corrected_after_the_preparation(self):
         entry, _, _ = self.prepare("2026.12.24.1")
         run.check_past(self.api, self.git, entry)
@@ -934,6 +948,15 @@ class LaterReleaseTest(FlowCase):
             self.source = self.commit({path: json.dumps({**good, **change})})
             self.api.green(self.source)
             with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
+                self.prepare("2026.12.24.1")
+
+    def test_a_bad_record_is_named_also_if_it_was_never_published(self):
+        path = "release/releases/2026.12.23.1.json"
+        for change, reason in (({"never_below": "x"}, "invalid version"), ({"version": 1}, "invalid version"),
+                               ({"engines": {}}, "earlier engines: missing")):
+            self.source = self.commit({path: json.dumps({**self.first, "version": "2026.12.23.1", **change})})
+            self.api.green(self.source)
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, f"^{re.escape(path)}: .*{reason}"):
                 self.prepare("2026.12.24.1")
 
     def test_target_of_an_earlier_release_is_missing_at_publication(self):
