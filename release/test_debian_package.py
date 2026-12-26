@@ -207,6 +207,31 @@ class FileTests(unittest.TestCase):
                 if name == "a foreign file":
                     self.assertNotIn(f"{state}/engine/identity/key.der", left)
 
+    @unittest.skipIf(subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                                    capture_output=True).returncode, "needs a mount namespace")
+    def test_no_secret_is_called_deleted_while_it_is_there(self):
+        state = "./var/lib/cassist/state"
+        for folder, names in FILES.items():
+            for name in names if folder.startswith(state[2:]) else ():
+                with self.subTest(name):  # A link stays, whatever its name.
+                    path = f"./{folder}/{name}"
+                    said, left = self.remove(f"echo x >secret; rm {path}; ln -s $PWD/secret {path}")
+                    self.assertIn(path, left)
+                    self.assertIn("paired devices or key are still there.", said)
+                    self.assertNotIn("are deleted", said)
+
+    @unittest.skipIf(subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                                    capture_output=True).returncode, "needs a mount namespace")
+    def test_a_key_on_a_disk_that_is_away_is_named(self):
+        state = "./var/lib/cassist/state"
+        for prepare in (f"rm -r {state}", f"rm -r {state}/engine {state}/may-make-key",
+                        f"rm -r {state}/engine/* {state}/may-make-key"):
+            with self.subTest(prepare):
+                self.assertEqual(self.remove(prepare), (
+                    "The folder with the key was not there. If it is on another disk, it is still on that disk.\n", []))
+        # It never ran, so there is no key.
+        self.assertEqual(self.remove(f"rm -r {state}/engine/*"), ("", []))
+
     def test_every_file_that_the_engine_makes_is_known(self):
         """Each constant of the engine that names one must be in FILES, in its folder. So a new one is noticed."""
         engine = SOURCE.parents[1] / "engine/src"

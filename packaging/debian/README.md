@@ -7,6 +7,8 @@ of these are true:**
 - The engine starts without a music folder and an output. Today it cannot, and the package names none.
 - The engine refuses whoever is not at home. The port is open on all addresses.
 - The music source service has an account of its own.
+- The engine knows every word that the command `cassist` names, also `pair --browser --setup`, and it
+  has no `backup` and no `restore` of its own any more. Today only the command refuses these two.
 - The trial on a real Debian 13 has passed with the real engine. With a stand-in it shows only units, mounts,
   modes, accounts and removal, not that the engine works with these limits.
 
