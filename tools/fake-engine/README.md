@@ -29,7 +29,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 
 | Path | Body | What happens |
 | --- | --- | --- |
-| `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync`, `syncInSeconds`, `exactSync` and `volumeUnread`; for an input, `sending`; for a player with a track, `"starting": ["out-kitchen"]` with or without `startsInMs`, and `[]` when it is heard. |
+| `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync`, `syncInSeconds`, `exactSync`, `volumeUnread` and `stillHeard` (`{"ms": 4000}` or `null`; the fake does not end it by itself); for an input, `sending`; for a player with a track, `"starting": ["out-kitchen"]` with or without `startsInMs`, and `[]` when it is heard. |
 | `/fake/search` | `{"slow": 3}` | The server answers a search after so many seconds, so the first answer has `searching`. With `"many": true`, both sources have more than 20 for "synthetic". |
 | `/fake/sleep` | `{"works": false}` | An engine without a sleep timer: `sleep` is in no `can`. |
 | `/fake/found` | `{"works": true}` | Speakers and other devices are found in the network: `offers` has them, and `offersWaiting` is true. `look` finds one more after 3 seconds. `false`: nothing is found. With `"moved": true`, one of them has another address, and so another `offer`. |

@@ -1194,6 +1194,77 @@ class Lines(Rules):
         for operation in lines_of_setup():
             self.assertEqual(self.ask(operation, {})['code'], 'forbidden', operation)
 
+    def begins(self, **more):
+        id = self.add(startOn='out-kitchen', **more)['id']
+        self.engine.pretend(id, sending=True)
+        return id
+
+    def again(self, id, away=1):
+        self.engine.pretend(id, sending=False)
+        self.now += away
+        self.engine.pretend(id, sending=True)
+        return self.heard('out-kitchen')
+
+    def paused(self, id):
+        return self.state()['inputs'][id]['pausedByStop']
+
+    def test_a_line_that_begins_by_itself(self):
+        id = self.begins()
+        self.assertEqual(self.heard('out-kitchen'), [id])
+        other = self.begins(name='Another', settings={'sender': '192.0.2.77'})
+        self.assertEqual((self.heard('out-kitchen'), self.paused(other)), ([id], None))  # It never interrupts.
+
+    def test_stop_keeps_a_line_silent(self):
+        id = self.begins()
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual((self.heard('out-kitchen'), self.paused(id)), ([], ['out-kitchen']))
+        self.assertEqual(self.again(id), [])
+        self.apply(play())
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.apply({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': []})
+        self.assertEqual((self.again(id, 599), self.paused(id)), ([], ['out-kitchen']))  # What played meanwhile does not end it.
+        self.assertEqual((self.again(id, 400), self.again(id, 400)), ([], []))  # Without a break.
+        self.assertEqual((self.again(id, 600), self.paused(id)), ([id], None))
+
+    def test_who_ends_that(self):
+        for way in ({'kind': 'route', 'from': '@', 'to': 'out-kitchen'}, {'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['@']}, {'startOn': 'out-kitchen'}, {'enabled': True}):
+            self.setUp()
+            id = self.begins()
+            self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+            self.apply({'kind': 'route', 'from': id, 'to': 'out-garden'})
+            self.assertEqual(self.paused(id), ['out-kitchen'], 'another room')
+            if 'kind' in way:
+                self.apply(json.loads(json.dumps(way).replace('"@"', f'"{id}"')))
+            else:
+                self.ask('change_line', {'id': id, 'revision': self.lines()[id]['revision'], **way})
+            self.assertIsNone(self.paused(id), way)
+
+    def test_a_restart_does_not_end_it_and_a_silent_line_is_not_touched(self):
+        id = self.begins()
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.engine.pretend(id, sending=False)
+        self.now += 500
+        self.engine.restart()
+        self.now += 500
+        self.assertEqual(self.paused(id), ['out-kitchen'])
+        self.now += 100
+        self.assertIsNone(self.paused(id))
+        self.engine.pretend(id, sending=True)
+        self.engine.pretend(id, sending=False)
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})  # The doorbell was silent then.
+        self.assertIsNone(self.paused(id))
+        self.assertEqual(self.again(id), [id])
+
+    def test_what_is_still_heard(self):
+        self.engine.pretend('out-kitchen', stillHeard={'ms': 4000})
+        self.assertEqual(self.state()['outputs']['out-kitchen']['stillHeard'], {'ms': 4000})
+        self.engine.pretend('out-kitchen', stillHeard={})
+        self.assertEqual(self.state()['outputs']['out-kitchen']['stillHeard'], {'ms': None})
+        self.engine.pretend('out-kitchen', stillHeard=None)
+        self.assertIsNone(self.state()['outputs']['out-kitchen']['stillHeard'])
+        with self.assertRaises(TypeError):
+            self.engine.pretend('out-kitchen', stillHeard='soon')
+
     def test_a_start_that_waits_for_a_room(self):
         self.apply(play())
         begin = lambda: self.engine.pretend('in-1', starting=['out-kitchen'])

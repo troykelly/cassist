@@ -39,6 +39,7 @@ QUIET = {'pause', 'stop', 'cancel_preparing', 'unroute', 'remove'}
 PAGE, PAGE_SECONDS = 48 * 1024, 30
 SNAPSHOTS = 50  # So far back, only changed fields are sent.
 WAIT_SECONDS = 12 * 3600  # So long the address of a stream waits for a speaker that is missing.
+AWAY_SECONDS = 600  # So long a sender is away before its next start is a new event.
 GRACE_SECONDS = 10  # So long a lost speaker pauses nothing.
 DIGITS = '0123456789abcdefghijklmnopqrstuvwxyz'
 RIGHTS = ('view', 'control', 'setup')
@@ -181,12 +182,12 @@ class Engine(lines.Setup, listing.Listing):
     def _output_of(id, name, kind, volume, there):
         return {'id': id, 'name': name, 'kind': kind, 'media': ['audio'], 'channels': 2, 'available': there,
                 'connection': 'idle', 'reason': None if there else 'unreachable', 'listeners': None, 'members': None, 'volume': volume, 'volumeUnread': False,
-                'can': ['volume'] if kind == 'cast_device' else [], 'delayMs': None, 'sync': None, 'syncInSeconds': None, 'exactSync': None, 'correctionMs': 0,
+                'can': ['volume'] if kind == 'cast_device' else [], 'delayMs': None, 'sync': None, 'syncInSeconds': None, 'exactSync': None, 'stillHeard': None, 'correctionMs': 0,
                 'correctionRange': None, 'health': UNKNOWN, 'revision': 'r0'}
 
     def _input(self, id, name, kind, **more):
         return {'id': id, 'name': name, 'kind': kind, 'media': ['audio'], 'channels': 2, 'created': False, 'createdBy': None, 'removable': False,
-                'temporary': False, 'state': 'stopped', 'reason': None, 'forMs': None, 'waitsFor': None, 'startsInMs': None, 'can': [], 'whenUnheard': None, 'lead': None, 'health': UNKNOWN,
+                'temporary': False, 'state': 'stopped', 'reason': None, 'forMs': None, 'waitsFor': None, 'startsInMs': None, 'can': [], 'whenUnheard': None, 'pausedByStop': None, 'lead': None, 'health': UNKNOWN,
                 'duck': None, 'player': None, **more}
 
     def _new(self, prefix):
@@ -240,6 +241,9 @@ class Engine(lines.Setup, listing.Listing):
         with self.lock:
             self.tick_setup()
             new, ended = copy.deepcopy(self.data), []
+            for one in new['inputs'].values():
+                if one['pausedByStop'] and one.get('_away') is not None and self.clock() - one['_away'] >= AWAY_SECONDS:
+                    one['pausedByStop'] = None  # Whoever comes after so long is a new event.
             for one in new['inputs'].values():
                 if self._sleeping(one) and one['temporary']:
                     ended.append(one['id'])
@@ -827,8 +831,9 @@ class Engine(lines.Setup, listing.Listing):
     # For tests: what a real home does by itself
 
     def pretend(self, id, **change):
-        """An output: other_app=True, available=False, volume=30, sync='joining', syncInSeconds=4, exactSync='cannot', volumeUnread=True. An input: sending=False. A player: starting=['out-kitchen'], or [] for playing."""
+        """An output: other_app=True, available=False, volume=30, sync='joining', syncInSeconds=4, exactSync='cannot', volumeUnread=True, stillHeard={'ms': 4000}. An input: sending=False. A player: starting=['out-kitchen'], or [] for playing."""
         with self.lock:
+            self.tick()
             new = copy.deepcopy(self.data)
             if id in new['outputs']:
                 out = new['outputs'][id]
@@ -842,6 +847,10 @@ class Engine(lines.Setup, listing.Listing):
                     if key in change and type(change[key]) not in ((str, type(None)) if key in ('sync', 'exactSync') else (bool,) if key == 'volumeUnread' else (int, type(None))):
                         raise TypeError(key)
                     out[key] = change.get(key, out[key])
+                if 'stillHeard' in change:
+                    if schema.problem({'anyOf': [{'$ref': '#/defs/stillHeard'}, {'type': 'null'}]}, change['stillHeard'], API['defs']):
+                        raise TypeError('stillHeard')
+                    out['stillHeard'] = change['stillHeard'] and {'ms': None, **change['stillHeard']}
                 if 'volume' in change:
                     out.pop('_keep', None)  # Somebody turned the speaker itself.
             else:
@@ -851,9 +860,24 @@ class Engine(lines.Setup, listing.Listing):
                         raise TypeError('starting')
                     self.starting(one, change['starting'], change.get('startsInMs'))
                 else:
+                    begins = change['sending'] and one['state'] != 'playing'
+                    one['_away'] = None if change['sending'] else one.get('_away') or self.clock()
                     one['state'], one['reason'], one['forMs'] = ('playing', None, None) if change['sending'] else ('waiting', 'input_lost', 0)
+                    if begins:
+                        self.by_itself(new, one)
             self._settle(new)
             self._commit(new, self.data)
+
+    def by_itself(self, new, one):
+        """A line whose sender begins, with `startOn`. It never interrupts, and not where somebody pressed Stop."""
+        line = self.lines.get(one['id'])
+        if not line or not line['enabled'] or not line['startOn']:
+            return
+        batch = Batch(self, new, {}, '', '')
+        rooms = new['groups'][line['startOn']]['outputs'] if line['startOn'] in new['groups'] else [line['startOn']]
+        for id in rooms:
+            if id in new['outputs'] and id not in (one['pausedByStop'] or []) and not batch.lasting(id):
+                batch.connect(one, new['outputs'][id], wished=False)
 
     def starting(self, one, waits, after=None):
         """Accepted, and not heard yet. Without anything to wait for, it plays."""
@@ -881,6 +905,9 @@ class Engine(lines.Setup, listing.Listing):
                     route['_fade']['ms'] = 0  # A fade that ran is at its end.
             self._settle(new)
             self._commit(new, self.data)
+            for one in self.data['inputs'].values():
+                if one.get('_away') is not None:
+                    one['_away'] = self.clock()  # The time begins anew.
             self.instance = secrets.token_urlsafe(16)  # 128 random bits, as in api/app-wire.
             self.snapshots, self.gone_at, self.start = {self.count: self.data}, {}, self.count
             self.requests.clear()
@@ -947,7 +974,9 @@ class Batch(listing.Changes):
         if mode == 'replace':
             self.end(others)
 
-    def connect(self, source, to, **settings):
+    def connect(self, source, to, wished=True, **settings):
+        if wished and source.get('pausedByStop') and to['id'] in source['pausedByStop']:
+            source['pausedByStop'] = [one for one in source['pausedByStop'] if one != to['id']] or None  # Somebody wants it there again.
         channels = (source['channels'], to['channels'])
         if None not in channels and channels[0] > channels[1] and channels[0] != 1:
             raise Refused('format_unsupported', 'to', to['id'])
@@ -1253,6 +1282,8 @@ class Batch(listing.Changes):
                         route['gain'] = max(one for one in (fade['from'], fade['to'], -900) if one is not None)
                 elif stop:
                     self.touch(route)
+                    if direct and not direct['player']:
+                        self.hush(direct, to)
                     self.end([route])
                     if to in whole:
                         warnings.append('whole_group')
@@ -1271,6 +1302,13 @@ class Batch(listing.Changes):
         if any(one['members'] == 'unknown' and id not in rooms and any(self.engine._sounds(self.data, route) for route in self.to(id)) for id, one in self.data['outputs'].items()):
             warnings.insert(0, 'may_still_play')
         return None, {'code': warnings[0], 'message': API['warnings'][warnings[0]]} if warnings else None
+
+    def hush(self, one, room):
+        """A line that begins here by itself stays silent, until somebody wants it here again."""
+        begins = self.engine.lines.get(one['id'], {}).get('startOn')
+        rooms = self.data['groups'][begins]['outputs'] if begins in self.data['groups'] else [begins]
+        if one['state'] == 'playing' and room in rooms and room not in (one['pausedByStop'] or []):
+            one['pausedByStop'] = [*(one['pausedByStop'] or []), room]
 
     def ends_in_a_room(self, id):
         return any(route['to'] in self.data['outputs'] or self.ends_in_a_room(route['to']) for route in self.data['routes'].values() if route['from'] == id)

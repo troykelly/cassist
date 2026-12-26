@@ -317,6 +317,8 @@ class Setup:
         before, new = self.show_line(id), copy.deepcopy(self.data)
         line.update(settings=settings, turn=line['turn'] + sent, secrets=secret, startOn=body.get('startOn', line['startOn']))
         new['inputs' if line['direction'] == 'input' else 'outputs'][id]['name'] = body.get('name', before['name'])
+        if line['direction'] == 'input' and ('startOn' in body or body.get('enabled')):
+            new['inputs'][id]['pausedByStop'] = None
         self.switch(new, id, on)
         if opens and line['direction'] == 'input' and on:
             new['inputs'][id].update(state='waiting', reason='no_sender')
