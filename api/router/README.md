@@ -938,8 +938,9 @@ codes under `errors` in operations.json. `change` is the place in the list, from
 something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
 `current` has the routes to it and its revision now, or in section 13 the whole line. `fields` is
-explained there. `retryAfterMs` has a number for `rate_limited` and `unavailable`, and is left out
-for all others. Our apps show their own words for a `code` that they know.
+explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable`, `no_access_now` and
+`clock_changed`, and is left out for all others. Our apps show their own words for a `code` that
+they know.
 
 ## 8. One source for all clients
 
@@ -1301,6 +1302,13 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
   always given, and ends the one of a device, so that a stolen device cannot block the owner.
+- **While the engine doubts the clock of its computer, it makes no code:** 503 `clock_changed`, with
+  the time left in `retryAfterMs`, at most 10 minutes. A page says "Cassist is checking the
+  computer's clock. This takes up to ten minutes." and counts down. The time can grow again if the
+  clock moves once more. So at the end the page asks once more, as long as somebody looks, and never
+  takes a code for granted. An ordinary start never gives this answer. A code that was made before
+  the doubt is not used up by it: pairing answers 503 `unavailable` meanwhile, and the code still
+  ends after its 5 minutes.
 - The code is in this one answer only, with `Cache-Control: no-store`, never in the `log`. A lost
   answer is not repeated: make another. A page shows the long code only after a click, as text and
   as a QR code that holds just this text, and takes it away when it was used, cancelled or has

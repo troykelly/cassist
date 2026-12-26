@@ -2536,6 +2536,7 @@
     "deadline_exceeded",
     "cancelled",
     "unsupported_operation",
+    "clock_changed",
     "code_waiting",
     "no_private_address",
     "too_large"
@@ -6128,6 +6129,11 @@
    "status": 409,
    "message": "The list is full. Nothing was added.",
    "next": "Take something out first, or add less."
+  },
+  "clock_changed": {
+   "status": 503,
+   "message": "Cassist is checking the computer's clock. This takes up to ten minutes.",
+   "next": "Wait for retryAfterMs, then ask again. It can grow in the meantime."
   },
   "no_access_now": {
    "status": 503,
