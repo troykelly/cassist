@@ -253,9 +253,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     without `ifLate`, or with `adjust`, the old sound goes on, and the fade begins when the new one
     is in sync. If that never happens, because an address fails or a sender is missing, the old
     sound stays, and the route of `in` shows the reason. A client shows that, and does not wait for
-    an end. What else plays there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
-    and `mute: true` ends silent, and that gain counts when it is heard again. A player that comes
-    in starts only if the list says so (`transport`).
+    an end. The one exception is a drive that is lost during the fade (section 5). What else plays
+    there stays, so a crossfade is never `output_busy`. A `fade` with `gain` and `mute: true` ends
+    silent, and that gain counts when it is heard again. A player that comes in starts only if the
+    list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
 - **Several clients:** `expect: {ID: REVISION}` for the inputs, outputs, buses and groups that a
@@ -316,9 +317,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 ## 3. Transport, volume, news
 
 - `transport`: an `input` and an `action`: `play` (with `source`, or without it: the same as
-  `resume`), `pause`, `resume`, `next`, `previous`, `stop`, `seek`, `repeat`, `shuffle`,
-  `cancel_preparing`. A live input cannot be stopped or paused; Stop in one room ends its route to
-  that room.
+  `resume`, but see section 5 for a song that cannot be read), `pause`, `resume`, `next`,
+  `previous`, `stop`, `seek`, `repeat`, `shuffle`, `cancel_preparing`. A live input cannot be
+  stopped or paused; Stop in one room ends its route to that room.
   - **`pause` and `stop` by room:** they take `output` (an output or a group) in place of `input`,
     for an automation or a remote that means a room. The engine works out what is there and carries
     it out in one step, after the commands that it accepted before. So a request never reaches a
@@ -719,8 +720,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     run yet. **If it has no room for the id of such a `stop`,** then for the next 10 minutes it can
     no longer judge any `stop` of this client whose id it does not know, also once there is room
     again. For that one, "the id stays" does not hold. **A `stop` whose id the engine can no longer
-    judge, because old ids had to go, is carried out if its `ageMs` is 0 or missing, and it had no
-    delay:** then it is a new press. Otherwise it can be the repeat of an old one, and gets
+    judge, because old ids had to go, is carried out if its `ageMs` is less than 100 or missing, and
+    it had no delay:** then it is a new press, since a client asks or repeats only after a second or
+    more. Otherwise it can be the repeat of an old one, and gets
     `outcome_unknown`, so that it cannot silence new music. This is only for `stop`, never with
     another `engineInstance`. An `ask` for such an id does nothing either, and gets
     `outcome_unknown`.
@@ -742,18 +744,20 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   or lower level. Four limits are known. Over two connections whose clients send `sentMs`, a Play
   that was sent normally up to 2 seconds before a Stop, and arrives after it, can still begin; the
   longer its connection was silent, the more, for example up to 8 seconds after four hours (section
-  9). To that come the up to 99 milliseconds that the client itself may need before it sends. Another
-  Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has
-  no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
-  arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
-  volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut,
-  what was not saved yet can be lost. After a power cut live sound can then come back by itself, at
-  the level that was last saved. After a crash too, if the note in memory failed; otherwise it stays
-  silent (section 5) until somebody turns it on, and then has that level. A `mute: false` from
-  before a `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply`
-  does the same when the list takes effect. **A `stop` is carried out at once, also if the disk is
-  slow.** Its answer waits at most 2 seconds until that is saved; after that it is a success with
-  the warning `not_saved_yet`. **If the engine could not note in memory either that something is not
+  9). To that come the up to 99 milliseconds that the client itself may need before it sends.
+  Another Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has no
+  stream at that moment, says nothing about its delay: if it was stuck, it counts from its arrival,
+  also after somebody's Stop. And an absolute volume from a client that does not know the volume of
+  now can raise it. The fourth is no mistake of a client: after a crash or a power cut, what was not
+  saved yet can be lost. After a power cut live sound can then come back by itself, at the level
+  that was last saved. After a crash too, if the note in memory failed; otherwise it stays silent
+  (section 5) until somebody turns it on, and then has that level. A `mute: false` from before a
+  `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the
+  same when the list takes effect. **A `stop` is carried out at once, also if the disk is slow.**
+  Its answer waits at most 2 seconds until that is saved; after that it is a success with the
+  warning `not_saved_yet`. If nothing could sound by itself after a restart, a `stop` has no
+  such warning, also if it is not saved yet: the route can then be back, silent, with the level that
+  was last saved. **If the engine could not note in memory either that something is not
   saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
   `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
   `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
@@ -885,6 +889,87 @@ longer *lead*). The design:
   - This holds only for a route that was heard, and until the sound ends, somebody stops, pauses or
     changes it, or the engine restarts. If another app takes the device meanwhile, the route waits
     with `other_app`, and does not come back by itself.
+- **When the music itself cannot be read,** the player never takes that for the end of a song. It is
+  `paused` with a `reason`, keeps its list and its song, and stands at the place that was last
+  **heard**. It does not run on through the album, and **nothing starts by itself when the drive is
+  back:** somebody presses Play.
+  - **This stop works like the Pause of a person** in everything that this section does not say
+    otherwise: a copy or a search that would start by itself is `held`, a list only takes `end` and
+    `next` by itself, `playHere` finds the player not idle, a song that was already fetched does not
+    begin, and a speaker that comes back within its 10 seconds starts nothing. In a crossfade, `in`
+    has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone. If
+    both come from the same drive, both end so, a moment apart. Said openly: a drive in the network
+    that just does not answer is noticed only after about 15 seconds. If the crossfade is over
+    before that, it has ended as usual: `out` is gone, `in` is paused, and neither side is heard.
+    `stop` is no `changed: false` here: the player is `stopped`, the `reason` goes, and the list
+    stays.
+  - **The drive, or the way to it, is lost:** the player stops when the sound that was read already
+    is over. If a drive in the network just does not answer, that can take about 15 seconds of
+    silence more. `resume` is in `can`. If it is still lost then, `resume` is refused with the same
+    word; otherwise it goes on at that place.
+  - **Which word:** *the folder* here is the music folder that somebody added, not one inside it.
+    **It is looked at first, before the song.** It cannot be found, or is empty and was not before,
+    or the drive answers with an error when it is read, as after a stick was pulled out:
+    `library_gone`. So it is too if the song's own folder inside it is empty and was not before,
+    since another drive can be connected there. It is there, but another one than before, and the
+    song is not in it: `library_changed`. The drive does not answer in time, as one in the network
+    without its cable: `library_io`. The way to the folder has a link in it now: `path_refused`.
+    Cassist may not open it: `permission_denied`.
+  - **Only one file is bad, missing or not allowed,** and the folder is well and the same as before:
+    it is skipped, as always, and `skipped` names it with `file_damaged`, `file_missing` or
+    `permission_denied`. If reading an open file fails, the engine reads it once more at another
+    place. If that works, only this file is bad; if not, the drive is lost. `file_damaged` is a file
+    that ends too early, cannot be decoded, has such a bad spot, or is no ordinary file any more,
+    also a link in its place. **The third in a row stops the player,** with the word of that one; it
+    stays the present song and is not in `skipped`. The same if the list ends before the third, and
+    no song reached its real end since the first of them: also a list of one song. With `repeat`
+    too, the list does not go round. This goes before `failed`, with which such a list ends in
+    section 11.
+  - The row counts songs in the order of playing, each once for the player, however many rooms hear
+    it, and not one that was only fetched early; a part of a book is a song here. A song that was
+    heard to its real end begins it anew, and so does every `play`, `next`, `previous` or `resume`
+    of a person. It is not the `count` in `skipped`.
+  - **A song that was playing and is opened again,** after a long pause or when a drive has come
+    back, is never skipped: if it is missing, the player stays there with `file_missing`. If it is
+    another file now: `file_changed`. **No kept place counts for another file,** also not after a
+    `stop`, or when somebody chooses the book anew: it begins at the start of that file, and the
+    kept place stays until 5 seconds of it were heard. Cassist knows a file again by a mark that it
+    kept with the place. If it could keep no new one, an older mark counts, with its own place. Only
+    without any mark it begins from the start in the same way.
+  - For `file_damaged`, `file_changed` and `file_missing`, `resume` is not in `can`, since trying
+    again does not help; it is refused with the same word. `play` without a `source` tries this
+    song, or this part of a book, from its start: only here is it not the same as `resume`. If that
+    fails too, the player stays there. Otherwise a person chooses something else.
+  - **`next` after such a stop plays the next song,** whatever the reason is, since a person pressed
+    it: here it does not only choose it. It is in `can` if there is a next one. The song that is
+    left by it does not come into `skipped`.
+  - **Two reasons at once:** this one goes before `no_output`, since no room can help. It stays
+    until the music can be read or something else is played; then `no_output` shows, if it still
+    holds. A `resume` is refused for the music first, and for the rooms after that.
+  - **Somebody paused, and the drive goes only then:** the player has let go of the file after 5
+    minutes, and nobody looks. It has no `reason` until somebody presses Play; that is refused with
+    the word, and from then on the word is the `reason` too, for every client. `forMs` counts from
+    when the player got this state with this `reason`. A refused `resume` changes `reason` and `can`
+    in the same way if it finds something else than before, such as a changed file.
+  - **Something new that somebody chooses** is looked at before the old sound ends: if its drive is
+    lost, `play` and `playHere` are refused with the word, and what plays goes on. What Cassist can
+    never play is `not_playable`, and so is every refusal of a source that section 11 takes from the
+    older text and that has no code here, such as `unsupported_type`, `nothing_playable` or
+    `unsupported_kernel`. That too leaves alone what plays.
+  - **What nobody can notice,** said openly: a cut-off raw AAC, an MP3 that states no length, and an
+    M4A that was cut off and can still be decoded. They end like a whole song.
+
+    | `reason` | A client says | `resume` in `can` |
+    | --- | --- | --- |
+    | `library_gone` | "The drive or folder with the music is gone. Connect it, then press Play." | yes |
+    | `library_changed` | "This song is not on the drive that is connected now." | yes |
+    | `library_io` | "The drive does not answer." | yes |
+    | `path_refused` | "Cassist cannot open the music folder any more. Choose it again in the settings." | yes |
+    | `permission_denied` | "Cassist may not read this music. The rights of the folder or the file have to be changed on the computer Cassist runs on." | yes |
+    | `file_damaged` | "This file is damaged." | no |
+    | `file_changed` | "This file has changed. Play it again from the start." | no |
+    | `file_missing` | "This file is gone." | no |
+
 - A live input that stops sending is `waiting`. Its sound comes back by itself with the sender, once
   its clock is locked.
 - **Temporary inputs** go when they have ended, 60 seconds after they failed (so that their client
@@ -1021,35 +1106,35 @@ the others:
    `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age=7776000`, without `Domain`. Its value never
    comes from the browser and never changes during a session, except by a move (point 6). The engine
    keeps only its hash. It is **a paired client like any other:** the same list, the same rights,
-   the same life, and removing it ends open connections at once. **A pairing ends 90 days after its
-   last use, and only the engine decides that:** no client has a date of its own for it, and the
-   present end stands only in `pairings`. What the [v1 API](../v1/README.md) says of a fixed end is
-   no longer valid with this. A browser with a valid session that pairs again ends the old pairing
-   in the same step. **If the new right is smaller, it is refused** with 409 `right_would_shrink`,
-   and the code stays usable: otherwise a code for the tablet, typed into the wrong window, could
-   take `setup` away from the only browser that has it. Whoever wants that sends `leave` first, and
-   uses a code that this browser did not make itself: such a code ends with it. No place for another
-   device: `no_place`; a browser that pairs again needs no new one. Whoever has no `setup` to remove
-   one does it at the computer Cassist runs on, with `cassist-engine player unpair`, or on the page
-   for administrators in Home Assistant. If the disk is slow, 503 comes after about 3 seconds. The
-   answer: `{paired: true, right}`.
+   the same life, and removing it ends open connections at once. **A pairing ends after about 90
+   days without use.** The engine counts the time that it runs, and at most 7 days of each time that
+   it was off. It never goes by the date, so a wrong clock ends no pairing, and one can also last
+   longer. Only the engine decides it: no client has a date of its own for it, and `pairings` says
+   about how many days are left. A browser with a valid session that pairs again ends the old
+   pairing in the same step. **If the new right is smaller, it is refused** with 409
+   `right_would_shrink`, and the code stays usable: otherwise a code for the tablet, typed into the
+   wrong window, could take `setup` away from the only browser that has it. Whoever wants that sends
+   `leave` first, and uses a code that this browser did not make itself: such a code ends with it.
+   No place for another device: `no_place`; a browser that pairs again needs no new one. Whoever has
+   no `setup` to remove one does it at the computer Cassist runs on, with `cassist-engine player
+   unpair`, or on the page for administrators in Home Assistant. If the disk is slow, 503 comes
+   after about 3 seconds. The answer: `{paired: true, right}`.
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
      never `paired: false`. A browser that is paired, but has no access now for another reason than
      its end, such as `limit_unknown`, gets 503 with `no_access_now` and `Retry-After: 60`, here and
-     for `watch`, `request` and `move`. It keeps its cookie. One with `ended_by_clock` counts as not
-     paired until the clock is right. The answer has the usual form of section 9 and, only with this
-     type, `noAccess` beside `error`: `{type, title, status, error, noAccess}`. The word is that of
-     `pairings` in section
+     for `watch`, `request` and `move`. It keeps its cookie. The answer has the usual form of
+     section 9 and, only with this type, `noAccess` beside `error`: `{type, title, status, error,
+     noAccess}`. The word is that of `pairings` in section
      12. A client with a token gets the form of the [v1
      API](../v1/README.md#errors-limits-and-cost), without `error`. **`session` never deletes a
      cookie, also not with `paired: false`,** and a page sends `leave` only after a tap. A pairing
-     can come back, for example when the clock of the computer Cassist runs on was wrong for a
-     while. So a page that is not paired asks `session` again when it is opened or seen, at most
-     once a minute. The page calls it when it is loaded, once a day while it stays open and has a
-     stream, right after `arrive`, and after a `not_paired` or a stream that ended without a reason.
-     So a page that stays open for months does not lose the cookie, and a paired tab that is seen
-     again costs no further request.
+     can come back: a removal that was never saved may be undone when the engine restarts. So a page
+     that is not paired asks `session` again when it is opened or seen, at most once a minute. The
+     page calls it when it is loaded, once a day while it stays open and has a stream, right after
+     `arrive`, and after a `not_paired` or a stream that ended without a reason. So a page that
+     stays open for months does not lose the cookie, and a paired tab that is seen again costs no
+     further request.
    - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
      `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
      and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
@@ -1158,9 +1243,8 @@ codes under `errors` in operations.json. `change` is the place in the list, from
 something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
 `current` has the routes to it and its revision now, or in section 13 the whole line. `fields` is
-explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable`, `no_access_now` and
-`clock_changed`, and is left out for all others. Our apps show their own words for a `code` that
-they know.
+explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable` and `no_access_now`,
+and is left out for all others. Our apps show their own words for a `code` that they know.
 
 ## 8. One source for all clients
 
@@ -1487,6 +1571,16 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - `id` is a random value, stable over a restart and a restore. `number` is the one that
   `cassist-engine player paired` shows. It is only to show, never to remove by: after a restore it
   can belong to another device.
+- **`endsAfterDays`: about so many days without use are left,** rounded down, and 0 is less than
+  one. A client says "Ends in about 71 days if it is not used." It computes no date from it, and for
+  a device that is used it stays near 90: each use sets it back, whatever a clock says. So whoever
+  wants to know whether a device is still used looks here, not at `lastUsed`. After a power cut it
+  can lack about a week of uses.
+- `pairedAt` and `lastUsed` are dates only to show, as far as known: they are wrong if the clock of
+  that computer was wrong then, and null if it was not set. `lastUsed` is the last use for which the
+  engine trusted the clock, so it can be older than the real one, and null or left out also for a
+  device that was used. A client never says by it that a device is not used. Nothing is decided by
+  them.
 - `claims` is what the device said it is when it paired: `app`, `home_assistant`, `browser`,
   `agent`, `script`, `other`. A display says "says it is ...". `POST /v1/pairing` takes `claims` and
   a `name` of at most 128 bytes, both optional. **Everybody with `view` sees that name,** in the
@@ -1500,9 +1594,7 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
   Cassist does not know what this device may use. It has no access." That happens if an older
   version runs again after a failed update; the device keeps its pairing and hears 503.
-  `ended_by_clock`: the clock of the computer was wrong for a while. A client with a token hears
-  401, a browser counts as not paired (section 6), and its access comes back once the clock is
-  right. An open word: for one that it does not know, a client says "This device has no access now."
+  An open word: for one that it does not know, a client says "This device has no access now."
   Such a device can be removed like any other.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
@@ -1526,17 +1618,8 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
   always given, and ends the one of a device, so that a stolen device cannot block the owner.
-- **While the engine doubts the clock of its computer, it makes no code:** 503 `clock_changed`, with
-  the time left in `retryAfterMs`, at most 10 minutes. A page says "No code can be made yet. Cassist
-  is checking the clock of the computer it runs on. This usually takes up to ten minutes." and below
-  it "about 7 minutes left". The time can grow again if the clock moves once more. So at the end the
-  page asks once more, as long as somebody looks, and never takes a code for granted. If that
-  happens more than twice in an hour, a count helps nobody: then the code is `clock_jumps`, without
-  a time to count down, and `Retry-After: 60` only says when to ask again. A page says "No code can
-  be made now. The clock of the computer Cassist runs on keeps jumping. Check its time setting (time
-  server, battery)." An ordinary start gives neither answer. A code that was made before the doubt
-  is not used up by it: pairing answers 503 `unavailable` meanwhile, and the code still ends after
-  its 5 minutes.
+- No code waits for the clock of the computer Cassist runs on: it lives 5 minutes by the time that
+  the engine runs.
 - The code is in this one answer only, with `Cache-Control: no-store`, never in the `log`. A lost
   answer is not repeated: make another. A page shows the long code only after a click, as text and
   as a QR code that holds just this text, and takes it away when it was used, cancelled or has
