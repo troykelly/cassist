@@ -329,8 +329,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     | The `out` side of a crossfade there | that route ends at once, and nothing goes back to an earlier gain; its player is not stopped | nothing |
     | A plain `fade` on the route to this output, not on one into a bus | the fade ends, and the row of its input counts; the route of a player gets the louder end of the fade once the player is silent, so that the next music is not nearly silent | the fade goes on, and the row of its input counts |
     | What waits, joins or has no sender yet | the same as if it were heard, so it does not start later | the same |
-    | A `play` or `playHere` for it that still waits | is dropped, also one for a group with this room; never one from the same list | is held, and ends paused at its place; a copy becomes `held` |
-    | A `route` to it that still waits | is dropped with `cancelled`, or a player that goes on elsewhere would be heard here after the stop | is made, and counts as if it were heard: its player pauses, in all its rooms; a live input goes on and is heard here, with the warning `live_goes_on`, or `unsupported` if no player reaches the room |
+    | A `play` or `playHere` for it that still waits and was wished before it | is dropped, also one for a group with this room; never one from the same list | is held, and ends paused at its place; a copy becomes `held` |
+    | A `route` to it that still waits and was wished before it | is dropped with `cancelled`, or a player that goes on elsewhere would be heard here after the stop | is made, and counts as if it were heard: its player pauses, in all its rooms; a live input goes on and is heard here, with the warning `live_goes_on`, or `unsupported` if no player reaches the room |
     | Nothing, only what is stopped already, or for `pause` an empty bus | `changed: false` | `changed: false` |
 
     A muted route counts too, so a pause never depends on a volume. **`pause` is `unsupported` only
@@ -513,20 +513,21 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - `settingsKept`, only if something is wrong: `newer_format`, `damaged_on_trial` or
     `not_reachable`. **The engine then works from memory, and settings are lost at its next start.**
     Music, volumes and routes go on. New routes, temporary inputs such as an announcement, and the
-    player that a `playHere` needs are still made, with ids that need no disk. The answer then has
-    `saved: "not_on_disk"`, one word for the whole list, and so has every later `apply` that names
-    such a thing, also after the disk works again. Such a route has `temporary: true`, so that every
-    client sees it, also after a reload. **At a route this word means only that:** the route of an
-    input that somebody wanted `temporary` goes with its input and does not have it. What was made
-    so holds now, and is gone after a restart, also if the disk works again before that. Such a
-    player is `temporary`, but it is not removed while the engine runs only because it has ended. A
-    client says so once, and again only if saving has worked in between, so once for each time that
-    `settingsKept` is there: "This works now, but Cassist could not save it. After a restart of
-    Cassist it is gone." After that it only shows quietly at the route: "Not saved. Gone after a
-    restart of Cassist." For an input that somebody wanted `temporary` it says nothing. No client
-    can see it by the form of an `id`. Only lasting set-up is refused with `settings_not_kept`: a
-    `createInput` that is not temporary, `createBus`, `createGroup`, and what section 13 changes.
-    Every client says so as long as it lasts; it can come and go while the engine runs.
+    player that a `playHere` needs are still made, with ids that need no disk. They are not
+    `temporary` for this reason, so `ifBusy`, `replace`, `setRoutes` and the time after which
+    something goes treat them as usual. The answer then has `saved: "not_on_disk"`, one word for the
+    whole list, and so has every later `apply` that names such a thing, also after the disk works
+    again. Such a route and such a player have `notOnDisk: true`, so that every client sees it, also
+    after a reload. An input that somebody wanted `temporary`, and its routes, do not have it. What
+    was made so holds now, and is gone after a restart, also if the disk works again before that.
+     A client says so once, and again only if saving has worked in between, so once for each
+    time that `settingsKept` is there: "This works now, but Cassist could not save it. After a
+    restart of Cassist it is gone." After that it only shows quietly at the route: "Not saved. Gone
+    after a restart of Cassist." For an input that somebody wanted `temporary` it says nothing. No
+    client can see it by the form of an `id`. Only lasting set-up is refused with
+    `settings_not_kept`: a `createInput` that is not temporary, `createBus`, `createGroup`, and what
+    section 13 changes. Every client says so as long as it lasts; it can come and go while the
+    engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
@@ -618,26 +619,28 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   all rooms to 90 and then the kitchen to 10 leaves the kitchen at 10. Answers can come in another
   order, and what is heard can follow later. For this the engine compares, within one connection or
   one stream of a browser, only what the client says: `sentMs` less `ageMs`. Over two connections
-  the times of the wishes decide. **Within one connection or one stream the order of sending wins,
-  for every command,** also when the newer one has taken effect already: what the newer one has set
-  stays, and the older one does only what the newer one does not touch, such as a Stop in the other
-  rooms of a group. A Stop is sent at 100 and a Play at 200, and the Play arrives first: the Play
-  stays. A `mute: true` is sent at 100 and a `mute: false` at 200, and the mute arrives last: the
-  room stays audible. If nothing is left to do for an older one that makes it quieter, it is
-  `changed: false` and no error: the room is as this person last wanted it. Any other older one gets
-  `newer_command`. **That what makes it quieter is always done decides only between different
-  people, or where the order cannot be known,** such as over two connections or without `sentMs`: in
-  doubt it is silent. A `mute: false` from before a `stop` begins nothing: in a stopped room it
-  changes only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop`
-  is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that
-  is saved; after that it is a success with the warning `not_saved_yet`. **An `apply` waits in the
-  same way** if it makes live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute:
-  true` or a smaller `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for
-  the whole list: done, but after a power cut it could be as before. If both are true, `not_on_disk`
-  counts. **`still_saving` and `not_saved_yet` speak of the moment of the answer.** No news says
-  that it is saved now, and a client does not ask for it: it shows the sentence only together with
-  its message about this change, and both go together. If saving does not work at all,
-  `settingsKept` comes, and that is news.
+  the times of the wishes decide. Over two of them a Play that was sent up to 2 seconds before a
+  Stop, and arrives after it, can still begin; another Stop ends it. **Within one connection or one
+  stream the order of sending wins, for every command,** also before the table of `pause` and `stop`
+  by room and while something is `starting`, also when the newer one has taken effect already: what
+  the newer one has set stays, and the older one does only what the newer one does not touch, such
+  as a Stop in the other rooms of a group. A Stop is sent at 100 and a Play at 200, and the Play
+  arrives first: the Play stays. A `mute: true` is sent at 100 and a `mute: false` at 200, and the
+  mute arrives last: the room stays audible. If nothing is left to do for an older one that makes it
+  quieter, it is `changed: false` and no error: the room is as this person last wanted it. Any other
+  older one gets `newer_command`. **That what makes it quieter is always done decides only between
+  different people, or where the order cannot be known,** such as over two connections or without
+  `sentMs`: in doubt it is silent. A `mute: false` from before a `stop` begins nothing: in a stopped
+  room it changes only the mute. A `stop` in an `apply` does the same when the list takes effect.
+  **A `stop` is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds
+  until that is saved; after that it is a success with the warning `not_saved_yet`. **An `apply`
+  waits in the same way** if it makes live sound quieter: with `stop`, `unroute`, `setRoutes`,
+  `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in time, it has `saved:
+  "still_saving"` for the whole list: done, but after a power cut it could be as before. If both are
+  true, `not_on_disk` counts. **`still_saving` and `not_saved_yet` speak of the moment of the
+  answer.** No news says that it is saved now, and a client does not ask for it: it shows the
+  sentence only together with its message about this change, and both go together. If saving does
+  not work at all, `settingsKept` comes, and that is news.
 
 ## 4. The aim for outputs
 
@@ -718,10 +721,12 @@ longer *lead*). The design:
     its picture can be old; if it is not silent, the `route` changes nothing. It must have been
     wished after this start of the engine, and a `route` with `mute: true` does not count. Nothing
     else ends it: no `setRoute`, also not with `mute: false`, no `setRoutes`, no `setGroup`, no
-    volume, no command for another line or room, and no further restart. After it, a route that
-    somebody had muted is still muted, and a client says so. If the line goes into a bus, the pair
-    is line and bus, so the reason stands at that route and the button at the room sends it: the
-    line comes back in every room of that bus, and a client says so before the tap.
+    volume, no command for another line or room, and no further restart. An `unroute` takes the
+    silent route away; if a person or an automation then sends the line there anew, that is an
+    ordinary route and is heard. After it, a route that somebody had muted is still muted, and a
+    client says so. If the line goes into a bus, the pair is line and bus, so the reason stands at
+    that route and the button at the room sends it: the line comes back in every room of that bus,
+    and a client says so before the tap.
   - **No client sends a `route` by itself,** neither after a reconnect nor after a new
     `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
     wish of a person. An AI agent sends it only if the person asked for that sound in the
@@ -1600,8 +1605,10 @@ here.
   what the person has typed, marks what somebody else changed ("Changed meanwhile: name"), and one
   press saves the rest, never by itself. It then sends only the fields that this person changed,
   with the `revision` from `current`; otherwise it would undo the other change. If both changed the
-  same field, it shows the other value beside it before the press. A secret that the person had
-  typed goes along again.
+  same field, it shows the other value beside it before the press. **If anything without
+  `keepsSecret` changed meanwhile, such as the address, the client throws a typed secret away** and
+  asks for it anew beside the new value. Otherwise it would go to a computer for which nobody typed
+  it.
 - **Switched off** (`enabled: false`): its sockets are closed; settings, name and routes stay. In
   `state` it is `available: false`, or for an input `waiting`, with `switched_off`. **That is no
   fault,** and no client says "Check power and Wi-Fi". Switched on again, it goes on as after a
@@ -1677,9 +1684,14 @@ confirm}]`.
 - **Never marked `keepsSecret`, whatever a kind says:** address, port, path, the part after the `?`,
   user name, protocol, encryption or its checking, network card. `name`, `enabled` and `startOn` are
   no settings and forget nothing.
-- With `make`, `null` means "make a new one". It comes back once, in `made`, only in this one
-  answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another. Such
-  a secret can be replaced, and goes only with its line.
+- **A `change_line` with a secret also has `secretFor`:** the settings without `keepsSecret` as the
+  person SAW them while typing it; what was left open is left out. The client never fills it in from
+  `current` when it sends. If it differs from what would be in force after the change, or is
+  incomplete, the answer is `stale` with the whole line in `current`; nothing is stored and nothing
+  is sent. Without it: `invalid_request`. `add_line` needs none, because both are typed into one form.
+- With `make`, `null` means "make a new one". It comes back once, in `made`, only in this
+  one answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another.
+  Such a secret can be replaced, and goes only with its line.
 - **At each login the engine compares again** what the secret was given for with what stands there
   now. If it differs, the secret is not sent, also not after a redirect, and `problem` says
   `secret_needed`.
