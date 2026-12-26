@@ -616,7 +616,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   same way** if it makes live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute:
   true` or a smaller `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for
   the whole list: done, but after a power cut it could be as before. If both are true, `not_on_disk`
-  counts.
+  counts. **`still_saving` and `not_saved_yet` speak of the moment of the answer.** No news says
+  that it is saved now, and a client does not ask for it: it shows the sentence only together with
+  its message about this change, and both go together. If saving does not work at all,
+  `settingsKept` comes, and that is news.
 
 ## 4. The aim for outputs
 
