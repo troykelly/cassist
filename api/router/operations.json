@@ -2222,7 +2222,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991,
-      "description": "How many devices with setup really have access now. Not counted: one that is removed and only waits for the disk, and a browser whose address is gone."
+      "description": "How many devices with setup really have access now. Not counted: one with noAccess, one that is removed and only waits for the disk, and a browser whose address is gone."
      },
      "pairings": {
       "type": "array",
@@ -2268,6 +2268,17 @@
           "control",
           "setup"
          ]
+        },
+        "noAccess": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/word"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Why this device has no access now, although it is paired. limit_unknown: this version of Cassist does not know what the device may use. ended_by_clock: it ended because the clock was wrong, and comes back once it is right. Null: it has access."
         },
         "pairedAt": {
          "type": "integer",
@@ -6434,6 +6445,10 @@
    "description",
    "discovery",
    "controller"
+  ],
+  "pairing.noAccess": [
+   "limit_unknown",
+   "ended_by_clock"
   ]
  },
  "health": {

@@ -815,9 +815,11 @@ the others:
    answer: `{paired: true, right}`.
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
-     never `paired: false`. **`session` never deletes a cookie, also not with `paired: false`,** and
-     a page sends `leave` only after a tap. A pairing can come back, for example when the clock of
-     the computer Cassist runs on was wrong for a while. So a page that is not paired asks `session`
+     never `paired: false`. A browser that is paired but has no access now gets 503 with
+     `no_access_now` and `noAccess`, as in the [v1 API](../v1/README.md#errors-limits-and-cost), and
+     keeps its cookie. **`session` never deletes a cookie, also not with `paired: false`,** and a
+     page sends `leave` only after a tap. A pairing can come back, for example when the clock of the
+     computer Cassist runs on was wrong for a while. So a page that is not paired asks `session`
      again when it is opened or seen, at most once a minute. The page calls it when it is loaded,
      once a day while it stays open and has a stream, right after `arrive`, and after a `not_paired`
      or a stream that ended without a reason. So a page that stays open for months does not lose the
@@ -1265,6 +1267,12 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **`remove_pairing` never removes the device that asks** (`this_device`), so a forgotten or wrong
   field cannot do it. `leave` ends the own access, with any right. A lost connection proves nothing;
   a refusal afterwards does.
+- **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
+  Cassist does not know what this device may use. It has no access." That happens if an older
+  version runs again after a failed update; the device keeps its access and hears 503.
+  `ended_by_clock`: the clock of the computer was wrong for a while; the device hears 401, and its
+  access comes back once the clock is right. An open word: for one that it does not know, a client
+  says "This device has no access now." Such a device can be removed like any other.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
   be paired again, unless it moved before; apps need not. The engine keeps for each browser which
