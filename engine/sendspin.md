@@ -88,7 +88,7 @@ test lets two honest sides act at random, with messages that cross: neither may 
 allowed or paired, and for each client of ours its key and its servers.
 
 - **Never a new key where one was,** as every device would have to be paired again. A mark in the ordinary settings tells
-  whether there was one. The order is: the key on the disk, then the mark, then the first use. Without file and without a
-  sure "never", only the owner can begin anew.
+  whether there was one, and beside which key of the engine: with another one, the owner has begun anew. The order is: the
+  key on the disk, then the mark, then the first use. Without file and without a sure "never", only the owner can begin anew.
 - **What cannot be read is never written over:** damaged, newer, or not reached.
 - **All or nothing:** a change that cannot be saved did not happen.

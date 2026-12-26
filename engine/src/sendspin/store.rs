@@ -4,9 +4,11 @@
 //!
 //! **It never writes over what it cannot read, and never makes a new key where one was:** with a
 //! new key, the engine is a stranger to every device that was paired. Whether one was there is
-//! told by a [`Mark`] in the ordinary settings, since a lost file cannot tell it. The order is
-//! always: first the key is safe on the disk, then the mark, and only then the key is used. So a
-//! power cut can leave a key without a mark, but never a mark without a key.
+//! told by a [`Mark`] in the ordinary settings, since a lost file cannot tell it. It names the key
+//! of the engine at that time: with another one, the owner has begun anew, and need not say so a
+//! second time. The order is always: first the key is safe on the disk, then the mark, and only
+//! then the key is used. So a power cut can leave a key without a mark, but never a mark without a
+//! key.
 //!
 //! Every change blocks on the disk. Keep it off threads for sound and for the network.
 
@@ -20,6 +22,12 @@ use super::{
 };
 use crate::local_player::{read_private_file, replace_private_file};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use nix::{
+    errno::Errno,
+    fcntl::AtFlags,
+    sys::stat::{fstatat, SFlag},
+    unistd::{fsync, unlinkat, UnlinkatFlags},
+};
 use serde::{
     de::{Error as _, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -51,10 +59,16 @@ pub enum Error {
     NotSaved,
     /// There is no room for more. Nothing was changed.
     Full,
+    /// A key that must never stand there, such as the one that everybody knows. Saved, it would
+    /// make the whole file count as damaged at the next start. Nothing was changed.
+    Refused,
     /// There is one already.
     Exists,
     /// No such client of ours.
     Unknown,
+    /// The engine has no key of its own that can be read. Until it has, no first key is made here,
+    /// and none is used for the first time.
+    NoEngineKey,
 }
 
 impl<'de, const N: usize> Deserialize<'de> for Raw<N> {
@@ -135,6 +149,26 @@ struct Content {
 }
 
 impl Content {
+    /// A copy with room for one more of each, so that no list has to move and leave its old memory
+    /// with keys in it. Some copies stay all the same, for example where one was taken out.
+    fn with_room(&self) -> Self {
+        fn copy<T: Clone>(all: &[T]) -> Vec<T> {
+            let mut copy = Vec::with_capacity(all.len() + 1);
+            copy.extend_from_slice(all);
+            copy
+        }
+        let mut content = Self {
+            version: self.version,
+            key: self.key.clone(),
+            devices: copy(&self.devices),
+            own: copy(&self.own),
+        };
+        for own in &mut content.own {
+            own.servers = copy(&own.servers);
+        }
+        content
+    }
+
     /// What only a fault can write.
     fn is_sound(&self) -> bool {
         fn differ<T: Ord>(mut all: Vec<T>) -> bool {
@@ -162,15 +196,21 @@ pub struct Store {
     folder: OwnedFd,
     owner: u32,
     content: Content,
+    /// The last save failed, perhaps only at its last step. So the disk can hold something else
+    /// than the memory, and the next change is written even if it seems to change nothing.
+    is_unsure: bool,
 }
+
+/// The public fingerprint of the key of the engine.
+pub type Fingerprint = [u8; 32];
 
 /// What the ordinary settings say about a key of Sendspin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     /// They were read, and there never was one.
-    Never,
-    /// There was one.
-    Had,
+    None,
+    /// There was one, beside this key of the engine.
+    Of(Fingerprint),
     /// They are not readable, or were lost once and begun anew, so nobody knows.
     Unknown,
 }
@@ -178,9 +218,9 @@ pub enum Mark {
 /// What lies in the folder.
 pub enum Found {
     Store(Store),
-    /// It is there, but the mark is not.
+    /// It is there, but the mark is not, or it names another key of the engine.
     Unmarked(Unmarked),
-    /// Nothing, and there never was: the first key can be made.
+    /// Nothing, and there never was with this key of the engine: the first one can be made.
     Never(Folder),
     /// Nothing, but there was a key, or nobody knows. Only the owner can say that a new one is to
     /// be made: every device has to be paired again then.
@@ -205,8 +245,8 @@ pub struct Folder {
 
 impl Folder {
     /// Makes the store, with this private key for our server. It is safe on the disk after that.
-    /// Fails if a file has come since the folder was looked at, such as one that somebody put back:
-    /// a key that is there is never replaced.
+    /// Fails if a file has come since the folder was looked at, such as one that somebody put back.
+    /// Only one that comes in the very moment of this call would still be replaced.
     pub fn create(self, key: Secret) -> Result<Unmarked, Error> {
         match read_private_file(&self.folder, FILE, self.owner, MAX_FILE) {
             Ok(None) => {}
@@ -218,25 +258,37 @@ impl Folder {
             devices: Vec::new(),
             own: Vec::new(),
         };
-        let store = Store {
+        let mut store = Store {
             folder: self.folder,
             owner: self.owner,
             content,
+            is_unsure: true,
         };
-        store.save(&store.content)?;
+        store.make_sure()?;
         Ok(Unmarked(store))
     }
 }
 
 /// The folder must be private, and used by nobody else for `sendspin.json` and `sendspin.tmp`.
-pub fn open(folder: OwnedFd, owner: u32, mark: Mark) -> Result<Found, Error> {
+/// **Only one store for a folder,** under the lock of the state folder: of two, the later one would
+/// bring back what the other has removed. `engine` is the key of the engine, once it is read and
+/// safe on the disk.
+pub fn open(
+    folder: OwnedFd,
+    owner: u32,
+    mark: Mark,
+    engine: Option<Fingerprint>,
+) -> Result<Found, Error> {
+    remove_leftover(&folder, owner);
     let bytes = read_private_file(&folder, FILE, owner, MAX_FILE);
     let bytes = bytes.map_err(|()| Error::NotReached)?;
     let Some(bytes) = bytes else {
         let empty = Folder { folder, owner };
+        let engine = engine.ok_or(Error::NoEngineKey)?;
         return Ok(match mark {
-            Mark::Never => Found::Never(empty),
-            Mark::Had | Mark::Unknown => Found::Lost(empty),
+            Mark::None => Found::Never(empty),
+            Mark::Of(other) if other != engine => Found::Never(empty),
+            Mark::Of(_) | Mark::Unknown => Found::Lost(empty),
         });
     };
     // First only the version: a later one can look quite different, and be too long for this one.
@@ -250,17 +302,32 @@ pub fn open(folder: OwnedFd, owner: u32, mark: Mark) -> Result<Found, Error> {
         .ok()
         .filter(|content| content.version == VERSION && content.is_sound())
         .ok_or(Error::Damaged)?;
-    let store = Store {
+    let mut store = Store {
         folder,
         owner,
         content,
+        is_unsure: false,
     };
-    Ok(match mark {
-        Mark::Never => Found::Unmarked(Unmarked(store)),
+    let is_marked = match (mark, engine) {
         // Without a mark that is known, the key goes on, since it is there. Nothing has to be
-        // written then: "unknown" protects it as well as "had".
-        Mark::Had | Mark::Unknown => Found::Store(store),
-    })
+        // written then: "unknown" protects it as well as a name.
+        (Mark::Unknown, _) => true,
+        // It was in use, and nobody can say now what a new mark should name. The music plays on.
+        (Mark::Of(_), None) => true,
+        // It was never used, as the mark comes first. A device that is paired with it now would
+        // have a key that nothing protects.
+        (Mark::None, None) => return Err(Error::NoEngineKey),
+        (Mark::None, Some(_)) => false,
+        (Mark::Of(marked), Some(engine)) => marked == engine,
+    };
+    if is_marked {
+        return Ok(Found::Store(store));
+    }
+    // Whoever wrote it may not have come to the end: it can be there, and still be lost by a power
+    // cut. So it is written once more, as the mark must never come before the key.
+    store.is_unsure = true;
+    store.make_sure()?;
+    Ok(Found::Unmarked(Unmarked(store)))
 }
 
 /// The version, which always stands first, also if the end of the file is missing.
@@ -286,14 +353,60 @@ fn version_of(bytes: &[u8]) -> Option<u64> {
     version
 }
 
+/// Deletes all keys of Sendspin, for an owner whose computer or disk was stolen: whoever has them
+/// could pass for this engine, or for its devices. Every device has to be paired again. Also for a
+/// file that is damaged or newer, and fine if there is none.
+///
+/// Before that, no [`Store`] of this folder may be left, or its next change would bring all back.
+/// And only after that, the engine may get its new key: in the other order, a cut between the two
+/// would let the stolen keys go on in silence. It is safe on the disk when this returns. The
+/// blocks of the disk are not wiped.
+///
+/// It goes by the two names alone: a link of that name goes too, but never what it points to.
+pub fn destroy(folder: &OwnedFd) -> Result<(), Error> {
+    for name in [FILE, TEMPORARY] {
+        match unlinkat(folder, name, UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(_) => return Err(Error::NotSaved),
+        }
+    }
+    fsync(folder).map_err(|_| Error::NotSaved)
+}
+
+/// Removes what a crash has left behind, with all keys in it. Only an ordinary private file of this
+/// user can be that. Anything else is not ours: it stays, and the next save refuses it. Nothing here
+/// stops the opening, as the keys can still be read.
+fn remove_leftover(folder: &OwnedFd, owner: u32) {
+    let Ok(stat) = fstatat(folder, TEMPORARY, AtFlags::AT_SYMLINK_NOFOLLOW) else {
+        return;
+    };
+    let is_file = stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFREG.bits();
+    if is_file && stat.st_uid == owner && stat.st_mode & 0o077 == 0 {
+        let _ = unlinkat(folder, TEMPORARY, UnlinkatFlags::NoRemoveDir);
+    }
+}
+
 impl Store {
     fn save(&self, content: &Content) -> Result<(), Error> {
         // Never grows, which would leave a copy of a secret behind.
         let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FILE));
         let mut room = Room(&mut bytes);
         serde_json::to_writer(&mut room, content).map_err(|_| Error::Full)?;
-        replace_private_file(&self.folder, TEMPORARY, FILE, self.owner, &bytes)
-            .map_err(|()| Error::NotSaved)
+        let saved = replace_private_file(&self.folder, TEMPORARY, FILE, self.owner, &bytes);
+        #[cfg(test)]
+        if tests::FAILS_AT_THE_END.get() {
+            return Err(Error::NotSaved);
+        }
+        saved.map_err(|()| Error::NotSaved)
+    }
+
+    /// Writes what is in memory, if the disk may hold something else.
+    fn make_sure(&mut self) -> Result<(), Error> {
+        if self.is_unsure {
+            self.save(&self.content)?;
+            self.is_unsure = false;
+        }
+        Ok(())
     }
 
     /// All or nothing. What changes nothing is not written.
@@ -301,10 +414,15 @@ impl Store {
         &mut self,
         change: impl FnOnce(&mut Content) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut content = self.content.clone();
+        let mut content = self.content.with_room();
         let result = change(&mut content)?;
-        if content != self.content {
+        if !content.is_sound() {
+            return Err(Error::Refused);
+        }
+        if content != self.content || self.is_unsure {
+            self.is_unsure = true;
             self.save(&content)?;
+            self.is_unsure = false;
             self.content = content;
         }
         Ok(result)
@@ -346,7 +464,7 @@ impl Store {
             let permit = Permit::Approved { source };
             match content.devices.iter_mut().find(|device| device.id == id) {
                 Some(device) if matches!(device.permit, Permit::Paired(_)) => {}
-                Some(device) => device.permit = permit,
+                Some(device) => *device = Device { id, name, permit },
                 None => content.devices.push(Device { id, name, permit }),
             }
             Ok(())
@@ -358,7 +476,7 @@ impl Store {
         self.change(|content| {
             let permit = Permit::Paired(key);
             match content.devices.iter_mut().find(|device| device.id == id) {
-                Some(device) => device.permit = permit,
+                Some(device) => *device = Device { id, name, permit },
                 None => content.devices.push(Device { id, name, permit }),
             }
             Ok(())
@@ -456,16 +574,14 @@ impl Store {
         self.change_own(line, |own| own.servers.retain(|one| one.id != server))
     }
 
-    /// A server has connected with its pairing. Only noted in memory: it is written with the
-    /// next change, as an old order costs at worst a pairing that is hardly used.
-    pub fn used_own(&mut self, line: &str, server: Id) {
-        let own = self.content.own.iter_mut().find(|own| own.line == line);
-        let Some(own) = own else {
-            return;
-        };
-        if let Some(place) = own.servers.iter().position(|one| one.id == server) {
-            own.servers[place..].rotate_left(1);
-        }
+    /// A server has connected with its pairing. Written only if another one was used last, so with
+    /// one server never. A failure must not keep the server out.
+    pub fn used_own(&mut self, line: &str, server: Id) -> Result<(), Error> {
+        self.change_own(line, |own| {
+            if let Some(place) = own.servers.iter().position(|one| one.id == server) {
+                own.servers[place..].rotate_left(1);
+            }
+        })
     }
 
     pub fn played_own(&mut self, line: &str, server: Id) -> Result<(), Error> {

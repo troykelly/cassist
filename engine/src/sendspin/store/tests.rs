@@ -3,12 +3,29 @@
 use super::*;
 use crate::local_player::Scratch;
 use std::{
+    cell::Cell,
     fs::{self, File},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
 };
 
+thread_local! {
+    /// As if the folder could not be synced: the new file is there, but nobody can be sure of it.
+    pub(super) static FAILS_AT_THE_END: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does something while each save fails at its last step.
+fn failing<T>(work: impl FnOnce() -> T) -> T {
+    FAILS_AT_THE_END.set(true);
+    let result = work();
+    FAILS_AT_THE_END.set(false);
+    result
+}
+
 struct Home(Scratch);
+
+const ENGINE: Fingerprint = [1; 32];
+const OTHER: Fingerprint = [2; 32];
 
 impl Home {
     fn new() -> Self {
@@ -22,16 +39,21 @@ impl Home {
     }
 
     fn open(&self) -> Result<Found, Error> {
-        self.open_with(Mark::Had)
+        self.open_with(Mark::Of(ENGINE))
     }
 
     fn open_with(&self, mark: Mark) -> Result<Found, Error> {
+        self.open_beside(mark, Some(ENGINE))
+    }
+
+    fn open_beside(&self, mark: Mark, engine: Option<Fingerprint>) -> Result<Found, Error> {
         let owner = fs::metadata(&self.0 .0).unwrap().uid();
-        open(File::open(&self.0 .0).unwrap().into(), owner, mark)
+        let folder = File::open(&self.0 .0).unwrap().into();
+        open(folder, owner, mark, engine)
     }
 
     fn made(&self) -> Store {
-        match self.open_with(Mark::Never).unwrap() {
+        match self.open_with(Mark::None).unwrap() {
             Found::Never(folder) => folder.create(secret(1)).unwrap().marked(),
             _ => panic!("there is one already"),
         }
@@ -146,29 +168,29 @@ fn a_new_key_is_made_only_where_there_never_was_one() {
         Found::Lost(_) => "lost",
     };
     let home = Home::new();
-    assert_eq!(word(&home, Mark::Never), "never");
-    assert_eq!(word(&home, Mark::Had), "lost");
+    assert_eq!(word(&home, Mark::None), "never");
+    assert_eq!(word(&home, Mark::Of(ENGINE)), "lost");
     assert_eq!(word(&home, Mark::Unknown), "lost");
     assert!(!home.file().exists(), "looking makes nothing");
     // The key cannot be written: nothing to mark, and the next start may try again.
-    let Ok(Found::Never(folder)) = home.open_with(Mark::Never) else {
+    let Ok(Found::Never(folder)) = home.open_with(Mark::None) else {
         panic!("not empty");
     };
     let temporary = home.0 .0.join(TEMPORARY);
     fs::create_dir(&temporary).unwrap();
     assert_eq!(folder.create(secret(9)).err(), Some(Error::NotSaved));
     fs::remove_dir(&temporary).unwrap();
-    assert_eq!(word(&home, Mark::Never), "never");
+    assert_eq!(word(&home, Mark::None), "never");
     // A power cut after the key and before the mark: the same key goes on.
-    let Ok(Found::Never(folder)) = home.open_with(Mark::Never) else {
+    let Ok(Found::Never(folder)) = home.open_with(Mark::None) else {
         panic!("not empty");
     };
     drop(folder.create(secret(9)).unwrap());
-    let Ok(Found::Unmarked(store)) = home.open_with(Mark::Never) else {
+    let Ok(Found::Unmarked(store)) = home.open_with(Mark::None) else {
         panic!("it has to be marked first");
     };
     assert!(*store.marked().key() == secret(9));
-    assert_eq!(word(&home, Mark::Had), "store");
+    assert_eq!(word(&home, Mark::Of(ENGINE)), "store");
     assert_eq!(word(&home, Mark::Unknown), "store");
     // Asked for while there is no file, and then somebody puts the old one back: it stays.
     let good = home.text();
@@ -187,7 +209,7 @@ fn a_new_key_is_made_only_where_there_never_was_one() {
     }
     // The owner wants to begin anew.
     fs::remove_file(home.file()).unwrap();
-    let Ok(Found::Lost(folder)) = home.open_with(Mark::Had) else {
+    let Ok(Found::Lost(folder)) = home.open_with(Mark::Of(ENGINE)) else {
         panic!("it has to be said");
     };
     assert!(*folder.create(secret(8)).unwrap().marked().key() == secret(8));
@@ -218,6 +240,63 @@ fn what_only_a_fault_can_write_is_refused() {
         home.write(&serde_json::to_string(&content).unwrap());
         assert_eq!(home.open().is_ok(), is_good);
     }
+}
+
+/// The table that was agreed with whoever keeps the key of the engine.
+#[test]
+fn the_mark_belongs_to_a_key_of_the_engine() {
+    let word = |home: &Home, mark, engine| match home.open_beside(mark, engine) {
+        Ok(Found::Store(_)) => "store",
+        Ok(Found::Unmarked(_)) => "unmarked",
+        Ok(Found::Never(_)) => "never",
+        Ok(Found::Lost(_)) => "lost",
+        Err(Error::NoEngineKey) => "off",
+        Err(error) => panic!("{error:?}"),
+    };
+    let home = Home::new();
+    let marks = [Mark::None, Mark::Of(ENGINE), Mark::Of(OTHER), Mark::Unknown];
+    for (mark, expected) in marks.into_iter().zip(["never", "lost", "never", "lost"]) {
+        assert_eq!(word(&home, mark, Some(ENGINE)), expected, "{mark:?}");
+        assert_eq!(word(&home, mark, None), "off", "{mark:?}");
+    }
+    assert!(!home.file().exists());
+    home.made();
+    for (mark, expected) in marks
+        .into_iter()
+        .zip(["unmarked", "store", "unmarked", "store"])
+    {
+        assert_eq!(word(&home, mark, Some(ENGINE)), expected, "{mark:?}");
+        // Without a mark it was never used, so it waits. Any other one plays on.
+        let expected = if mark == Mark::None { "off" } else { "store" };
+        assert_eq!(word(&home, mark, None), expected, "{mark:?}");
+    }
+}
+
+#[test]
+fn after_a_theft_all_keys_go() {
+    let home = Home::new();
+    let folder: OwnedFd = File::open(&home.0 .0).unwrap().into();
+    destroy(&folder).unwrap();
+    let good = {
+        home.made();
+        home.text()
+    };
+    let newer = good.replace("\"version\":1", "\"version\":2");
+    for text in [good.as_str(), "damaged", &newer] {
+        home.write(text);
+        let left = home.0 .0.join(TEMPORARY);
+        fs::write(&left, "keys").unwrap();
+        destroy(&folder).unwrap();
+        assert!(!home.file().exists() && !left.exists(), "{text}");
+    }
+    // A cut before the engine has its new key: the mark still names the old one, so it is told.
+    assert!(matches!(
+        home.open_with(Mark::Of(ENGINE)),
+        Ok(Found::Lost(_))
+    ));
+    // Something that cannot go so is not called gone.
+    fs::create_dir(home.file()).unwrap();
+    assert_eq!(destroy(&folder), Err(Error::NotSaved));
 }
 
 #[test]
@@ -265,8 +344,10 @@ fn a_pairing_is_never_less_than_before() {
     store.approve(id(2), name("Kitchen"), false).unwrap();
     assert!(store.psk(id(2)) == Some(&secret(20)));
     // Paired again: the new key counts.
-    store.pair(id(2), name("Kitchen"), secret(21)).unwrap();
-    assert!(home.again().psk(id(2)) == Some(&secret(21)));
+    store.pair(id(2), name("Hall"), secret(21)).unwrap();
+    let again = home.again();
+    assert!(again.psk(id(2)) == Some(&secret(21)));
+    assert_eq!(again.devices()[0].name, name("Hall"));
 }
 
 #[test]
@@ -280,18 +361,20 @@ fn a_full_client_forgets_the_server_that_it_used_least() {
         assert_eq!(store.pair_own("a", server(number), &[]), Ok(None));
     }
     // 0 was used again, and 1 is connected: 2 has to go.
-    store.used_own("a", id(0));
+    store.used_own("a", id(0)).unwrap();
+    // Also after a restart.
+    let mut store = home.again();
     assert_eq!(store.pair_own("a", server(100), &[id(1)]), Ok(Some(id(2))));
     // The same server again takes no other's place.
     assert_eq!(store.pair_own("a", server(100), &[]), Ok(None));
     let again = home.again();
     let servers = &again.own("a").unwrap().servers;
     assert_eq!(servers.len(), MAX_SERVERS);
-    assert_eq!(
-        servers[MAX_SERVERS - 2].id,
-        id(0),
-        "its use was written with the pairing"
-    );
+    assert_eq!(servers[MAX_SERVERS - 2].id, id(0), "its use was written");
+    // The last one again: nothing to write.
+    let before = fs::metadata(home.file()).unwrap().ino();
+    store.used_own("a", id(100)).unwrap();
+    assert_eq!(fs::metadata(home.file()).unwrap().ino(), before);
     // All connected: refused, and nobody is lost.
     let all: Vec<Id> = servers.iter().map(|server| server.id).collect();
     assert_eq!(store.pair_own("a", server(101), &all), Err(Error::Full));
@@ -325,4 +408,114 @@ fn a_full_file_refuses_more_and_keeps_the_rest() {
     store.content.devices.truncate(1_000);
     store.approve(id(255), name("One more"), false).unwrap();
     assert_eq!(home.again().devices().len(), 1_001);
+}
+
+/// Found in review: after a save that failed at its end, the disk has what the memory has not.
+#[test]
+fn a_removal_is_never_only_in_memory() {
+    let home = Home::new();
+    let mut store = home.made();
+    let approved = failing(|| store.approve(id(2), name("Kitchen"), true));
+    assert_eq!(approved, Err(Error::NotSaved));
+    assert_eq!(store.trust(id(2)), Trust::Unknown);
+    assert_ne!(
+        home.again().trust(id(2)),
+        Trust::Unknown,
+        "it is on the disk"
+    );
+    // It still fails, and says so.
+    assert_eq!(failing(|| store.forget(id(2))), Err(Error::NotSaved));
+    store.forget(id(2)).unwrap();
+    assert_eq!(home.again().trust(id(2)), Trust::Unknown);
+    // Sure again: what changes nothing is not written.
+    let before = fs::metadata(home.file()).unwrap().ino();
+    store.forget(id(2)).unwrap();
+    assert_eq!(fs::metadata(home.file()).unwrap().ino(), before);
+}
+
+/// Found in review: a key that is only just there may be gone after a power cut.
+#[test]
+fn a_key_is_safe_before_anybody_may_mark_it() {
+    let home = Home::new();
+    let Ok(Found::Never(folder)) = home.open_with(Mark::None) else {
+        panic!("not empty");
+    };
+    assert_eq!(
+        failing(|| folder.create(secret(9)).err()),
+        Some(Error::NotSaved)
+    );
+    let before = fs::metadata(home.file()).unwrap().ino();
+    let opened = failing(|| home.open_with(Mark::None).err());
+    assert_eq!(opened, Some(Error::NotSaved));
+    let Ok(Found::Unmarked(store)) = home.open_with(Mark::None) else {
+        panic!("it has to be marked first");
+    };
+    assert_ne!(
+        fs::metadata(home.file()).unwrap().ino(),
+        before,
+        "written once more"
+    );
+    assert!(*store.marked().key() == secret(9));
+}
+
+/// Found in review: what the next start would call damaged is not saved.
+#[test]
+fn a_key_that_must_not_stand_there_is_refused() {
+    let home = Home::new();
+    let mut store = home.made();
+    store.add_own("a", secret(4), secret(5)).unwrap();
+    let before = home.text();
+    let known = Server {
+        psk: sentinel(),
+        ..server(6)
+    };
+    for refused in [
+        store.pair(id(2), name("Kitchen"), sentinel()),
+        store.pair_own("a", known, &[]).map(|_| ()),
+        store.add_own("b", secret(1), secret(5)),
+        store.add_own("b", secret(6), sentinel()),
+    ] {
+        assert_eq!(refused, Err(Error::Refused));
+    }
+    assert_eq!(home.text(), before);
+    assert!(home.again().content == store.content);
+}
+
+#[test]
+fn what_a_crash_left_behind_is_removed() {
+    let home = Home::new();
+    let mut store = home.made();
+    let left = home.0 .0.join(TEMPORARY);
+    let write = |mode| {
+        fs::write(&left, "keys").unwrap();
+        fs::set_permissions(&left, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // A crash before the mode was set can leave fewer rights, never more.
+    for mode in [0o600, 0o400, 0] {
+        write(mode);
+        home.again();
+        assert!(fs::symlink_metadata(&left).is_err(), "{mode:o}");
+    }
+    // What is not ours stays, stops no opening, and is refused by the next save.
+    let mut refuses = |what: &str| {
+        home.again();
+        assert!(fs::symlink_metadata(&left).is_ok(), "{what}");
+        let saved = store.approve(id(2), name("Kitchen"), true);
+        assert_eq!(saved, Err(Error::NotSaved), "{what}");
+    };
+    write(0o644);
+    refuses("readable for others");
+    fs::remove_file(&left).unwrap();
+    fs::create_dir(&left).unwrap();
+    refuses("a folder");
+    fs::remove_dir(&left).unwrap();
+    let target = home.0 .0.join("target");
+    fs::write(&target, "mine").unwrap();
+    std::os::unix::fs::symlink(&target, &left).unwrap();
+    refuses("a link");
+    // After a theft the link goes too, but not what it points to.
+    let folder: OwnedFd = File::open(&home.0 .0).unwrap().into();
+    destroy(&folder).unwrap();
+    assert!(fs::symlink_metadata(&left).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
 }
