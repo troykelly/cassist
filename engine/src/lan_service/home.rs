@@ -22,7 +22,7 @@
 //! Another one: a VPN set up by hand, whose own table is asked first and has only a default
 //! route, is not seen. Its devices count as home if they have addresses of the home network.
 //! `wg-quick` and Tailscale do not do that.
-
+#![cfg(target_os = "linux")]
 use crate::cards::{Card, Cards};
 use std::{
     fmt,
