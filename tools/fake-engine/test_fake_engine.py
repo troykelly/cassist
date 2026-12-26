@@ -2305,7 +2305,7 @@ class Wire(unittest.TestCase):
         first = self.line(stream := self.stream('a'))['stream']
         self.server.streams()[0].delay.greeted -= 60  # A minute ago.
         self.ask('apply', changes=[play()])
-        self.ask('transport', output='out-kitchen', action='pause')
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'stream': first, 'sentMs': 59_000, 'body': {'output': 'out-kitchen', 'action': 'pause'}})[0].status, 200)
 
         def turn(percent, sent, line=first):
             response, answer = self.send('request', {'op': 'router.output', 'stream': line, 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent}})
@@ -2361,10 +2361,32 @@ class Wire(unittest.TestCase):
         self.assertEqual(send('pause')[0].status, 200)
         self.server.stopped['browser'] -= 10
         self.assertEqual(send('play')[0].status, 200)
-        self.assertEqual(send('pause')[0].status, 200)
-        self.assertEqual(send('play')[0].status, 200)  # A pause does not begin these seconds.
+        self.line(self.stream('a'))
         self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'input': 'nobody', 'action': 'stop'}})[1], 'not_found')
+        self.assertEqual(len(self.server.streams()), 1)
         self.assertEqual(send('play')[0].status, 200)  # Nor does a Stop that was refused.
+
+    def test_a_pause_counts_like_a_stop(self):
+        for named in (True, False):
+            self.begin_page()
+            self.ask('apply', changes=[play()])
+            send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+            stream = self.line(self.stream('a'))['stream']
+            self.assertEqual(send('pause', **({'stream': stream, 'sentMs': 1} if named else {}))[0].status, 200)
+            self.assertEqual(len(self.server.streams()), 1 if named else 0)
+            for action in ('play', 'resume'):
+                self.assertEqual(send(action)[1], 'not_received')  # Stuck since before, or a later wish? In doubt it is silent.
+            self.assertEqual(self.server.engine.state()['inputs'][-1]['state'], 'paused')
+            stream = stream if named else self.line(self.stream('a'))['stream']
+            self.assertEqual(send('resume', stream=stream, sentMs=2)[0].status, 200)  # With a stream it is clear.
+
+    def test_a_pause_that_is_refused_begins_nothing(self):
+        self.begin_page()
+        self.ask('apply', changes=[play('out-garden'), {'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}])
+        self.line(self.stream('a'))
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'output': 'out-kitchen', 'action': 'pause'}})[1], 'unsupported')
+        self.assertEqual(len(self.server.streams()), 1)
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'play'}})[0].status, 200)
 
     def test_a_play_that_was_stuck_before_the_stream_began(self):
         self.begin_page()

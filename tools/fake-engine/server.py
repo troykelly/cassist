@@ -269,10 +269,10 @@ class Stream(Watch):
             self.engine.lock.notify_all()
 
 
-def says_stop(operation, body):
-    """Whether something in this request is a Stop. Its form may still be wrong."""
+def silences(operation, body):
+    """Whether something in this request is a Stop or a Pause. Its form may still be wrong."""
     changes = body.get('changes') if operation == 'apply' else [body] if operation == 'transport' else []
-    return isinstance(changes, list) and any(isinstance(one, dict) and one.get('action') == 'stop' for one in changes)
+    return isinstance(changes, list) and any(isinstance(one, dict) and one.get('action') in ('stop', 'pause') for one in changes)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -517,9 +517,7 @@ class Handler(BaseHTTPRequestHandler):
             done = self.engine.requests.get((client, what.get('requestId')), (0, 0, None))[2] is not None  # Not one that somebody has only asked about.
             old = what.get('engineInstance') not in (None, self.engine.instance)
             fresh = not what.get('ask') and not what.get('check') and not done and not old
-            stops = fresh and says_stop(operation, what)
-            if stops and 'stream' not in body:
-                self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
+            stops = fresh and silences(operation, what)
             self.engine.tick()
             before = self.engine.count
             stream = next((one for one in self.server.streams() if one.client == client and one.id == body.get('stream')), None)
@@ -527,6 +525,8 @@ class Handler(BaseHTTPRequestHandler):
             silent = not stream and time.monotonic() - self.server.stopped.get(client, -AGE_MS) < AGE_MS / 1000  # A Stop without a stream may have overtaken this.
             late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body or silent and not what.get('check') else 0
             good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late, (stream.id, body['sentMs']) if stream else None)
+            if stops and good and 'stream' not in body:
+                self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
             if stops and good:
                 self.server.stopped[client] = time.monotonic()
             change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
