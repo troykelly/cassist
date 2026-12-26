@@ -131,6 +131,31 @@ class CheckoutTest(unittest.TestCase):
         self.refused("engine", "not in the commit", unnoticed=False)
         self.refused("engine/src/lib.rs", "missing", unnoticed=False)
 
+    def test_a_folder_of_git_inside(self):
+        """Only the one at the top is left out."""
+        (self.root / "engine/.git").mkdir()
+        (self.root / "engine/.git/x").write_text("x")
+        self.refused("engine/.git", "a folder that the commit does not have", unnoticed=False)
+
+    def test_replaced_objects(self):
+        """`git replace` shows another commit under the same name, and git itself then finds nothing wrong."""
+        first = self.head
+        (self.root / "engine/src/lib.rs").write_text("other\n")
+        self.commit()
+        self.git("replace", first, self.head)
+        self.git("update-ref", "refs/heads/main", first)
+        self.head = first
+        self.refused("engine/src/lib.rs", "other bytes")
+
+    def test_a_program_that_is_missing_stops_the_step(self):
+        """As GitHub runs a step with `shell: bash`."""
+        for options, code in ((("-eo", "pipefail"), 128), (("-e",), 0)):
+            done = subprocess.run(["bash", "--noprofile", "--norc", *options, "-c",
+                                   'git cat-file blob "$COMMIT:missing" | python3 -I -S -B - "$PWD" "$COMMIT"'],
+                                  cwd=self.root, env={**os.environ, "COMMIT": self.head}, capture_output=True)
+            with self.subTest(options=options):
+                self.assertEqual(done.returncode, code)  # The second shows why pipefail is needed.
+
     def test_another_repository_inside(self):
         self.git("update-index", "--add", "--cacheinfo", f"160000,{self.head},inside")
         self.git("commit", "--quiet", "-m", "synthetic")

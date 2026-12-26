@@ -183,6 +183,8 @@ class BuildTests(unittest.TestCase):
             "-", "release/engine_build.py", "release/engine_archive.py", "-", "release/engine_archive.py",
             "/src/release/engine_trial.py", "-", "release/ha_integration.py")])
         self.assertEqual(workflow.count("python3 -"), len(started))
+        self.assertIn("\ndefaults:\n  run:\n    shell: bash ", workflow)  # Its pipefail, or a failed `git cat-file` passes.
+        self.assertNotRegex(workflow, r"(?m)^ {6,}(- )?shell:")
         # In each job that makes files, the comparison is the first command of all. After the engine's build it comes again.
         compare = 'git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"\n'
         self.assertEqual(workflow.count(compare), 3)

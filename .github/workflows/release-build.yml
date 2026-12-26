@@ -32,6 +32,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash # Has pipefail. Without it, a missing first command would leave a comparison that passes unseen.
+
 env:
   # Made up for this workflow's own runs on pull requests, which keep no files.
   VERSION: ${{ inputs.version || '2026.01.01.1-preview.1' }}
