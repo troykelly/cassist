@@ -2520,3 +2520,63 @@ fn a_new_start_in_the_same_process_leaves_out_whom_it_removed() {
     assert!(player.revoke(grant.id).saved.is_err());
     assert!(disk.start(START + 1).unwrap().accepts(&gone.access_token));
 }
+
+/// Nobody is kept in memory for longer than a start could still find him on the disk.
+#[test]
+fn a_removal_is_forgotten_once_its_save_is_where_a_start_looks() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let anywhere = Directory::new();
+    let kept = || player.authority.lock().unwrap().removals.all().len();
+    let confirm = || {
+        let store = &player.store;
+        let confirmed = store.confirm_removals(&player.authority, &anywhere.descriptor());
+        assert_eq!(confirmed, Ok(true));
+    };
+    // Browsers that pair again, which nobody ever lists as removed.
+    let mut last = None;
+    for _ in 0..100 {
+        let receipt = player.enter(&player.code(Permission::Read), 1, last);
+        last = Some(receipt.unwrap().controller_id);
+        player.advance(1);
+    }
+    assert_eq!(kept(), 99);
+    confirm();
+    assert_eq!(kept(), 0);
+
+    // One that is not saved stays, also beside others that are.
+    let (first, gone) = player.pair(Permission::Setup);
+    let (second, _) = player.pair(Permission::Read);
+    disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+    assert!(player.revoke(first.id).saved.is_err());
+    confirm();
+    assert_eq!(kept(), 1);
+    let removals = Arc::clone(&player.authority.lock().unwrap().removals);
+    let again = disk
+        .start_after(START + 200, Arc::clone(&removals))
+        .unwrap();
+    assert!(!again.accepts(&gone.access_token));
+    // Its first save is without him. Only the look at the place was missing.
+    assert_eq!(removals.all().len(), 1);
+    let confirmed = again
+        .store
+        .confirm_removals(&again.authority, &anywhere.descriptor());
+    assert_eq!(confirmed, Ok(true));
+    assert!(removals.all().is_empty());
+    again.revoke(second.id).saved.unwrap();
+    assert_eq!(
+        removals.all().len(),
+        1,
+        "saved, but nobody has looked where"
+    );
+
+    // Nobody knows whether this one is on the disk. The next complete save tells.
+    disk.plan(&[Outcome::Unknown(true), Outcome::Old(Cause::NoSpace)]);
+    let lost = again.issue(Permission::Setup);
+    again.redeem(&lost, 1).unwrap_err();
+    let confirmed = again
+        .store
+        .confirm_removals(&again.authority, &anywhere.descriptor());
+    assert_eq!(confirmed, Ok(true));
+    assert_eq!(removals.all().len(), 1, "the lost one");
+}

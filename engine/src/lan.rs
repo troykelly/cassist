@@ -441,26 +441,55 @@ impl Controller {
         stored.map_or(&Kind::Client, |stored| &stored.made_for.kind)
     }
 }
-/// Every stored controller that this process has removed. A service that starts again in it
-/// leaves them out, however the one before has ended, and whatever the disk still holds.
-/// IDs are never used again, so nothing is ever taken out here.
+/// The stored controllers that this process has removed and that a start could still find on
+/// the disk. A service that starts again in it leaves them out, however the one before has
+/// ended. IDs are never used again, so one goes from here for good once a complete save is
+/// without it and that save is where the next start looks.
 #[derive(Default)]
-pub struct Removals(std::sync::Mutex<Vec<ControllerId>>);
+pub struct Removals(std::sync::Mutex<Vec<Removal>>);
+
+struct Removal {
+    id: ControllerId,
+    /// Whether a complete save is without it. Where that save is, is another question.
+    is_saved: bool,
+}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Removals {
-    fn list(&self) -> std::sync::MutexGuard<'_, Vec<ControllerId>> {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Removal>> {
         // A list of numbers cannot be half changed.
         let list = self.0.lock();
         list.unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn add(&self, id: ControllerId) {
-        self.list().push(id);
+        self.list().push(Removal {
+            id,
+            is_saved: false,
+        });
     }
 
+    /// One that cannot be read is damage, and not for this to tell.
     fn has(&self, id: &str) -> bool {
-        self.list().iter().any(|gone| gone.wire() == id)
+        ControllerId::parse(id).is_ok_and(|id| self.list().iter().any(|gone| gone.id == id))
+    }
+
+    fn all(&self) -> Vec<ControllerId> {
+        self.list().iter().map(|gone| gone.id).collect()
+    }
+
+    fn saved(&self, ids: &[ControllerId]) {
+        for gone in self.list().iter_mut() {
+            gone.is_saved |= ids.contains(&gone.id);
+        }
+    }
+
+    fn has_saved(&self) -> bool {
+        self.list().iter().any(|gone| gone.is_saved)
+    }
+
+    fn forget_saved(&self) {
+        self.list().retain(|gone| !gone.is_saved);
     }
 }
 
@@ -2071,7 +2100,7 @@ mod durable {
         wall: u64,
         next_number: u32,
         ever_paired: bool,
-        /// Those of `LanAuthority::removed` that it is without.
+        /// All of `Removals`. It is without them.
         removed: Vec<ControllerId>,
         /// `LanAuthority::unsaved` before this snapshot.
         unsaved: bool,
@@ -2093,7 +2122,7 @@ mod durable {
                 wall: authority.last.unix_seconds,
                 next_number: authority.next_number,
                 ever_paired: authority.ever_paired,
-                removed: authority.removed.iter().map(|r| r.controller.id).collect(),
+                removed: authority.removals.all(),
                 unsaved,
                 unsaved_removal,
             })
@@ -2111,6 +2140,7 @@ mod durable {
                 Ok(()) => {
                     authority.saved_wall = self.wall;
                     // Not those that were removed meanwhile.
+                    authority.removals.saved(&self.removed);
                     for removed in &mut authority.removed {
                         removed.is_saved |= self.removed.contains(&removed.controller.id);
                     }
@@ -2384,6 +2414,7 @@ mod durable {
                             if locked.revoke_controller_immediately(replaced) {
                                 locked.removed.pop();
                             }
+                            locked.removals.saved(&[replaced]);
                             (locked.unsaved, locked.unsaved_removal) = due;
                         }
                         Ok(receipt)
@@ -2786,11 +2817,12 @@ mod durable {
 
         /// Whether removals are saved, and only the place of that save has to be checked.
         pub(crate) fn has_saved_removals(&self) -> bool {
-            self.removed.iter().any(|removed| removed.is_saved)
+            self.removed.iter().any(|removed| removed.is_saved) || self.removals.has_saved()
         }
 
         fn forget_saved_removals(&mut self) {
             self.removed.retain(|removed| !removed.is_saved);
+            self.removals.forget_saved();
         }
 
         /// Removed ones without any access, which a restart may bring back. Newest first.
@@ -2860,6 +2892,8 @@ mod durable {
             authority.next_number = loaded.next_number;
             authority.ever_paired = loaded.ever_paired;
             authority.removals = Arc::clone(removals);
+            // Taken before the records are chosen: only these are surely not in the save below.
+            let left_out = removals.all();
             for stored in &loaded.records {
                 if stored.expires_at <= now.unix_seconds || removals.has(&stored.controller_id) {
                     continue;
@@ -2882,6 +2916,7 @@ mod durable {
                 authority.ever_paired,
             )?;
             authority.saved_wall = now.unix_seconds;
+            removals.saved(&left_out);
             let store = PairingStore {
                 instance,
                 moved_with: (loaded.moved && !authority.controllers.is_empty())
