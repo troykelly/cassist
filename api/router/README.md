@@ -1336,8 +1336,9 @@ later engine breaks no older app.
   network, and only the computer that it runs on gets in. The second: nobody gets in over the
   network cards in `cards`. Over the others they do, but not always if such a card is in the same
   network. At most one of the two at a time, and the first one wins.
-  - `cards` has the names of those cards, 0 to 64 plain texts from the system, such as `eth1`. A
-    client shows them only as text. If the list is empty, it names none.
+  - `cards` is always there with these two kinds: the names of such cards, 0 to 64 plain texts from
+    the system, such as `eth1`. It is only to show, as text; who gets in never depends on it. A card
+    that it does not name is not proven to be fine. If the list is empty, a client names none.
   - It comes and goes by itself, but can stay for as long as such a card is there. `setupAt` changes
     then, and when `cards` changes. Nobody confirms it: `confirm_notice` answers `changed: false`,
     and it stays.
