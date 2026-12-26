@@ -28,7 +28,7 @@ PACKAGES = {"release", "release.authority", "release.inventory", "release.flow"}
 # .github/CODEOWNERS must name exactly them. Both are compared at every start.
 OWNER = "@troykelly"
 # What release-build.yml runs or reads from release/. A path with "/" at its end is a whole folder.
-BUILD = {"release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
+BUILD = {"release/checkout.py", "release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
          "release/ha_integration.py", "release/rights/__init__.py", "release/rights/engine.py",
          "release/rights/selections.json", "release/rights/upstream/"}
 OWNED = BUILD | {path for path in MODULES.values() if path} | {
@@ -48,6 +48,8 @@ FOLDERS = {  # Exactly these files, and no others.
 TOP = {"release/__init__.py", "release/versions.py"}
 NAMES = {"__init__", "versions", "authority", "inventory", "flow"}
 NEVER = re.compile(r"(.*/)?(__pycache__/.*|(sitecustomize|usercustomize|conftest)\.py|[^/]*\.(pyc|pyo|so|pth))")
+# cargo and rustup take these by their name alone, from the folder where they are started and from all above it.
+TOOLS = {".cargo", "rust-toolchain", "rust-toolchain.toml"}
 AFTER_APPROVAL = {"approved", "publish", "check"}
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -91,6 +93,18 @@ def check_files(paths):
         beside = [owned for owned in OWNED if owned.endswith(".py") and path != owned
                   and path.startswith((owned[:-3] + "/", owned[:-3] + "."))]
         require(not beside, f"{path}: Python would load it instead of {''.join(beside)}")
+
+
+def check_names(root, commit):
+    """Nothing may bear a name by which Python, cargo or rustup would load it.
+
+    The build shuts these ways itself: Python runs isolated, the compiler is named, and cargo starts at the top, where
+    release/rights/engine.py refuses its configuration. This is the second lock.
+    """
+    paths = git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")[:-1]
+    wrong = sorted({path.split("/")[0] for path in paths if path.split("/")[0].split(".")[0] in sys.stdlib_module_names}
+                   | {path for path in paths if TOOLS & set(path.split("/"))})
+    require(not wrong, f"a tool could load this by its name: {', '.join(wrong)}")
 
 
 def check_list(root, commit):
@@ -159,6 +173,7 @@ def prepare(root, commit, step):
     require(git(root, "cat-file", "-t", commit).strip() == b"commit", "not a commit")
     found = tree(root, commit)
     check_files(found)
+    check_names(root, commit)
     check_list(root, commit)
     check_owners(git(root, "cat-file", "blob", f"{commit}:.github/CODEOWNERS").decode())
     if step in AFTER_APPROVAL:

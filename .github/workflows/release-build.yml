@@ -32,9 +32,15 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash # Has pipefail. Without it, a missing first command would leave a comparison that passes unseen.
+
 env:
   # Made up for this workflow's own runs on pull requests, which keep no files.
   VERSION: ${{ inputs.version || '2026.01.01.1-preview.1' }}
+  # Named here, so that no file in the checkout can choose another compiler.
+  RUSTUP_TOOLCHAIN: 1.100.0
   # Rust 1.100.0 on Debian 12, and Debian 12 alone.
   RUST_IMAGE: rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
   DEBIAN_IMAGE: debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -61,11 +67,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Compare the checkout with the commit
+        # Git's own settings could have changed it unnoticed. Before anything else runs from it.
+        run: git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"
       - name: Fetch the locked dependencies
         # The licence check resolves all four targets.
         run: |
           mkdir "$RUNNER_TEMP/registry" "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/files"
-          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/registry:/usr/local/cargo/registry" -w /src "$RUST_IMAGE" \
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/registry:/usr/local/cargo/registry" -w /src \
+            -e RUSTUP_TOOLCHAIN "$RUST_IMAGE" \
             cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
             --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Fetch the start file for arm64
@@ -78,15 +88,17 @@ jobs:
         run: |
           docker run --rm --network none -v "$PWD:/src:ro" -v "$RUNNER_TEMP/registry:/usr/local/cargo/registry" \
             -v "$RUNNER_TEMP/files:/files" -v "$RUNNER_TEMP/inputs:/inputs:ro" -w /src \
-            -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$RUST_IMAGE" \
+            -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" -e RUSTUP_TOOLCHAIN "$RUST_IMAGE" \
             bash -euo pipefail -c '
               git config --global --add safe.directory /src
               start=()
               [[ $TARGET != aarch64-* ]] || start=(--start-package /inputs/start.deb)
-              python3 -B -m release.engine_build --commit "$COMMIT" --target "$TARGET" "${start[@]}" --output /tmp/input
-              python3 -B -m release.engine_archive pack --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
+              python3 -I -S -B release/engine_build.py --commit "$COMMIT" --target "$TARGET" "${start[@]}" --output /tmp/input
+              python3 -I -S -B release/engine_archive.py pack --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
                 --input /tmp/input --output /files
             '
+      - name: Compare the checkout with the commit again
+        run: git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"
       - name: Note the digest
         id: digest
         run: |
@@ -100,13 +112,13 @@ jobs:
             -e ASSET -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$DEBIAN_IMAGE" bash -euo pipefail -c '
               apt-get -qq -o APT::Update::Error-Mode=any update
               DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends alsa-utils ffmpeg python3
-              python3 -B -m release.engine_archive check --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
+              python3 -I -S -B release/engine_archive.py check --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
                 --output /files
               useradd --create-home listener
               cd /home/listener
               runuser -u listener -- tar -xf "/files/$ASSET"
               exec runuser -u listener -- timeout --kill-after=10s 5m \
-                env PYTHONPATH=/src python3 -B -m release.engine_trial "${ASSET%.tar}/cassist-engine"
+                python3 -I -S -B /src/release/engine_trial.py "${ASSET%.tar}/cassist-engine"
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.version
@@ -128,10 +140,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13.5'
+      - name: Compare the checkout with the commit
+        run: git cat-file blob "$GITHUB_SHA:release/checkout.py" | python3 -I -S -B - "$PWD" "$GITHUB_SHA"
       - name: Pack
         run: |
           mkdir "$RUNNER_TEMP/files"
-          python3 -B -m release.ha_integration --version "$VERSION" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/files"
+          python3 -I -S -B release/ha_integration.py --version "$VERSION" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/files"
       - name: Note the digest
         id: digest
         run: |
