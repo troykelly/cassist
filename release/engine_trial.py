@@ -7,6 +7,9 @@ file. So there are two runs:
 A. Network control off, the real aplay. ALSA records what a card with one fixed format would get.
 B. Network control on, a stand-in for aplay that can record within the limits.
 
+Each first with a fresh player, whose volume nobody has set: it must say 50 and sound an eighth as
+loud. Then with another one that is set to 100, which leaves every sample as it is in the file.
+
 The real aplay with its limits is not tried here. Without a card, ALSA has only its null sink, which
 opens /dev/null for writing alone. The limits refuse that, and a real card does not need it.
 Nor is it shown that a real card works, or that the sound comes at the right time.
@@ -15,6 +18,7 @@ Nor is it shown that a real card works, or that the sound comes at the right tim
 import array
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -57,6 +61,7 @@ TOLD = f"-q -t raw -f S16_LE -r {RATE} -c 2 --buffer-time=200000 --period-time=5
 STAND_IN = Path(__file__).resolve().parents[1] / "engine/tests/local_player.rs"
 CALLS = {"x86_64": {"PREAD": 17, "READ": 0, "MMAP": 9, "PPOLL": 271},
          "aarch64": {"PREAD": 67, "READ": 63, "MMAP": 222, "PPOLL": 73}}
+FRESH, FRESH_LEVEL = 50, .5 ** 3
 HEARD = 1 << 28  # bytes; the file has holes, so it takes no such space
 
 
@@ -80,6 +85,12 @@ def make_track(path):
     subprocess.run(["/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "2",
                     "-i", "pipe:0", str(path)], input=sound, check=True, timeout=LIMIT)
     return sound
+
+
+def quieter(sound, level):
+    """What the output must get at this level, rounded to 16 bits as the engine does it."""
+    return array.array("h", (int(math.copysign(math.floor(abs(value) * level + .5), value))
+                             for value in array.array("h", sound))).tobytes()
 
 
 def filters(process):
@@ -138,7 +149,7 @@ def of_stand_in(root):
         return file.read(size)
 
 
-def trial(engine, root, runtime, run, fault=None):
+def trial(engine, root, runtime, run, fault=None, fresh=False):
     network = run == "B"
     library, recorded, state = root / "library", root / "recorded", root / "state"
     library.mkdir()
@@ -188,6 +199,9 @@ def trial(engine, root, runtime, run, fault=None):
             require("lan" not in status(), "network control is on")
         listed = ask("list")
         require((listed.returncode, listed.stdout) == (0, "noise.flac\n"), "the library is not listed")
+        require(status().get("volume") == FRESH, f"a fresh player does not start at volume {FRESH}")
+        if not fresh:
+            require(ask("volume", "100").returncode == 0, "the volume was refused")
         require(ask("play", "noise.flac").returncode == 0, "the track was refused")
         # Docker itself sets one for every process here. The player adds one only with --state. The
         # stand-in shows that the limits refuse it a socket, not that they refuse everything they should.
@@ -205,11 +219,13 @@ def trial(engine, root, runtime, run, fault=None):
         server.kill()
         server.wait()
     heard = of_stand_in(root) if network else recorded.read_bytes()
+    sound = quieter(sound, FRESH_LEVEL) if fresh else sound
     start = heard.find(sound[:4096])
     require(start >= 0 and start % 4 == 0 and heard[start:start + len(sound)] == sound, OTHER_SOUND)
     require(not any(heard[:start]) and not any(heard[start + len(sound):]), "more sound than in the file")
     before, after = start / 4 / RATE, (len(heard) - start - len(sound)) / 4 / RATE
-    print(f"{RUNS[run]}: {len(sound) // 4} frames exact, silence {before:.3f} s before and {after:.3f} s after", flush=True)
+    volume = f"a fresh player at volume {FRESH}" if fresh else "volume 100"
+    print(f"{RUNS[run]}, {volume}: {len(sound) // 4} frames exact, silence {before:.3f} s before and {after:.3f} s after", flush=True)
 
 
 def check_folder(folder):
@@ -244,14 +260,15 @@ def main():
 
     check_folder(Path(engine).parent)
 
-    def play(run, fault=None):
+    def play(run, fault=None, fresh=False):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory(dir="/dev/shm") as runtime:
             try:
-                trial(engine, Path(root), runtime, run, fault)
+                trial(engine, Path(root), runtime, run, fault, fresh)
             finally:
                 (Path(root) / "state").chmod(0o700)  # The player closes it.
 
     for run in RUNS:
+        play(run, fresh=True)
         play(run)
     for run, noticed in (("A", OTHER_SOUND), ("B", OTHER_FORMAT)):
         for name, fault in FAULTS.items():
