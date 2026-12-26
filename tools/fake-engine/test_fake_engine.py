@@ -2366,6 +2366,16 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'input': 'nobody', 'action': 'stop'}})[1], 'not_found')
         self.assertEqual(send('play')[0].status, 200)  # Nor does a Stop that was refused.
 
+    def test_a_play_that_was_stuck_before_the_stream_began(self):
+        self.begin_page()
+        self.ask('apply', changes=[play()])
+        send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+        stream = self.line(self.stream('a'))['stream']
+        self.assertEqual(send('stop', stream=stream, sentMs=1)[0].status, 200)
+        self.assertEqual(send('play')[1], 'not_received')
+        self.assertEqual(self.server.engine.state()['inputs'][-1]['state'], 'stopped')
+        self.assertEqual(len(self.server.streams()), 1)  # A Stop with its stream ends none.
+
     def test_the_stream_of_another_browser_says_nothing(self):
         self.begin_page(pairing=True)
         self.pair()
