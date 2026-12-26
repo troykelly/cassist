@@ -959,6 +959,15 @@ class LaterReleaseTest(FlowCase):
             with self.subTest(change=change), self.assertRaisesRegex(Invalid, f"^{re.escape(path)}: .*{reason}"):
                 self.prepare("2026.12.24.1")
 
+    def test_a_rehearsal_names_a_bad_record_beside_its_other_reasons(self):
+        path = "release/releases/2026.12.23.1.json"
+        self.source = self.commit({path: json.dumps({**self.first, "version": "2026.12.23.1", "engines": {}}),
+                                   "release/notes.json": "{}"})
+        self.api.green(self.source)
+        _, _, blockers = self.prepare("2026.12.24.1", rehearsal=True)
+        self.assertRegex(run.rehearsal_text(blockers), f"(?s){re.escape(path)}: earlier engines: missing")
+        self.assertRegex(run.rehearsal_text(blockers), "release notes: missing")
+
     def test_target_of_an_earlier_release_is_missing_at_publication(self):
         entry, _, _ = self.prepare("2026.12.24.1")
         run.check_past(self.api, self.git, entry)
