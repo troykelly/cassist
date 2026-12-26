@@ -440,9 +440,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   goes down has `onlyDown: true`:** it never makes any room louder. A room that is quieter already,
   because somebody else turned it down meanwhile, stays as it is. It never carries `expect`. One
   that goes up has `expect` with what was shown when the finger went down, the same in every step:
-  this output, or the group and each of its outputs, and the inputs that were shown there. It is
-  compared only if the step would make a room louder. `setVolume` in `apply` has `onlyDown` too.
-  Outside `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
+  this output, or the group and each of its outputs, every bus that leads to one of them, also an
+  empty one, and the inputs that were shown there. So nobody makes a sound louder that he has not
+  seen. It is compared only if the step would make a room louder. `setVolume` in `apply` has
+  `onlyDown` too. Outside `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
   turning down and up again. Each output has one remembered value, for all its groups and without
@@ -735,16 +736,17 @@ longer *lead*). The design:
     also not with `mute: false`, no `setRoutes`, no `setGroup`, no volume, no command for another
     line or room, and no further restart. An `unroute` takes the silent route away; if a person or
     an automation then sends the line there anew, that is an ordinary route and is heard. In one
-    list it is not: a pair that was silent before the list stays silent after it, unless the `route`
-    itself fulfils the conditions above. A command that wanted sound and left the line silent,
-    because one of the two was missing or it is older than this start, is a success with the warning
-    `still_silent_after_crash` (an old `engineInstance` gets `outcome_unknown`, as always). A client
-    then asks the person whether the sound is wanted now; it never sends the old wish again with new
-    details by itself. In that answer `changed` is false unless something else was changed, such as
-    the gain. So a script of one's own over HTTP needs both too. After it, a route that somebody had
-    muted is still muted, and a client says so. If the line goes into a bus, the pair is line and
-    bus, so the reason stands at that route and the button at the room sends it: the line comes back
-    in every room of that bus, and a client says so before the tap.
+    list it is not: a pair that was silent before the list and is there after it stays silent,
+    unless a `route` or a `crossfade` in this list fulfils the conditions above. A command that
+    wanted sound and left the line silent, because one of the two was missing or it is older than
+    this start, is a success with the warning `still_silent_after_crash` (an old `engineInstance`
+    gets `outcome_unknown`, as always). A client then asks the person whether the sound is wanted
+    now; it never sends the old wish again with new details by itself. In that answer `changed` is
+    false unless something else was changed, such as the gain. So a script of one's own over HTTP
+    needs both too. After it, a route that somebody had muted is still muted, and a client says so.
+    If the line goes into a bus, the pair is line and bus, so the reason stands at that route and
+    the button at the room sends it: the line comes back in every room of that bus, and a client
+    says so before the tap.
   - **No client sends a `route` by itself,** neither after a reconnect nor after a new
     `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
     wish of a person. An AI agent sends it only if the person asked for that sound in the

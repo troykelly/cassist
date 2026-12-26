@@ -2188,7 +2188,7 @@
       "propertyNames": {
        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
       },
-      "description": "Only with percent, for a slider that goes up: the revisions shown when the finger went down, of this output, or of the group and its outputs, and of the inputs shown there. Compared only if a room would get louder."
+      "description": "Only with percent, for a slider that goes up: the revisions shown when the finger went down, of this output, or of the group and its outputs, of every bus that leads there, and of the inputs shown there. Compared only if a room would get louder."
      },
      "percent": {
       "type": "integer",

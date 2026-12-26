@@ -509,7 +509,8 @@ class Router(unittest.TestCase):
     def test_a_step_down_makes_nobody_louder(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         self.assertIn('has `onlyDown: true`:** it never makes any room louder', text)
-        self.assertIn('stays silent after it, unless the `route` itself', text)
+        self.assertIn('every bus that leads to one of them, also an empty one', text)
+        self.assertIn('stays silent, unless a `route` or a `crossfade` in this list fulfils', text)
         for case in EXAMPLES['output']['request']['valid']:
             self.assertFalse(case['body'].get('onlyDown') and 'expect' in case['body'], case['note'])
         volume, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'setVolume']
