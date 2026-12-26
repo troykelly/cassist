@@ -45,7 +45,7 @@
     <string name="remove_all">Remove everything</string>
     <string name="remove_failed">The pairing could not be deleted completely from this phone. Try again.\n\nCassist may still have it too. Somebody who may change its settings can remove it on Cassist’s web page, under the paired devices. Cassist’s guide shows how. If you are not sure which one it is, leave it. It ends by itself.</string>
     <string name="leftover_title">Check for a leftover pairing</string>
-    <string name="leftover_text">Pairing was not finished, so Cassist may have a pairing that nobody uses.\n\nSomebody who may change its settings can look on Cassist’s web page, under the paired devices, and remove one that was made just now and never used. Cassist’s guide shows how.\n\nThen choose Done. To pair, use a new code.</string>
+    <string name="leftover_text">It is not known if that worked. Choose Done, then make a new code and try again.\n\nCassist may now have one pairing too many. Normally nobody can use it, and it ends by itself after about 90 days without use. But if the list of paired devices shows a second entry with this name in use, and it is not a device of yours, remove it.</string>
     <string name="remove_title">Remove Cassist from this phone?</string>
     <string name="remove_text">This phone forgets Cassist. The music does not stop.\n\nCassist may keep the pairing. Somebody who may change its settings can remove it on Cassist’s web page, under the paired devices. Cassist’s guide shows how. If you are not sure which one it is, leave it. It ends by itself.</string>
     <string name="options_title">Settings</string>
