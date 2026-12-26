@@ -1280,7 +1280,7 @@
          "propertyNames": {
           "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
          },
-         "description": "Only for setVolume. What each output was set to. A device can report something else later."
+         "description": "Only for setVolume. What each output was set to, or has if the step left it as it was. A device can report something else later."
         },
         "warning": {
          "anyOf": [
@@ -2298,7 +2298,7 @@
       "propertyNames": {
        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
       },
-      "description": "What each output was set to. A device can report something else later."
+      "description": "What each output was set to, or has if the step left it as it was. A device can report something else later."
      },
      "repeated": {
       "type": "boolean"
