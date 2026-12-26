@@ -234,6 +234,20 @@ class RepairsTest(RuntimeCase):
         await self.try_after(DAY)
         self.assertEqual(self.issues(), {"no_connection"})
 
+    async def test_a_reason_is_told_and_leaves_no_other_one_beside_it(self):
+        await self.live()
+        seen = self.engine._seen
+        with patch.object(self.engine, "_seen", lambda: seen() | {"fromTheFuture": 1}):
+            await self.engine.publish(self.engine.snapshot)  # one message that nobody can read
+            await self.attempt_failed()
+        self.assertEqual((self.player.access, self.issues()), (Access.WAITING, {"update_needed"}))
+        # Whoever shows it hears of it, although the connection was missing already.
+        told = []
+        self.player.subscribe(lambda: told.append((self.player.access, status(self.player))))
+        self.engine.upgrade = no_access()
+        await self.try_after(60)
+        self.assertEqual((told, self.issues()), ([(Access.WAITING, "limit_unknown")], set()))
+
     async def test_no_access_for_now_proves_a_player_never_live(self):
         flow = await self.not_confirmed(watched=False)
         self.engine.upgrade = no_access()

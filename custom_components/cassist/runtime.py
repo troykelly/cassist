@@ -517,7 +517,9 @@ class PlayerRuntime:
             if self.no_access is None:
                 self._check_silence()
             else:
-                self._end_silence()  # the player answered, and said why
+                # The player answered, and said why. A repair with another reason would contradict that.
+                self._end_silence()
+                self._set_issue(issues.UPDATE_NEEDED, False)
         else:
             # The contract forbids another attempt; a reload makes one.
             self._drop_link()

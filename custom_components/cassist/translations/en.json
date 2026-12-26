@@ -25,8 +25,8 @@
         "submit": "Try again"
       },
       "reauth_removed": {
-        "title": "Access no longer works",
-        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "title": "Access no longer works: {name}",
+        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for about 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -76,7 +76,7 @@
       "no_player_again": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**."
     },
     "create_entry": {
-      "default": "Paired. The pairing stays valid while it is used. It ends 90 days after the last use, or when you remove it on the computer that plays."
+      "default": "Paired. The pairing stays valid while it is used. It ends about 90 days after the last use, or when you remove it on the computer that plays."
     }
   },
   "issues": {

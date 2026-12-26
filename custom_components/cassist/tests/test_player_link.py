@@ -29,6 +29,8 @@ from custom_components.cassist._player_types import (
 from custom_components.cassist.tests.fake_engine import EXAMPLES, HOLD, FakeEngine
 from custom_components.cassist.tests.loopback_fixture import (
     NO_ACCESS_LATER,
+    UPGRADE_DENIAL,
+    UPGRADE_RATE_LIMITED,
     b64,
     no_access,
 )
@@ -261,6 +263,15 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(answer=answer):
                 self.engine.upgrade = answer
+                await self.refused(client.ProtocolFailure)
+
+    async def test_only_that_answer_may_hold_any_number(self):
+        for answer in (UPGRADE_DENIAL, UPGRADE_RATE_LIMITED):
+            head, body = answer.split(b"\r\n\r\n")
+            changed = body.replace(b"}", b',"more":1.5}')
+            self.engine.upgrade = head.replace(b"Length: %d" % len(body), b"Length: %d" % len(changed)) + b"\r\n\r\n" + changed
+            # Even if the names of the fields did not matter.
+            with self.subTest(answer=answer), patch.object(client, "_fields", lambda value, _: True):
                 await self.refused(client.ProtocolFailure)
 
     async def test_no_answer_and_no_server(self):
