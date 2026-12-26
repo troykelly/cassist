@@ -79,7 +79,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 | `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
-| `source` | `source_user_refused`, only if `CASSIST_SOURCE_USER` or `CASSIST_SOURCE_SOCKET` makes no sense. The [service for books](#source-service) is not asked then. Music plays all the same |
+| `source` | `source_user_refused`, only if `CASSIST_SOURCE_USER` or `CASSIST_SOURCE_SOCKET` makes no sense. The [service for books](#source-service) is not asked then. Or `source_other_version`, if that service last gave an answer that only a newer player can read. Books and music servers are not available then until the next version. Music plays all the same |
 | `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known. `running` with the `reason` `home_network_unknown` means that only this computer gets in for now, because the player cannot read its network |
 
 All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a

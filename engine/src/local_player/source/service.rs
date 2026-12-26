@@ -4,6 +4,10 @@
 //! It reads the key once, at its start. So it can start before a player with
 //! network control and stay, although the account file is not opened then. Nobody
 //! gets the key, the address or a connection from it: only names, and copies.
+//!
+//! **The two sides can be of different versions,** also for weeks: after an update that failed,
+//! only the player goes back. So a request says which form of the answers it can read, as
+//! [`PROTOCOL`], and [`line`] is the one place that keeps to it.
 
 use super::{
     cache::{self, Cache, Label},
@@ -18,7 +22,8 @@ use crate::{
     local_player::protocol::{IO_LIMIT, MAX_REQUEST, MAX_RESPONSE},
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -30,7 +35,10 @@ use std::{
             net::{SocketAddr, UnixDatagram},
         },
     },
-    sync::PoisonError,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        PoisonError,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -42,12 +50,23 @@ use tokio::{
 
 const MAX_CONNECTIONS: usize = 8;
 
+/// What this version knows of the answers. A request without a number is of version 1.
+///
+/// Raise it with every new kind of answer, word of refusal, and field that changes what the
+/// others mean, and send that only to a request with the new number. A player leaves out any
+/// other field that it does not know, but the bytes for an old number stay as they were.
+const PROTOCOL: u64 = 2;
+
 pub(super) const NOT_RUNNING: Problem = "\
 No source service is running for this user. Start one with \"player source serve\",
 or name the account with --account.";
 const ENDED: Problem = "\
 The source service gave no usable answer. It may have stopped, or be of another
 version than this command. Restart it.";
+/// It answered well, but in a form that only a newer player knows.
+const NEWER: Problem = "Books and music servers are not available until the next version.";
+/// The same as a name. Paired devices of this player do not know it.
+pub(in crate::local_player) const OTHER_VERSION: shelf::Refusal = "source_other_version";
 /// A device waits for 5 seconds, and the player needs a part of them.
 const DEVICE_LIMIT: Duration = Duration::from_secs(3);
 /// The part of it for others who ask the server.
@@ -56,6 +75,8 @@ const ASKING_LIMIT: Duration = Duration::from_secs(1);
 const CHECK_LIMIT: Duration = Duration::from_secs(5);
 /// While somebody follows a copy.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// Without a word for so long, the service hangs.
+const SILENCE: Duration = Duration::from_secs(30);
 pub(super) const UNREACHABLE: shelf::Refusal = "source_unavailable";
 /// And the part for the server itself. Better a copy without its place than nothing.
 const SERVER_LIMIT: Duration = Duration::from_millis(1_700);
@@ -97,8 +118,9 @@ pub(super) enum Request {
     },
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
+/// A player ignores fields that it does not know.
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 enum Answer {
     Text(String),
     Problem(String),
@@ -109,11 +131,63 @@ enum Answer {
     Percent(u8),
     /// A name that the player knows.
     Refused(String),
+    /// Since version 2: still at it, but there is no percentage.
+    Waiting {},
+}
+
+/// The answer as a player of that version can read it. `None` if there is nothing to say to it.
+fn line(answer: &Answer, protocol: u64) -> Option<Vec<u8>> {
+    let since = match answer {
+        Answer::Text(_)
+        | Answer::Problem(_)
+        | Answer::Rows(_)
+        | Answer::Copy(_)
+        | Answer::Missing {}
+        | Answer::Percent(_)
+        | Answer::Refused(_) => 1,
+        Answer::Waiting {} => 2,
+    };
+    if since > protocol {
+        return None;
+    }
+    let mut line = serde_json::to_vec(answer).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
+/// A request, with the version of whoever asks.
+#[derive(Serialize)]
+struct Asked<'a> {
+    protocol: u64,
+    #[serde(flatten)]
+    request: &'a Request,
+}
+
+impl Asked<'_> {
+    fn line(request: &Request) -> Option<Vec<u8>> {
+        let protocol = PROTOCOL;
+        let mut line = serde_json::to_vec(&Asked { protocol, request }).ok()?;
+        line.push(b'\n');
+        Some(line)
+    }
+}
+
+/// The version, and the request unless that version is a newer one. `None` for anything else.
+fn read_request(line: &[u8]) -> Option<(u64, Option<Request>)> {
+    let mut fields: Map<String, Value> = serde_json::from_slice(line).ok()?;
+    let protocol = match fields.remove("protocol") {
+        Some(number) => number.as_u64().filter(|number| *number > 0)?,
+        None => 1,
+    };
+    if protocol > PROTOCOL {
+        return Some((protocol, None));
+    }
+    let request = serde_json::from_value(Value::Object(fields)).ok()?;
+    Some((protocol, Some(request)))
 }
 
 /// What the player has to know of a copy.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, PartialEq, Serialize)]
 pub(in crate::local_player) struct Copy {
     /// Of its folder.
     pub(in crate::local_player) name: String,
@@ -135,6 +209,30 @@ struct Service<'a> {
     /// The last one of these that failed, until somebody was told.
     failed: std::sync::Mutex<Option<Target>>,
     user: u32,
+}
+
+/// What whoever follows a copy was told, and when.
+struct Told {
+    percent: Option<u8>,
+    at: Instant,
+}
+
+impl Told {
+    fn new(at: Instant) -> Self {
+        Self { percent: None, at }
+    }
+
+    /// What to say now, if anything. Since version 2 this is never silent for long, so that
+    /// whoever waits can tell a slow copy from a service that hangs.
+    fn next(&mut self, percent: Option<u8>, protocol: u64, now: Instant) -> Option<Answer> {
+        let is_quiet = now.saturating_duration_since(self.at) >= PROGRESS_EVERY;
+        let is_new = percent != self.percent && (is_quiet || self.percent.is_none());
+        if !is_new && (protocol < 2 || !is_quiet) {
+            return None;
+        }
+        (self.percent, self.at) = (percent, now);
+        Some(percent.map_or(Answer::Waiting {}, Answer::Percent))
+    }
 }
 
 /// Runs until it is dropped, which ends every copy.
@@ -196,11 +294,19 @@ impl Service<'_> {
         }
         let mut stream = BufReader::new(stream);
         let read = timeout(IO_LIMIT, read_line(&mut stream, MAX_REQUEST as u64));
-        let Ok(Some(request)) = read.await else {
+        let read = read.await.ok().flatten();
+        let Some((protocol, request)) = read.and_then(|line| read_request(&line)) else {
+            return;
+        };
+        let Some(request) = request else {
+            // Every version knows this kind of answer.
+            let refused = line(&Answer::Refused(OTHER_VERSION.to_owned()), 1);
+            let refused = refused.unwrap_or_default();
+            let _ = timeout(IO_LIMIT, stream.get_mut().write_all(&refused)).await;
             return;
         };
         if let Request::Follow { path } = &request {
-            return self.follow(stream.into_inner(), path).await;
+            return self.follow(stream.into_inner(), path, protocol).await;
         }
         let mut more = [0];
         let result = tokio::select! {
@@ -212,8 +318,7 @@ impl Service<'_> {
             Ok(answer) => answer,
             Err(problem) => Answer::Problem(problem.into()),
         };
-        if let Ok(mut line) = serde_json::to_vec(&answer) {
-            line.push(b'\n');
+        if let Some(line) = line(&answer, protocol) {
             let _ = timeout(IO_LIMIT, stream.get_mut().write_all(&line)).await;
         }
     }
@@ -248,17 +353,16 @@ impl Service<'_> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn follow(&self, stream: UnixStream, path: &str) {
+    async fn follow(&self, stream: UnixStream, path: &str, protocol: u64) {
         let (mut read, mut write) = stream.into_split();
         let (done, total) = (Cell::new(0_u64), Cell::new(None));
         let mut copy = std::pin::pin!(self.copy_for(path, &done, &total));
-        let mut told: Option<(u8, Instant)> = None;
+        let mut told = Told::new(Instant::now());
         let mut more = [0];
         let mut send = async |answer: &Answer| {
-            let Ok(mut line) = serde_json::to_vec(answer) else {
-                return false;
+            let Some(line) = line(answer, protocol) else {
+                return true;
             };
-            line.push(b'\n');
             matches!(timeout(IO_LIMIT, write.write_all(&line)).await, Ok(Ok(())))
         };
         loop {
@@ -273,18 +377,14 @@ impl Service<'_> {
                 }
                 _ = read.read(&mut more) => return,
                 () = sleep(Duration::from_secs(1)) => {
-                    let Some(total) = total.get().filter(|total| *total > 0) else {
-                        continue;
-                    };
-                    let percent = (done.get().saturating_mul(100) / total).min(100) as u8;
-                    let due = told.is_none_or(|(last, at)| {
-                        last != percent && at.elapsed() >= PROGRESS_EVERY
-                    });
-                    if due {
-                        if !send(&Answer::Percent(percent)).await {
+                    let total = total.get().filter(|total| *total > 0);
+                    let percent = total
+                        .map(|total| (done.get().saturating_mul(100) / total).min(100) as u8);
+                    let due = told.next(percent, protocol, Instant::now());
+                    if let Some(answer) = due {
+                        if !send(&answer).await {
                             return;
                         }
-                        told = Some((percent, Instant::now()));
                     }
                 }
             }
@@ -308,8 +408,9 @@ impl Service<'_> {
         })?;
         let file = chosen(originals.tracks(), file)?;
         shelf::check(originals.tracks())?;
-        total.set(originals.bytes());
         let _copying = self.copying.lock().await;
+        // Only now: while another copy is made, there is no percentage of this one.
+        total.set(originals.bytes());
         let name = self.cache.get(&target, &originals, done).await;
         Ok(Copy {
             name: name.map_err(cache::refusal)?,
@@ -501,14 +602,38 @@ fn place(originals: &Originals<'_>) -> Option<(usize, u64)> {
     Some((start.file, start.milliseconds))
 }
 
-async fn read_line<T: DeserializeOwned>(
-    stream: &mut BufReader<UnixStream>,
-    limit: u64,
-) -> Option<T> {
+/// Without its end. `None` if that did not come.
+async fn read_line(stream: &mut BufReader<UnixStream>, limit: u64) -> Option<Vec<u8>> {
     let mut line = Vec::new();
     stream.take(limit).read_until(b'\n', &mut line).await.ok()?;
-    let line = line.strip_suffix(b"\n")?;
-    serde_json::from_slice(line).ok()
+    line.pop_if(|end| *end == b'\n')?;
+    Some(line)
+}
+
+/// Whether the last answer was one that only a newer player can read.
+static IS_NEWER: AtomicBool = AtomicBool::new(false);
+
+/// For the status of the player.
+pub(in crate::local_player) fn problem_of_version() -> Option<&'static str> {
+    IS_NEWER.load(Ordering::Relaxed).then_some(OTHER_VERSION)
+}
+
+fn read_answer(line: &[u8]) -> Result<Answer, Problem> {
+    let answer = understand(line);
+    // Whatever is only broken says nothing about the version.
+    if answer != Err(ENDED) {
+        IS_NEWER.store(answer == Err(NEWER), Ordering::Relaxed);
+    }
+    answer
+}
+
+fn understand(line: &[u8]) -> Result<Answer, Problem> {
+    match serde_json::from_slice(line) {
+        Ok(Answer::Refused(name)) if known(&name).is_none() => Err(NEWER),
+        Ok(answer) => Ok(answer),
+        Err(_) if serde_json::from_slice::<IgnoredAny>(line).is_ok() => Err(NEWER),
+        Err(_) => Err(ENDED),
+    }
 }
 
 pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
@@ -569,18 +694,28 @@ pub(in crate::local_player) fn ready(
 /// copy.
 pub(in crate::local_player) fn follow(
     path: &str,
-    mut ended: oneshot::Receiver<()>,
+    ended: oneshot::Receiver<()>,
     tell: impl Fn(Option<u8>),
 ) -> Option<Result<Copy, &'static str>> {
+    match Meeting::service() {
+        Ok(service) => follow_at(service, path, ended, tell, PROGRESS_EVERY, SILENCE),
+        Err(_) => Some(Err(UNREACHABLE)),
+    }
+}
+
+fn follow_at(
+    Meeting { socket, user }: Meeting,
+    path: &str,
+    mut ended: oneshot::Receiver<()>,
+    tell: impl Fn(Option<u8>),
+    every: Duration,
+    silence: Duration,
+) -> Option<Result<Copy, &'static str>> {
     let lost = Some(Err(UNREACHABLE));
-    let Ok(Meeting { socket, user }) = Meeting::service() else {
-        return lost;
-    };
     let path = path.to_owned();
-    let Ok(mut line) = serde_json::to_vec(&Request::Follow { path }) else {
+    let Some(line) = Asked::line(&Request::Follow { path }) else {
         return lost;
     };
-    line.push(b'\n');
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -594,18 +729,26 @@ pub(in crate::local_player) fn follow(
         }
         stream.write_all(&line).await.ok()?;
         let mut lines = BufReader::new(stream.take(MAX_RESPONSE)).lines();
+        let mut heard = Instant::now();
         loop {
             let line = tokio::select! {
                 line = lines.next_line() => line.ok()??,
-                () = sleep(PROGRESS_EVERY) => {
+                () = sleep(every) => {
+                    // Leaving ends the copy, if there is one.
+                    if heard.elapsed() >= silence {
+                        return None;
+                    }
                     tell(None);
                     continue;
                 }
             };
-            match serde_json::from_str(&line).ok()? {
-                Answer::Percent(percent) => tell(Some(percent.min(100))),
-                Answer::Copy(copy) => return Some(Ok(copy)),
-                Answer::Refused(name) => return Some(Err(known(&name).unwrap_or(UNREACHABLE))),
+            heard = Instant::now();
+            match read_answer(line.as_bytes()) {
+                Ok(Answer::Percent(percent)) => tell(Some(percent.min(100))),
+                Ok(Answer::Waiting {}) => tell(None),
+                Ok(Answer::Copy(copy)) => return Some(Ok(copy)),
+                Ok(Answer::Refused(name)) => return Some(Err(known(&name).unwrap_or(UNREACHABLE))),
+                Err(NEWER) => return Some(Err(OTHER_VERSION)),
                 _ => return None,
             }
         }
@@ -619,10 +762,11 @@ pub(in crate::local_player) fn follow(
 }
 
 fn refused(answer: Result<Answer, Problem>) -> &'static str {
-    let Ok(Answer::Refused(name)) = answer else {
-        return shelf::FAILED;
-    };
-    known(&name).unwrap_or(shelf::FAILED)
+    match answer {
+        Ok(Answer::Refused(name)) => known(&name).unwrap_or(shelf::FAILED),
+        Err(NEWER) => OTHER_VERSION,
+        _ => shelf::FAILED,
+    }
 }
 
 fn known(name: &str) -> Option<&'static str> {
@@ -641,8 +785,7 @@ fn known(name: &str) -> Option<&'static str> {
 /// Not inside a runtime: see `current_user`.
 fn exchange(request: &Request, limit: Option<Duration>) -> Result<Answer, Problem> {
     let Meeting { socket, user } = Meeting::service()?;
-    let mut line = serde_json::to_vec(request).map_err(|_| INTERNAL)?;
-    line.push(b'\n');
+    let line = Asked::line(request).ok_or(INTERNAL)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -653,9 +796,8 @@ fn exchange(request: &Request, limit: Option<Duration>) -> Result<Answer, Proble
             return Err(NOT_RUNNING);
         }
         stream.write_all(&line).await.map_err(|_| ENDED)?;
-        read_line(&mut BufReader::new(stream), MAX_RESPONSE)
-            .await
-            .ok_or(ENDED)
+        let line = read_line(&mut BufReader::new(stream), MAX_RESPONSE).await;
+        read_answer(&line.ok_or(ENDED)?)
     };
     runtime.block_on(async {
         match limit {
@@ -664,3 +806,6 @@ fn exchange(request: &Request, limit: Option<Duration>) -> Result<Answer, Proble
         }
     })
 }
+
+#[cfg(test)]
+mod tests;
