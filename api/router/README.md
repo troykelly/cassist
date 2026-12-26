@@ -742,7 +742,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   or lower level. Four limits are known. Over two connections whose clients send `sentMs`, a Play
   that was sent normally up to 2 seconds before a Stop, and arrives after it, can still begin; the
   longer its connection was silent, the more, for example up to 8 seconds after four hours (section
-  9); another Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has
+  9). To that come the up to 99 milliseconds that the client itself may need before it sends. Another
+  Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has
   no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
   arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
   volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut,

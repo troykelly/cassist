@@ -291,7 +291,7 @@
     {"note": "Only checked: this would end", "body": {"changed": false, "results": [{"id": "out-kitchen"}], "wouldEnd": ["rt-1"], "wouldInterrupt": []}},
     {"note": "Accepted, with a warning", "body": {"results": [{"id": "rt-9", "warning": {"code": "members_unknown", "message": "This speaker group may contain a speaker that already plays this."}}]}},
     {"note": "The disk refuses: a new player and its route hold until the next start", "body": {"results": [{"id": "in-player-9"}], "saved": "not_on_disk"}},
-    {"note": "The route wanted sound, but it could be older than the crash", "body": {"changed": false, "results": [{"changed": false, "id": "rt-1", "warning": {"code": "still_silent_after_crash", "message": "This line is still silent after a crash, and nothing was turned on. If the person asked for this sound, read state and send the route again with a new requestId, its engineInstance and ageMs 0."}}]}},
+    {"note": "The route wanted sound, but it could be older than the crash", "body": {"changed": false, "results": [{"changed": false, "id": "rt-1", "warning": {"code": "still_silent_after_crash", "message": "This line is still silent after a crash, and nothing was turned on. If the person asked for this sound, read state and ask whether it is still wanted. If so, send the route again with a new requestId, its engineInstance and the ageMs since the answer."}}]}},
     {"note": "With forUndo: what began, what ended, and what a stop silenced", "body": {"results": [{}, {"id": "rt-9"}], "began": ["rt-9"], "ended": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "gain": -60, "mute": false}], "revisions": {"in-player-1": "i-2", "out-kitchen": "k-2"}, "silenced": ["out-bath"]}},
     {"note": "Quieter, but the disk has not answered in time", "body": {"results": [{}], "saved": "still_saving"}},
     {"note": "The same, and a crash alone could bring the sound back", "body": {"results": [{"id": "in-player-1"}, {"warning": {"code": "not_guarded_yet", "message": "This is off or quieter now, but not saved yet. After a crash or a power cut it could be as it was before."}}], "saved": "still_saving"}},
@@ -361,7 +361,7 @@
     {"note": "The music pauses, the studio line goes on", "body": {"warning": {"code": "live_goes_on", "message": "Live sound cannot be paused, and is still heard there."}}},
     {"note": "The room stops, but an unknown speaker group plays", "body": {"warning": {"code": "may_still_play", "message": "A speaker group whose members are not known is playing. If this room is in it, it may still play."}}},
     {"note": "The studio line ends in all speakers of the Google group", "body": {"warning": {"code": "whole_group", "message": "All speakers of this Google group are silent now."}}},
-    {"note": "A Stop without its age is done all the same", "body": {"changed": true, "warning": {"code": "age_missing", "message": "Done, because it makes nothing louder. Send ageMs with every requestId, 0 at the first try. Without it, anything else is refused."}}}
+    {"note": "A Stop without its age is done all the same", "body": {"changed": true, "warning": {"code": "age_missing", "message": "Done, because it makes nothing louder. Send ageMs with every requestId: the milliseconds since the wish. Without it, anything else is refused."}}}
    ],
    "invalid": []
   }
@@ -385,7 +385,7 @@
    "valid": [
     {"note": "What each room of a group was set to", "body": {"volumes": {"out-kitchen": 45, "out-living": 22}}},
     {"note": "Taken", "body": {}},
-    {"note": "Turned down without its age", "body": {"changed": true, "volumes": {"out-kitchen": 20}, "warning": {"code": "age_missing", "message": "Done, because it makes nothing louder. Send ageMs with every requestId, 0 at the first try. Without it, anything else is refused."}}}
+    {"note": "Turned down without its age", "body": {"changed": true, "volumes": {"out-kitchen": 20}, "warning": {"code": "age_missing", "message": "Done, because it makes nothing louder. Send ageMs with every requestId: the milliseconds since the wish. Without it, anything else is refused."}}}
    ],
    "invalid": []
   }
@@ -404,7 +404,7 @@
     {"note": "How old is this wish?", "body": {"code": "invalid_request", "message": "This request is not valid.", "next": "Compare it with the description of the operation.", "field": "ageMs"}},
     {"note": "Too late for the next page", "body": {"code": "cursor_expired", "message": "This page is no longer kept.", "next": "Begin again without a cursor.", "field": "cursor"}},
     {"note": "An address at home that nobody allowed", "body": {"code": "host_not_allowed", "message": "This address in the home network is not allowed.", "next": "The owner can allow it in the setup.", "change": 0, "field": "source"}},
-    {"note": "Somebody else was there meanwhile", "body": {"code": "newer_command", "message": "Something else was done there since.", "next": "Nothing was done. Ask the user whether it is still wanted. If so, send it with a new requestId and ageMs 0."}},
+    {"note": "Somebody else was there meanwhile", "body": {"code": "newer_command", "message": "Something else was done there since.", "next": "Nothing was done. Ask the user whether it is still wanted. If so, send it with a new requestId and the ageMs since the answer."}},
     {"note": "It arrived, and takes its time", "body": {"code": "still_working", "message": "This request arrived, and is still being worked on.", "next": "Ask again with the same requestId. Do not send it as a new request."}},
     {"note": "Every wrong field at once", "body": {"code": "fields_invalid", "message": "Some fields need another value.", "next": "See `fields`.", "fields": [{"key": "sender", "code": "not_an_address", "message": "This is no address. It looks like 192.0.2.10."}, {"key": "delay", "code": "too_small", "message": "This number is too small."}]}},
     {"note": "A question to the person", "body": {"code": "fields_invalid", "message": "Some fields need another value.", "next": "See `fields`.", "fields": [{"key": "url", "code": "hidden_part", "message": "This address has a hidden part. If it contains a password, do not use it: anybody in your network can read it.", "confirm": "hidden_part"}]}},
