@@ -254,9 +254,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     is in sync. If that never happens, because an address fails or a sender is missing, the old
     sound stays, and the route of `in` shows the reason. A client shows that, and does not wait for
     an end. The one exception is a drive that is lost during the fade (section 5). What else plays
-    there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
-    and `mute: true` ends silent, and that gain counts when it is heard again. A player that comes
-    in starts only if the list says so (`transport`).
+    there stays, so a crossfade is never `output_busy`. A `fade` with `gain` and `mute: true` ends
+    silent, and that gain counts when it is heard again. A player that comes in starts only if the
+    list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
 - **Several clients:** `expect: {ID: REVISION}` for the inputs, outputs, buses and groups that a
@@ -897,10 +897,10 @@ longer *lead*). The design:
     otherwise: a copy or a search that would start by itself is `held`, a list only takes `end` and
     `next` by itself, `playHere` finds the player not idle, a song that was already fetched does not
     begin, and a speaker that comes back within its 10 seconds starts nothing. In a crossfade, `in`
-    has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone.
-    If both come from the same drive, both end so, a moment apart. Said openly: a drive in the
-    network that just does not answer is noticed only after about 15 seconds. If the crossfade is
-    over before that, it has ended as usual: `out` is gone, `in` is paused, and neither side is heard.
+    has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone. If
+    both come from the same drive, both end so, a moment apart. Said openly: a drive in the network
+    that just does not answer is noticed only after about 15 seconds. If the crossfade is over
+    before that, it has ended as usual: `out` is gone, `in` is paused, and neither side is heard.
     `stop` is no `changed: false` here: the player is `stopped`, the `reason` goes, and the list
     stays.
   - **The drive, or the way to it, is lost:** the player stops when the sound that was read already
@@ -920,11 +920,11 @@ longer *lead*). The design:
     `permission_denied`. If reading an open file fails, the engine reads it once more at another
     place. If that works, only this file is bad; if not, the drive is lost. `file_damaged` is a file
     that ends too early, cannot be decoded, has such a bad spot, or is no ordinary file any more,
-    also a link in its place. **The third in a row stops the player,**
-    with the word of that one; it stays the present song and is not in `skipped`. The same if the
-    list ends before the third, and no song reached its real end since the first of them: also a
-    list of one song. With `repeat` too, the list does not go round. This goes before `failed`, with
-    which such a list ends in section 11.
+    also a link in its place. **The third in a row stops the player,** with the word of that one; it
+    stays the present song and is not in `skipped`. The same if the list ends before the third, and
+    no song reached its real end since the first of them: also a list of one song. With `repeat`
+    too, the list does not go round. This goes before `failed`, with which such a list ends in
+    section 11.
   - The row counts songs in the order of playing, each once for the player, however many rooms hear
     it, and not one that was only fetched early; a part of a book is a song here. A song that was
     heard to its real end begins it anew, and so does every `play`, `next`, `previous` or `resume`
