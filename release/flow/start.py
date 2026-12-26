@@ -48,6 +48,8 @@ FOLDERS = {  # Exactly these files, and no others.
 TOP = {"release/__init__.py", "release/versions.py"}
 NAMES = {"__init__", "versions", "authority", "inventory", "flow"}
 NEVER = re.compile(r"(.*/)?(__pycache__/.*|(sitecustomize|usercustomize|conftest)\.py|[^/]*\.(pyc|pyo|so|pth))")
+# At the top of the repository, tools take these by their name alone: cargo and rustup, wherever they are started there.
+TOOLS = {".cargo", "rust-toolchain"}
 AFTER_APPROVAL = {"approved", "publish", "check"}
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -91,6 +93,17 @@ def check_files(paths):
         beside = [owned for owned in OWNED if owned.endswith(".py") and path != owned
                   and path.startswith((owned[:-3] + "/", owned[:-3] + "."))]
         require(not beside, f"{path}: Python would load it instead of {''.join(beside)}")
+
+
+def check_top(root, commit):
+    """Nothing at the top may bear a name by which Python, cargo or rustup would load it. The build starts there.
+
+    The build shuts these ways itself: Python runs isolated, and the compiler is named. This is the second lock.
+    """
+    names = git(root, "ls-tree", "-z", "--name-only", commit).decode().split("\0")[:-1]
+    wrong = sorted(name for name in names if name.split(".")[0] in sys.stdlib_module_names
+                   or name in TOOLS or name.removesuffix(".toml") in TOOLS)
+    require(not wrong, f"at the top of the repository, a tool could load this by its name: {', '.join(wrong)}")
 
 
 def check_list(root, commit):
@@ -159,6 +172,7 @@ def prepare(root, commit, step):
     require(git(root, "cat-file", "-t", commit).strip() == b"commit", "not a commit")
     found = tree(root, commit)
     check_files(found)
+    check_top(root, commit)
     check_list(root, commit)
     check_owners(git(root, "cat-file", "blob", f"{commit}:.github/CODEOWNERS").decode())
     if step in AFTER_APPROVAL:

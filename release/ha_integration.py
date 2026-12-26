@@ -9,7 +9,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import zipfile
+
+if __name__ == "__main__":  # Started with -I. The top of the repository is searched for `release` and nothing else.
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    import release
+    sys.path.pop()
 
 from release.versions import Version, platform_versions
 

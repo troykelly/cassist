@@ -2,6 +2,7 @@
 import hashlib
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -173,6 +174,47 @@ class BuildTests(unittest.TestCase):
         modules.append(engine_build.INSTALLER)
         self.assertEqual([path for path in modules if not any(re.fullmatch(one, path) for one in filters)
                           and (ROOT / path).stat().st_size], [])
+
+    def test_no_file_at_the_top_of_the_repository_changes_the_build(self):
+        """Whatever lies there, the build's programs take Python's own modules, and the named compiler."""
+        workflow = (ROOT / ".github/workflows/release-build.yml").read_text()
+        started = re.findall(r"python3 (.*?)(?: --| pack| check| \"\$)", workflow)
+        self.assertEqual(started, [f"-I -B {place}release/{name}.py" for place, name in (
+            ("", "engine_build"), ("", "engine_archive"), ("", "engine_archive"), ("/src/", "engine_trial"),
+            ("", "ha_integration"))])
+        self.assertEqual(workflow.count("python3 -"), len(started))
+        runs = re.findall(r"docker run (?:.*\\\n)*.*", workflow)
+        self.assertEqual([" -e RUSTUP_TOOLCHAIN " in run for run in runs if '"$RUST_IMAGE"' in run], [True, True])
+        with tempfile.TemporaryDirectory() as scratch:
+            top = Path(scratch, "top")
+            shutil.copytree(ROOT / "release", top / "release", ignore=shutil.ignore_patterns("__pycache__", "upstream"))
+            for name in sys.stdlib_module_names:
+                (top / f"{name}.py").write_text("raise SystemExit('PLANTED')\n")
+            programs = {*re.findall(r"release/\w+\.py", " ".join(started)), "release/debian_package.py"}
+            for program in sorted(programs - {"release/engine_trial.py"}):
+                for where in (top, top.parent):
+                    with self.subTest(program=program, where=where):
+                        done = subprocess.run([sys.executable, "-I", "-B", top / program, "--help"], cwd=where,
+                                              capture_output=True, text=True)
+                        self.assertEqual((done.returncode, "PLANTED" in done.stdout + done.stderr), (0, False), done.stderr)
+            done = subprocess.run([sys.executable, "-I", "-B", top / "release/engine_trial.py"], cwd=top,
+                                  capture_output=True, text=True)
+            self.assertIn("Packed player refused:", done.stderr)  # Its own first check, whatever this computer is.
+            # Nor is anything else taken from there, also not later and under a name that Python does not know.
+            (top / "planted.py").write_text("raise SystemExit('PLANTED')\n")
+            versions = top / "release/versions.py"
+            good = versions.read_text()
+            versions.write_text("import planted\n" + good)
+            for program in sorted(programs):
+                with self.subTest(program=program):
+                    done = subprocess.run([sys.executable, "-I", "-B", top / program, "--help"], cwd=top,
+                                          capture_output=True, text=True)
+                    self.assertIn("No module named 'planted'", done.stderr)
+            versions.write_text(good)
+            # The old way of starting them did load such a file, so this test would notice it.
+            done = subprocess.run([sys.executable, "-B", "-m", "release.ha_integration", "--help"], cwd=top,
+                                  capture_output=True, text=True)
+            self.assertIn("PLANTED", done.stderr)
 
     def test_whole_build_with_a_stand_in_for_the_compiler(self):
         keys = ["adler2@2.0.1", "miniz_oxide@0.9.1", "zune-core@0.5.5", "zune-jpeg@0.5.17"]

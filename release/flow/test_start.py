@@ -96,8 +96,15 @@ class StartTest(unittest.TestCase):
                 self.do("reset", "--quiet", "--hard", "HEAD^")
 
     def test_files_outside_release_are_never_loaded(self):
-        names = ("sitecustomize.py", "usercustomize.py", "conftest.py", "json.py", "argparse.py", "release.py", "x.pth")
+        names = ("sitecustomize.py", "usercustomize.py", "conftest.py", "release.py", "x.pth", "docs/json.py")
         self.reached(self.commit(dict.fromkeys(names, PLANTED)))
+
+    def test_names_at_the_top_that_a_tool_would_load(self):
+        for path in ("zipfile.py", "json.py", "textwrap/__init__.py", "hashlib.cpython-313-x86_64-linux-gnu.so", "zlib.so",
+                     "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml", "argparse"):
+            with self.subTest(path=path):
+                self.refused_before(self.commit({path: PLANTED}), f"a tool could load this by its name: {path.split('/')[0]}$")
+                self.do("reset", "--quiet", "--hard", "HEAD^")
 
     def test_working_copy_is_never_loaded(self):
         for path in ("release/versions.py", "release/flow/run.py", "release/flow/start.py", "release/versions/__init__.py"):

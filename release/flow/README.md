@@ -69,10 +69,16 @@ release, so a change to them does not stop a release that is already prepared.
 the owner's approval, protects them. Before the owner approves the
 release pull request, GitHub must show it as `REVIEW_REQUIRED` and `BLOCKED`.
 
-**The build does not use this loader.** It starts its programs from the checkout with
-ordinary Python, which looks in the top folder first. A file there with the name of a standard
-module could change what is built, and so what the owner is asked to approve. It cannot publish or
-sign, because the build can only read.
+**The build does not use this loader.** It starts its programs from the checkout, but so that
+nothing at the top of the repository can stand in for something else:
+
+- Python runs isolated (`-I`), so it looks neither in the working folder nor beside the program. Each
+  program adds the repository to the end of the path, finds `release/` there, and takes it away
+  again. Python tries some names that Linux does not have, and would find those there too.
+- `RUSTUP_TOOLCHAIN` names the compiler, so that no `rust-toolchain` file chooses another one.
+  `release/rights/engine.py` refuses every configuration of cargo.
+- The first step also refuses a commit that has such a name at the top: a module of Python, `.cargo`
+  or `rust-toolchain`. `bin/check` asks the same of every change.
 
 The build also runs the whole engine source of the approved commit, which is not on this list.
 
