@@ -15,22 +15,31 @@ pub(super) struct Wanted {
     pub(super) is_stable: bool,
 }
 
+/// Whether a listener on this address, which stands for all, takes connections to `address`.
+/// One for IPv6 always takes IPv4 too: see `bind` and `listener::check`.
+fn takes(listener: IpAddr, address: IpAddr) -> bool {
+    listener.is_ipv6() || address.is_ipv4()
+}
+
 /// This computer itself, and what its real cards have. Not a public IPv4 address, as nobody
 /// is let in there, and no link-local IPv6 address, which means nothing without its card.
-pub(super) fn wanted(cards: &Cards) -> Vec<Wanted> {
+pub(super) fn wanted(cards: &Cards, listener: IpAddr) -> Vec<Wanted> {
     let own = [IpAddr::V4(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()];
     let mut all: Vec<_> = own
+        .into_iter()
+        .filter(|own| takes(listener, *own))
         .map(|address| Wanted {
             address,
             is_stable: true,
         })
-        .into();
+        .collect();
     let found = local(cards).flat_map(|card| &card.addresses);
     let mut found: Vec<_> = found
         .filter(|own| match own.address {
             IpAddr::V4(address) => address.is_private() || address.is_link_local(),
             IpAddr::V6(address) => !address.is_unicast_link_local(),
         })
+        .filter(|own| takes(listener, own.address))
         .map(|own| Wanted {
             address: own.address,
             is_stable: !own.temporary,
@@ -82,11 +91,12 @@ pub(super) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
 
 /// The address for new devices: the one from before if it is still there, else private
 /// IPv4, else unique local IPv6.
-pub(super) fn own(cards: &Cards, before: Option<IpAddr>) -> Option<IpAddr> {
+pub(super) fn own(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Option<IpAddr> {
     let stable = local(cards)
         .flat_map(|card| &card.addresses)
         .filter(|own| !own.temporary && !own.deprecated)
-        .map(|own| own.address);
+        .map(|own| own.address)
+        .filter(|own| takes(listener, *own));
     let v4 = |address: &IpAddr| matches!(address, IpAddr::V4(v4) if v4.is_private());
     let v6 = |address: &IpAddr| matches!(address, IpAddr::V6(v6) if v6.is_unique_local());
     let mut private = stable.clone().filter(|address| v4(address) || v6(address));
@@ -105,6 +115,8 @@ fn local(cards: &Cards) -> impl Iterator<Item = &Card> + Clone {
 mod tests {
     use super::*;
     use crate::cards::Address;
+
+    const EVERYTHING: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
     fn card(local: bool, addresses: &[(&str, bool, bool)]) -> Card {
         let address = |(address, temporary, deprecated): &(&str, bool, bool)| Address {
@@ -130,7 +142,7 @@ mod tests {
     }
 
     fn names(cards: &Cards) -> Vec<String> {
-        let wanted = wanted(cards).into_iter();
+        let wanted = wanted(cards, EVERYTHING).into_iter();
         wanted.map(|wanted| wanted.address.to_string()).collect()
     }
 
@@ -159,7 +171,11 @@ mod tests {
             "2001:db8::9",
         ];
         assert_eq!(names(&home), expected);
-        assert!(!wanted(&home)[4].is_stable && wanted(&home)[3].is_stable);
+        let all = wanted(&home, EVERYTHING);
+        assert!(!all[4].is_stable && all[3].is_stable);
+        // Without IPv6.
+        let v4 = wanted(&home, Ipv4Addr::UNSPECIFIED.into());
+        assert!(v4.len() == 2 && v4.iter().all(|wanted| wanted.address.is_ipv4()));
         // The stable ones stay if there are too many.
         let texts: Vec<_> = (0..99).map(|at| format!("2001:db8::{at:x}")).collect();
         let many: Vec<_> = texts
@@ -167,7 +183,7 @@ mod tests {
             .enumerate()
             .map(|(at, text)| (text.as_str(), at < 90, false))
             .collect();
-        let many = wanted(&cards(&[card(true, &many)]));
+        let many = wanted(&cards(&[card(true, &many)]), EVERYTHING);
         assert_eq!(many.len(), MOST);
         assert_eq!(many.iter().filter(|wanted| wanted.is_stable).count(), 11);
     }
@@ -212,7 +228,7 @@ mod tests {
     fn new_devices_get_a_private_address_that_stays() {
         let of = |addresses: &[(&str, bool, bool)], before: Option<&str>| {
             let before = before.map(|before| before.parse().unwrap());
-            own(&cards(&[card(true, addresses)]), before).map(|own| own.to_string())
+            own(&cards(&[card(true, addresses)]), EVERYTHING, before).map(|own| own.to_string())
         };
         let all = [
             ("2001:db8::20", false, false),
@@ -230,8 +246,11 @@ mod tests {
         }
         assert_eq!(of(&all[..4], None).unwrap(), "fd00::20");
         assert_eq!(of(&all[..3], None), None);
-        assert_eq!(own(&None, None), None);
+        let only_v4 = |addresses| own(&cards(&[card(true, addresses)]), [0, 0, 0, 0].into(), None);
+        assert_eq!(only_v4(&all[..4]), None);
+        assert_eq!(only_v4(&all[..]), Some([10, 0, 0, 20].into()));
+        assert_eq!(own(&None, EVERYTHING, None), None);
         let container = cards(&[card(false, &[("172.17.0.1", false, false)])]);
-        assert_eq!(own(&container, None), None);
+        assert_eq!(own(&container, EVERYTHING, None), None);
     }
 }

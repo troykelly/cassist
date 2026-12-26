@@ -74,15 +74,15 @@ struct Scripted {
 }
 
 impl Accept for Scripted {
-    async fn next_socket(&self) -> io::Result<TcpStream> {
+    async fn next_socket(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let scripted = self.script.lock().unwrap().front().copied();
         let error = match scripted.or(self.then) {
             Some(Step::Fail(errno)) => io::Error::from_raw_os_error(errno),
             Some(Step::NoAddress) => io::ErrorKind::InvalidInput.into(),
             Some(Step::Accept) | None => {
-                let (socket, _) = self.listener.accept().await?;
+                let accepted = self.listener.accept().await?;
                 self.script.lock().unwrap().pop_front();
-                return Ok(socket);
+                return Ok(accepted);
             }
         };
         self.script.lock().unwrap().pop_front();
@@ -419,7 +419,7 @@ struct Observed {
 
 #[cfg(target_os = "linux")]
 impl Accept for Observed {
-    async fn next_socket(&self) -> io::Result<tokio::net::TcpStream> {
+    async fn next_socket(&self) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
         let result = self.listener.next_socket().await;
         if let Err(error) = &result {
             self.errors.lock().unwrap().push(error.raw_os_error());

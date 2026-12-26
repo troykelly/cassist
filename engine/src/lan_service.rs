@@ -28,6 +28,8 @@ mod sessions;
 mod ws;
 mod ws_library;
 
+#[cfg(target_os = "linux")]
+use self::home::{By, Refused};
 use self::{
     accept::{Accept, Admissions, Failure},
     http::Problem,
@@ -188,6 +190,16 @@ fn local_wave_projection_has_only_bounded_pcm_metadata() {
     assert!(LocalWaveMetadata::new(3, 48_000, 1).is_none());
 }
 
+/// Elsewhere, the service listens on one address and lets in everybody who reaches it.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum By {
+    Itself,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Refused;
+
 struct State {
     identity: Identity,
     instance: String,
@@ -307,18 +319,33 @@ impl State {
     }
 
     #[cfg(target_os = "linux")]
-    fn judge(&self, peer: SocketAddr, own: SocketAddr) -> Result<(), home::Refused> {
+    fn judge(&self, peer: SocketAddr, own: SocketAddr) -> Result<By, Refused> {
+        self.judge_by(&self.added.borrow(), peer, own)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn judge_by(
+        &self,
+        added: &[home::Network],
+        peer: SocketAddr,
+        own: SocketAddr,
+    ) -> Result<By, Refused> {
         let Some(cards) = &self.cards else {
-            return Ok(());
+            return Ok(By::Itself);
         };
-        home::admit(&cards.borrow(), &self.added.borrow(), peer, own)
+        home::admit(&cards.borrow(), added, peer, own)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn judge(&self, _: SocketAddr, _: SocketAddr) -> Result<By, Refused> {
+        Ok(By::Itself)
     }
 
     /// For the owner, who may miss a network.
     #[cfg(target_os = "linux")]
-    fn note_refused(&self, peer: SocketAddr, own: SocketAddr) {
+    fn note_refused(&self, peer: SocketAddr, why: Refused) {
         // Not while nobody knows who is at home.
-        if self.judge(peer, own) == Err(home::Refused::Unknown) {
+        if why == Refused::Unknown {
             return;
         }
         let Ok(now) = ClockSample::now() else { return };
@@ -330,7 +357,7 @@ impl State {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn note_refused(&self, _: SocketAddr, _: SocketAddr) {}
+    fn note_refused(&self, _: SocketAddr, _: Refused) {}
 
     #[cfg(target_os = "linux")]
     fn open(
@@ -356,38 +383,30 @@ impl State {
         lost.map(|(peer, _)| *peer).collect()
     }
 
-    /// Whether the sender is in a network that the owner added.
-    #[cfg(target_os = "linux")]
-    fn is_added(&self, peer: SocketAddr) -> bool {
-        let sender = peer.ip().to_canonical();
-        let added = self.added.borrow();
-        added.iter().any(|network| network.contains(sender))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn admits(&self, _: SocketAddr, _: SocketAddr) -> bool {
-        true
-    }
-
     /// Returns once the sender has not been at home for as long as `limit`: until then it may
-    /// be a short loss of the network. At once if the owner removed its network.
+    /// be a short loss of the network. At once if the owner removed its network. `by` is why it
+    /// was let in: that network can be gone again before this begins.
     #[cfg(target_os = "linux")]
-    async fn stays_away(&self, peer: SocketAddr, own: SocketAddr, limit: Duration) {
+    async fn stays_away(&self, mut by: By, peer: SocketAddr, own: SocketAddr, limit: Duration) {
         let Some(mut cards) = self.cards.clone() else {
             return std::future::pending().await;
         };
         let mut added = self.added.subscribe();
-        let mut was_added = self.is_added(peer);
         let mut ends = None;
         loop {
-            if self.admits(peer, own) {
-                ends = None;
-            } else if was_added && !self.is_added(peer) {
-                return;
-            } else if ends.is_none() {
-                ends = Some(Instant::now() + limit);
+            // Both answers come from one look at the list, or a change between them would
+            // go unnoticed.
+            let (found, is_added) = {
+                let added = added.borrow_and_update();
+                let sender = peer.ip().to_canonical();
+                let is_added = added.iter().any(|network| network.contains(sender));
+                (self.judge_by(&added, peer, own), is_added)
+            };
+            match found {
+                Ok(now) => (by, ends) = (now, None),
+                Err(_) if by == By::Added && !is_added => return,
+                Err(_) => ends = ends.or_else(|| Some(Instant::now() + limit)),
             }
-            was_added = self.is_added(peer);
             tokio::select! {
                 changed = cards.changed() => {
                     if changed.is_err() {
@@ -403,7 +422,7 @@ impl State {
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn stays_away(&self, _: SocketAddr, _: SocketAddr, _: Duration) {
+    async fn stays_away(&self, _: By, _: SocketAddr, _: SocketAddr, _: Duration) {
         std::future::pending().await
     }
 
@@ -1195,8 +1214,8 @@ async fn run(
             _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
             incoming = listener.next_socket(), if deferred.is_none() && tasks.len() < MAX_TASKS => {
                 let accepted = Instant::now();
-                let socket = match incoming {
-                    Ok(socket) => socket,
+                let (socket, peer) = match incoming {
+                    Ok(accepted) => accepted,
                     // Accept can fail for one connection. Ending the worker
                     // would discard every grant and bearer.
                     Err(error) => match (admissions.record(accepted), Failure::of(&error)).1 {
@@ -1208,15 +1227,16 @@ async fn run(
                         Failure::Listener => return Err(error),
                     },
                 };
-                let (Ok(peer), Ok(own)) = (socket.peer_addr(), socket.local_addr()) else {
-                    continue;
+                let Ok(own) = socket.local_addr() else { continue };
+                let by = match state.judge(peer, own) {
+                    Ok(by) => by,
+                    Err(why) => {
+                        state.note_refused(peer, why);
+                        // Without a word, and without a trace in the kernel.
+                        let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+                        continue;
+                    }
                 };
-                if !state.admits(peer, own) {
-                    state.note_refused(peer, own);
-                    // Without a word, and without a trace in the kernel.
-                    let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
-                    continue;
-                }
                 // The TLS/HTTP response consists of small records; do not make
                 // an interactive control request wait for delayed TCP ACKs.
                 if socket.set_nodelay(true).is_err() {
@@ -1232,7 +1252,7 @@ async fn run(
                 let state = Arc::clone(&state);
                 let task = tasks.spawn(async move {
                     let _listed = Listed::new(&state, id, (peer, own));
-                    let away = state.stays_away(peer, own, AWAY);
+                    let away = state.stays_away(by, peer, own, AWAY);
                     let served = connection(&state, tls, socket, peer.ip(), id, accepted);
                     tokio::select! {
                         () = served => {}

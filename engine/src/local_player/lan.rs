@@ -60,6 +60,9 @@ const LISTENER_FAILED: &str = "lan_listener_failed";
 const ADDRESS_CHANGED: &str = "address_changed";
 /// No device could reach it at an address that stays.
 const NO_PRIVATE_ADDRESS: &str = "no_private_address";
+/// The network cards cannot be read now, so only this computer gets in. It is tried again
+/// all the time.
+const HOME_UNKNOWN: &str = "home_network_unknown";
 /// The networks that the owner added could not be read.
 const NETWORKS_LOST: &str = "home_networks_lost";
 const PUBLIC_CARD: &str = "This computer has a public address, so devices with only a public \
@@ -333,6 +336,8 @@ pub(super) struct Lan {
     networks: Arc<Mutex<Option<Networks>>>,
     /// One change at a time, until it is on the disk.
     changing: tokio::sync::Mutex<()>,
+    /// Whether a certificate in use could not be saved.
+    unsaved: AtomicBool,
     /// The address that new devices got last, also while it is away.
     last_own: Arc<Mutex<Option<IpAddr>>>,
     /// Only if it listens on all addresses, and then for every start.
@@ -563,6 +568,7 @@ impl Lan {
             reachable: watch::Sender::default(),
             networks: Arc::default(),
             changing: tokio::sync::Mutex::default(),
+            unsaved: AtomicBool::default(),
             last_own: Arc::default(),
             cards: OnceLock::new(),
         }
@@ -906,9 +912,12 @@ impl Lan {
             }
             // Nor may a start that finds the port in use change what is stored.
             // The port is taken for good only once the disk has answered.
+            // Without IPv6, that also shows that only IPv4 is served.
+            let mut listens = address.ip();
             if !passed {
-                let free = bind(address).map(drop);
-                free.map_err(|error| start_category(&error.into()))?;
+                let free = bind(address).and_then(|free| free.local_addr());
+                let free = free.map_err(|error| start_category(&error.into()))?;
+                listens = free.ip();
             }
             let listener = |moved: Option<u32>| {
                 if let Some(number) = moved {
@@ -932,7 +941,7 @@ impl Lan {
                 let mut last = lock(&last_own);
                 let stored = || Some(folder.earlier_origin()?.ip());
                 let before = last.or_else(stored).or(certified);
-                let own = addresses::own(&cards.borrow(), before);
+                let own = addresses::own(&cards.borrow(), listens, before);
                 *last = own.or(before);
                 let first = certified.or(own).unwrap_or(Ipv6Addr::LOCALHOST.into());
                 (cards.clone(), own, first)
@@ -943,15 +952,21 @@ impl Lan {
             }
             let address = SocketAddr::new(certified, address.port());
             let own = own.map(|(cards, own, _)| {
-                let read = || {
-                    // The owner has to add them again. Until then nobody more gets in.
-                    folder.networks().unwrap_or_else(|_| {
-                        log.say(NETWORKS_LOST);
-                        Networks::default()
-                    })
-                };
-                let networks = lock(&networks).get_or_insert_with(read).clone();
-                (cards, own, networks)
+                let mut known = lock(&networks);
+                if known.is_none() {
+                    *known = match folder.networks() {
+                        Ok(networks) => Some(networks),
+                        // Until they are there again, nobody more gets in.
+                        Err(error) => {
+                            log.say(NETWORKS_LOST);
+                            // A damaged list has to be made again. Any other may only be out of
+                            // reach now, so nothing may replace it.
+                            (error == identity::Error::Failed).then(Networks::default)
+                        }
+                    };
+                }
+                let networks = known.clone().unwrap_or_default();
+                (cards, own, networks, listens)
             });
             open(
                 folder, address, own, system.now, &player, web, listener, &log,
@@ -1084,6 +1099,8 @@ impl Lan {
         }
         // Also if this is aborted.
         let _quiet = Quiet(&self.reachable);
+        // The start may not have been able to save them.
+        self.unsaved.store(true, Ordering::Relaxed);
         let mut cards = self.cards().clone();
         let (mut said, mut is_told) = (None, false);
         loop {
@@ -1130,7 +1147,11 @@ impl Lan {
     }
 
     /// Changes the networks that the owner added. They are saved first: after an error,
-    /// nothing has changed. If `change` changes nothing, nothing is saved.
+    /// nothing has changed until the next start. If `change` changes nothing, nothing is saved.
+    ///
+    /// Must be settled before any command or page uses this: if the disk fails only at the
+    /// very end, or if nobody waits for this any more, the new list can be on the disk. Then
+    /// the next start would let in a network of which the owner was told that it was not saved.
     #[allow(dead_code, reason = "for the operations of the owner's page")]
     pub(super) async fn change_networks<T>(
         &self,
@@ -1168,6 +1189,40 @@ impl Lan {
         }
     }
 
+    /// Remembers the address for new devices.
+    fn note_own(&self, service: &LocalService, before: Option<IpAddr>, own: Option<IpAddr>) {
+        *lock(&self.last_own) = own;
+        // Paired devices look for the earlier one.
+        let paired = service.last_pairing_number().unwrap_or(0);
+        if before.is_some() && own != before && paired > 0 {
+            self.moved_with.store(paired, Ordering::Relaxed);
+            self.log.say(ADDRESS_CHANGED);
+        }
+    }
+
+    /// Answers at those of these addresses that this computer still has. Returns how many
+    /// they are, and the one for new devices, if it is among them.
+    fn show_present(
+        &self,
+        service: &LocalService,
+        mut leaves: identity::Leaves,
+    ) -> Result<(usize, Option<IpAddr>), &'static str> {
+        let cards = self.cards().borrow().clone();
+        let listens = service.local_addr().ip();
+        let wanted = addresses::wanted(&cards, listens);
+        leaves.retain(|(address, _)| wanted.iter().any(|wanted| wanted.address == *address));
+        let own = addresses::own(&cards, listens, *lock(&self.last_own));
+        let own = own.filter(|own| leaves.iter().any(|(address, _)| address == own));
+        // What goes is no longer announced before its certificate goes. What comes is
+        // announced only once its certificate is in use.
+        let mut both = service.shown();
+        both.retain(|(old, _)| leaves.iter().any(|(new, _)| new == old));
+        self.announce(&cards, &both);
+        service.show(leaves.clone(), own).map_err(|_| UNAVAILABLE)?;
+        self.announce(&cards, &leaves);
+        Ok((leaves.len(), own))
+    }
+
     /// Shows a certificate at each present address, and at no other one.
     async fn certify_all(
         &self,
@@ -1176,38 +1231,46 @@ impl Lan {
         when: When,
     ) -> Result<(), &'static str> {
         let _one_at_a_time = self.certifying.lock().await;
-        let cards = self.cards().borrow().clone();
-        let wanted = addresses::wanted(&cards);
+        let mut cards = self.cards().clone();
+        let listens = service.local_addr().ip();
+        let wanted = addresses::wanted(&cards.borrow_and_update(), listens);
         let before = *lock(&self.last_own);
-        let own = addresses::own(&cards, before);
         let shown = service.shown();
         // What is gone goes at once, whatever the disk does.
-        let mut still = shown.clone();
-        still.retain(|(address, _)| wanted.iter().any(|wanted| wanted.address == *address));
-        let is_same = still.len() == wanted.len() && shown.len() == wanted.len();
-        self.announce(&cards, &still);
-        if is_same && when == When::Change && own == service.handoff_address() {
+        let (count, own) = self.show_present(service, shown.clone())?;
+        let is_same = count == wanted.len() && shown.len() == wanted.len();
+        let is_saved = !self.unsaved.load(Ordering::Relaxed);
+        // `own` is in use already, as all addresses have their certificates.
+        if is_same && is_saved && when == When::Change {
+            if own.is_some() {
+                self.note_own(service, before, own);
+            }
             return Ok(());
         }
-        let has = |own: &IpAddr| still.iter().any(|(address, _)| address == own);
-        let known = own.filter(has);
-        service.show(still, known).map_err(|_| UNAVAILABLE)?;
 
         let (folder, now) = (Arc::clone(folder), (self.system.now)().unwrap_or(0));
-        let made = on_a_thread(move || folder.certify_all(&wanted, &shown, when, now)).await;
+        let mut made = pin!(on_a_thread(move || {
+            folder.certify_all(&wanted, &shown, when, now)
+        }));
+        let made = loop {
+            tokio::select! {
+                biased;
+                made = &mut made => break made,
+                changed = cards.changed() => {
+                    if changed.is_err() {
+                        break made.await;
+                    }
+                    self.show_present(service, service.shown())?;
+                }
+            }
+        };
         let (leaves, failed) = made
             .map_err(NoAnswer::category)?
             .map_err(identity::Error::category)?;
-        service.show(leaves.clone(), own).map_err(|_| UNAVAILABLE)?;
-        self.announce(&cards, &leaves);
+        self.unsaved.store(failed.is_some(), Ordering::Relaxed);
+        let (_, own) = self.show_present(service, leaves)?;
         if own.is_some() {
-            *lock(&self.last_own) = own;
-            // Paired devices look for the earlier one.
-            let paired = service.last_pairing_number().unwrap_or(0);
-            if before.is_some() && own != before && paired > 0 {
-                self.moved_with.store(paired, Ordering::Relaxed);
-                self.log.say(ADDRESS_CHANGED);
-            }
+            self.note_own(service, before, own);
         }
         failed.map_or(Ok(()), |error| Err(error.category()))
     }
@@ -1298,6 +1361,16 @@ impl Lan {
         latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether only this computer gets in, because nobody knows its networks. The reader of
+    /// the cards goes on trying, so this ends without a restart.
+    fn is_home_unknown(&self, running: &Running) -> bool {
+        running.service.local_addr().ip().is_unspecified()
+            && self
+                .cards
+                .get()
+                .is_none_or(|cards| cards.borrow().is_none())
+    }
+
     /// `None` once the player shuts down.
     pub(super) fn report(&self) -> Option<LanReport> {
         let known = match &self.source {
@@ -1317,7 +1390,8 @@ impl Lan {
                 None => {
                     fingerprint = running.service.certificate_fingerprint();
                     address = running.service.handoff_origin();
-                    ("running", None)
+                    let unknown = self.is_home_unknown(running);
+                    ("running", unknown.then(|| HOME_UNKNOWN.to_owned()))
                 }
             },
             Phase::Stopped => return None,
@@ -1374,6 +1448,9 @@ impl Lan {
         }
         if service.paired_controllers().map_err(refusal)?.len() >= MAX_PAIRINGS {
             return Err("pairing_no_place".into());
+        }
+        if self.is_home_unknown(running) {
+            return Err(HOME_UNKNOWN.into());
         }
         if service.handoff_origin().is_none() {
             return Err(NO_PRIVATE_ADDRESS.into());
@@ -1730,7 +1807,7 @@ fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
 fn open(
     folder: Arc<Folder>,
     address: SocketAddr,
-    everywhere: Option<(watch::Receiver<Cards>, Option<IpAddr>, Networks)>,
+    everywhere: Option<(watch::Receiver<Cards>, Option<IpAddr>, Networks, IpAddr)>,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
     web: Arc<WebName>,
@@ -1761,8 +1838,8 @@ fn open(
             web,
             listener,
         ),
-        Some((cards, own, added)) => {
-            let wanted = addresses::wanted(&cards.borrow());
+        Some((cards, own, added, listens)) => {
+            let wanted = addresses::wanted(&cards.borrow(), listens);
             // The network can change at any moment, also between two looks at it.
             let own = own.filter(|own| wanted.iter().any(|wanted| wanted.address == *own));
             let (leaves, failed) = folder

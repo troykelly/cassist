@@ -77,14 +77,15 @@ still needs its pairing.
 | Sender | At home? |
 | --- | --- |
 | This computer | Always |
-| Private IPv4 or unique local IPv6 | In a network that a real card is directly connected to |
+| Private IPv4 or unique local IPv6 | In a network that a real card is directly connected to, unless a more exact route leads elsewhere |
 | Link-local | On the card that it came in by |
 | Public IPv6 | Within a directly connected prefix of 64 bits or longer, at an address of that same card, if the card has a private address and no public IPv4 address |
 | Public IPv4 | Never |
 | Behind a router, tunnel, mobile card or container bridge | Only in a network that the owner added |
 
 - Everybody else is disconnected without an answer. If the cards cannot be read, only this
-  computer gets in.
+  computer gets in, also if the owner added networks. `status` says so, and the engine tries
+  again by itself.
 - New connections are judged by the present network. An open one ends once its sender has
   not been at home for 30 seconds, so a short loss of the network ends nothing.
 - The owner can add only private networks: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
@@ -99,11 +100,24 @@ still needs its pairing.
 - Addresses follow the network without a restart. Certificates of temporary addresses are
   only in memory. The others are stored, so that browsers do not warn again after a restart.
 - New devices get the address from before while this computer still has it, else a private
-  IPv4 address, else a unique local IPv6 one. Without any, there is no pairing code.
+  IPv4 address, else a unique local IPv6 one. Without any, there is no pairing code. If that
+  address changed while the engine ran, a restart can go back to the older one while this
+  computer still has both. Both work. If the older one is gone, the note `address_changed`
+  also appears for devices that were paired after the change and are fine.
 
-Known limit: a rented server whose card has a private IPv4 address and a public IPv6
-network, but no public IPv4 address, looks like a home. Its neighbours could then try a
-handshake. The provider's firewall keeps them away.
+- With `0.0.0.0`, or if the kernel has no IPv6, only IPv4 addresses answer. A listener from
+  systemd for IPv6 alone is refused.
+
+Known limits. In the first three, somebody could try a handshake, and still needs a pairing:
+
+- A rented server whose card has a private IPv4 address and a public IPv6 network, but no
+  public IPv4 address, looks like a home.
+- A VPN set up by hand, whose routing table is asked first and has only a default route, is not
+  noticed. Its devices count as home if they have addresses of the home network.
+- All real cards count together for private addresses: somebody in the network of one is at home
+  at the address of another too.
+- With Tailscale and a subnet route that contains the home network, or with more than 10,000
+  routes, somebody at home may not get in.
 
 A trusted process-owned caller is the only recipient of the administration
 handle. Authenticate and authorize the local operator before invoking it. An

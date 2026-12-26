@@ -600,10 +600,6 @@ impl LocalService {
         refused.list(now)
     }
 
-    pub(crate) fn handoff_address(&self) -> Option<IpAddr> {
-        self.state.identity.handoff_address()
-    }
-
     /// Whether neighbours with only a public IPv6 address are refused because of the public
     /// IPv4 address of this computer.
     pub(crate) fn shuts_out_neighbours(cards: &Cards) -> bool {

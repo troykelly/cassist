@@ -621,6 +621,12 @@ This computer's clock is not set, so no device can be paired.
 Correct the date and time. Then run this again."
                 .into()
         }
+        "home_network_unknown" => {
+            return "\
+The player cannot read the network of this computer now, so no device can be paired.
+It tries again by itself. Wait a minute. Then run this again."
+                .into()
+        }
         "no_private_address" => {
             return "\
 This computer has no private address in your home network now, so no device can be
@@ -667,10 +673,19 @@ fn is_fingerprint(text: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
 }
 
+const HOME_UNKNOWN: &str = "\
+Network control of this player is on, but no other device can connect now.
+The player cannot read the network of this computer, so it does not know which
+devices are at home. It tries again by itself, at least once a minute.
+If this stays, look at the player's own messages.";
+
 /// Network control in words, for `status`.
 pub(super) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
     let mut text = match lan.state.as_str() {
+        "running" if lan.reason.as_deref() == Some("home_network_unknown") => {
+            HOME_UNKNOWN.to_owned()
+        }
         "running" => "Network control of this player is on.".into(),
         "starting" => "\
 Network control of this player is still starting.

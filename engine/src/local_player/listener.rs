@@ -127,21 +127,27 @@ fn check(name: Option<&str>, inherited: OwnedFd) -> Result<TcpListener, &'static
     if name != Some(NAME) || !listens {
         return Err(INVALID);
     }
-    let listener = TcpListener::from(own);
-    let address = listener.local_addr().map_err(|_| INVALID)?;
+    let address = socket
+        .local_addr()
+        .ok()
+        .and_then(|address| address.as_socket());
+    let address = address.ok_or(INVALID)?;
     match address.ip().is_unspecified() {
+        // Otherwise it would seem to answer at IPv4 addresses too.
+        true if address.is_ipv6() && socket.only_v6().unwrap_or(true) => return Err(INVALID),
         true => listens_everywhere(address)?,
         false => private_address(address)?,
     };
-    Ok(listener)
+    Ok(TcpListener::from(own))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    use socket2::{Domain, Socket};
     use std::{
-        net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+        net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket},
         os::{
             fd::IntoRawFd,
             linux::net::SocketAddrExt,
@@ -225,6 +231,14 @@ mod tests {
             assert!(matches!(passed.local_addr(), Ok(SocketAddr::V4(_))));
             (Some(name.to_owned()), OwnedFd::from(passed))
         };
+        for (only_v6, expected) in [(false, true), (true, false)] {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+            socket.set_only_v6(only_v6).unwrap();
+            let all = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+            socket.bind(&all.into()).unwrap();
+            socket.listen(1).unwrap();
+            assert_eq!(check(Some(NAME), socket.into()).is_ok(), expected);
+        }
         let taken = |names: &[&str]| {
             let passed: Vec<_> = names.iter().map(|name| one(name)).collect();
             choose(passed.into_iter()).map(|own| own.is_some())

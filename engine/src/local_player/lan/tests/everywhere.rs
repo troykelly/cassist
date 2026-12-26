@@ -264,7 +264,7 @@ fn a_paired_device_stays_paired_when_the_service_opens_all_addresses() {
     one.held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     one.held = bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)).unwrap();
     block_on(async {
-        let (lan, _tell) = everywhere(&one, cards(&[("192.168.1.20", false)]));
+        let (lan, tell) = everywhere(&one, cards(&[("192.168.1.20", false)]));
         with_running(&lan, async {
             until_running(&lan).await;
             let shown = service(&lan).shown();
@@ -280,6 +280,29 @@ fn a_paired_device_stays_paired_when_the_service_opens_all_addresses() {
             assert_eq!(visited.unwrap().1, 200);
             // The code from before named 127.0.0.1, which is only for this computer now.
             assert_eq!(health(&lan), json!(["address_changed"]));
+            // It moves again while nothing can be saved. That is said once, however often the
+            // save is tried again.
+            let said = || {
+                let lines = one.said.lines();
+                lines.iter().filter(|line| *line == ADDRESS_CHANGED).count()
+            };
+            let before = said();
+            fs::create_dir(one.path("identity/new.tmp")).unwrap();
+            tell.send_replace(cards(&[("10.0.0.7", false)]));
+            let moved = format!("https://10.0.0.7:{port}");
+            until("the new address", || {
+                lan.report().unwrap().address.as_deref() == Some(&*moved)
+            })
+            .await;
+            sleep(QUICK.look_again * 10).await;
+            assert_eq!(said(), before + 1);
+            fs::remove_dir(one.path("identity/new.tmp")).unwrap();
+            let is_saved = || one.path("identity/addresses.der").exists();
+            until("the save", || {
+                is_saved() && !lan.unsaved.load(Ordering::Relaxed)
+            })
+            .await;
+            assert_eq!(said(), before + 1);
             assert_eq!(numbers(&lan), [1]);
         })
         .await;
@@ -377,8 +400,154 @@ fn added_networks_are_saved_before_they_count() {
         let (lan, _tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
         with_running(&lan, until_running(&lan)).await;
         assert!(lock(&lan.networks).as_ref().unwrap().all().is_empty());
+        // One that is only out of reach is never written over.
+        let path = home.path("identity/networks.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let (lan, _tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let add = |list: &mut Networks| list.add("10.8.0.0/24", "", 7, false);
+            let refused = lan.change_networks(add).await;
+            assert_eq!(refused, Err(NetworkError::Unavailable));
+        })
+        .await;
     });
     assert!(home.said.lines().contains(&NETWORKS_LOST.to_owned()));
+}
+
+/// The service itself refuses, and ends what was open. Two addresses of one computer are
+/// enough: the sender is neither loopback, nor the address that it calls, nor in the made-up
+/// list of cards. `bin/check-network-cards` runs it.
+#[test]
+#[ignore = "needs a network namespace, and the right to change it"]
+fn the_service_resets_strangers_and_ends_open_connections() {
+    shell("ip link set lo up; for at in 192.168.6.1 10.6.6.6; do ip addr add $at/32 dev lo; done");
+    let home = home();
+    let port = home.address().port();
+    let connect = move || {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket
+            .bind(&SocketAddr::from(([10, 6, 6, 6], 0)).into())
+            .unwrap();
+        socket
+            .connect(&SocketAddr::from(([192, 168, 6, 1], port)).into())
+            .unwrap();
+        TcpStream::from(socket)
+    };
+    // Whether it has ended within this time.
+    let ends_within = |mut socket: TcpStream, millis| {
+        let limit = Duration::from_millis(millis);
+        socket.set_read_timeout(Some(limit)).unwrap();
+        let is_over = match socket.read(&mut [0]) {
+            Ok(read) => read == 0,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+        };
+        (socket, is_over)
+    };
+    block_on(async {
+        let (lan, _tell) = everywhere(&home, cards(&[("192.168.6.1", false)]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let (_, is_over) = aside(move || ends_within(connect(), 2000)).await;
+            assert!(is_over, "a stranger");
+            assert_eq!(service(&lan).refused_senders()[0].count, 1);
+            let add = |list: &mut Networks| list.add("10.6.6.0/24", "", 7, false);
+            let id = lan.change_networks(add).await.unwrap().id.unwrap();
+            // It says nothing, for which it has 5 seconds.
+            let (open, is_over) = aside(move || ends_within(connect(), 300)).await;
+            assert!(!is_over, "its network was added");
+            lan.change_networks(|list| list.remove(id)).await.unwrap();
+            let (_, is_over) = aside(move || ends_within(open, 1500)).await;
+            assert!(is_over, "its network was removed");
+        })
+        .await;
+    });
+}
+
+/// The first change after a start without a network still knows the address from before.
+#[test]
+fn a_start_without_a_network_keeps_the_address_for_new_devices() {
+    let home = home();
+    block_on(async {
+        let (lan, _tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, until_running(&lan)).await;
+        let (lan, tell) = everywhere(&home, cards(&[]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(lan.report().unwrap().address, None);
+            // Another one alone would be the first choice.
+            tell.send_replace(cards(&[("10.0.0.7", false), ("192.168.1.20", false)]));
+            until("an address", || lan.report().unwrap().address.is_some()).await;
+            let origin = format!("https://192.168.1.20:{}", home.address().port());
+            assert_eq!(lan.report().unwrap().address, Some(origin));
+        })
+        .await;
+    });
+}
+
+/// Says why nobody else gets in, also if the owner added networks, and heals by itself.
+#[test]
+fn status_says_that_the_network_is_unknown_until_it_is_known_again() {
+    let home = home();
+    block_on(async {
+        let (lan, tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let add = |list: &mut Networks| list.add("10.8.0.0/24", "", 7, false);
+            lan.change_networks(add).await.unwrap();
+            let before = service(&lan);
+            assert_eq!(reason(&lan), None);
+            tell.send_replace(None);
+            assert_eq!(reason(&lan).as_deref(), Some("home_network_unknown"));
+            assert_eq!(state(&lan), "running");
+            assert_eq!(
+                seen(&lan.pair(false)),
+                json!({"error": "home_network_unknown"})
+            );
+            tell.send_replace(cards(&[("192.168.1.20", false)]));
+            assert_eq!(reason(&lan), None);
+            until("the address", || lan.report().unwrap().address.is_some()).await;
+            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            assert!(
+                Arc::ptr_eq(&before, &service(&lan)),
+                "it was never restarted"
+            );
+        })
+        .await;
+    });
+}
+
+/// Without IPv6, no IPv6 address is announced or given to anybody.
+#[test]
+fn a_listener_for_ipv4_alone_answers_and_announces_only_that() {
+    let mut home = Home::new();
+    home.held = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    block_on(async {
+        let own = [("fd00::20", false), ("2001:db8::9", false)];
+        let (lan, tell) = everywhere(&home, cards(&own));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(
+                seen(&lan.pair(false)),
+                json!({"error": "no_private_address"})
+            );
+            assert!(lan.reachable().borrow().is_empty());
+            tell.send_replace(cards(&[own[0], ("192.168.1.20", false)]));
+            until("the IPv4 address", || {
+                lan.report().unwrap().address.is_some()
+            })
+            .await;
+            let told: Vec<_> = lan
+                .reachable()
+                .borrow()
+                .iter()
+                .map(|one| one.address)
+                .collect();
+            assert_eq!(told, [IpAddr::from([192, 168, 1, 20])]);
+        })
+        .await;
+    });
 }
 
 fn shell(script: &str) -> String {
@@ -390,8 +559,7 @@ fn shell(script: &str) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// Another computer, reached by a cable. Run this alone: `unshare -Urn` around the test
-/// program, with `everywhere::another_computer --ignored`.
+/// Another computer, reached by a cable. `bin/check-network-cards` runs it.
 #[test]
 #[ignore = "needs a network namespace, and the right to change it"]
 fn another_computer_gets_in_only_from_home() {

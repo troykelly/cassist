@@ -119,6 +119,17 @@ pub(super) enum Refused {
     PublicCard,
 }
 
+/// Why somebody is let in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    /// It is this computer, or in a network of its own.
+    Itself,
+    /// In a network that the owner added, whatever else would let it in.
+    Added,
+}
+
+/// Without a list of cards, only this computer gets in, whatever the owner added.
+///
 /// `added` are the networks of the owner. `own` is the address of this computer that the
 /// connection came to.
 pub(super) fn admit(
@@ -126,16 +137,33 @@ pub(super) fn admit(
     added: &[Network],
     peer: SocketAddr,
     own: SocketAddr,
-) -> Result<(), Refused> {
+) -> Result<By, Refused> {
     let (sender, reached) = (peer.ip().to_canonical(), own.ip().to_canonical());
     // Its own addresses are never those of another computer: it would not get the answer.
     if sender.is_loopback() || sender == reached {
-        return Ok(());
-    }
-    if added.iter().any(|network| network.contains(sender)) {
-        return Ok(());
+        return Ok(By::Itself);
     }
     let cards = cards.as_deref().ok_or(Refused::Unknown)?;
+    if added.iter().any(|network| network.contains(sender)) {
+        return Ok(By::Added);
+    }
+    let is_ours = || {
+        let mut own = cards.iter().flat_map(|card| &card.addresses);
+        own.any(|own| own.address == sender)
+    };
+    match neighbour(cards, peer, sender, reached) {
+        Err(_) if is_ours() => Ok(By::Itself),
+        found => found.map(|()| By::Itself),
+    }
+}
+
+/// Whether the sender is in a network that a card of this computer is connected to.
+fn neighbour(
+    cards: &[Card],
+    peer: SocketAddr,
+    sender: IpAddr,
+    reached: IpAddr,
+) -> Result<(), Refused> {
     let mut local = cards.iter().filter(|card| card.local);
     let found = match sender {
         IpAddr::V6(address) if address.is_unicast_link_local() => {
@@ -170,11 +198,17 @@ pub(super) fn admit(
 }
 
 /// Asks the card, because a part of its network can lead elsewhere, such as into a tunnel.
-/// IPv6 only within 64 bits or longer: a wider one is the network of a provider.
+/// Public IPv6 only within 64 bits or longer: a wider one is the network of a provider. There
+/// can be both, so any network that has the sender counts.
 fn is_connected(card: &Card, sender: IpAddr) -> bool {
-    card.network_of(sender).is_some_and(|network| {
-        network.length > 0 && (network.address.is_ipv4() || network.length >= 64)
-    })
+    let shortest = if is_private(sender) || sender.is_ipv4() {
+        1
+    } else {
+        64
+    };
+    let mut networks = card.networks.iter();
+    card.network_of(sender).is_some()
+        && networks.any(|network| network.length >= shortest && network.has(sender))
 }
 
 /// Whether a public IPv4 address keeps out neighbours who would otherwise be let in.
@@ -275,7 +309,7 @@ pub(super) mod tests {
                 Network::new(address.parse().unwrap(), length.parse().unwrap()).unwrap()
             })
             .collect();
-        admit(cards, &added, address(peer), address(own))
+        admit(cards, &added, address(peer), address(own)).map(|_| ())
     }
 
     const OTHER: Result<(), Refused> = Err(Refused::OtherNetwork);
@@ -379,6 +413,38 @@ pub(super) mod tests {
         assert_eq!(check(&home, &[], sender, "2001:db8:1:2::20"), OTHER);
     }
 
+    #[test]
+    fn a_wider_network_hides_no_exact_one() {
+        let home = cards(&[
+            ("eth0", "192.168.1.20/24"),
+            ("eth0", "2001:db8:1::20/56"),
+            ("eth0", "2001:db8:1::20/64"),
+            ("wlan0", "fd00:1::20/48"),
+        ]);
+        let own = "2001:db8:1::20";
+        assert_eq!(check(&home, &[], "2001:db8:1::77", own), Ok(()));
+        // Of the wider one alone, a public address does not count, but a private one does.
+        assert_eq!(check(&home, &[], "2001:db8:1:1::77", own), OTHER);
+        assert_eq!(check(&home, &[], "fd00:1:0:7::77", "fd00:1::20"), Ok(()));
+        assert_eq!(check(&home, &[], "fd00:2::77", "fd00:1::20"), OTHER);
+    }
+
+    #[test]
+    fn this_computer_gets_in_by_any_of_its_addresses() {
+        let own = [
+            ("eth0", "192.168.1.20/24"),
+            ("eth0", "203.0.113.20/24"),
+            ("docker0", "172.17.0.1/16"),
+        ];
+        for sender in ["203.0.113.20", "172.17.0.1"] {
+            assert_eq!(check(&cards(&own), &[], sender, "192.168.1.20"), Ok(()));
+        }
+        assert_eq!(
+            check(&cards(&own), &[], "203.0.113.21", "192.168.1.20"),
+            OTHER
+        );
+    }
+
     /// The more exact route wins, always.
     #[test]
     fn a_part_that_leads_elsewhere_is_not_home() {
@@ -435,6 +501,8 @@ pub(super) mod tests {
     fn nothing_known_means_nobody_else() {
         let unknown = Err(Refused::Unknown);
         assert_eq!(check(&None, &[], "192.168.1.7", "192.168.1.20"), unknown);
+        let added = ["192.168.1.0/24"];
+        assert_eq!(check(&None, &added, "192.168.1.7", "192.168.1.20"), unknown);
         assert_eq!(check(&None, &[], "127.0.0.1", "127.0.0.1"), Ok(()));
         assert_eq!(
             check(&cards(&[]), &[], "192.168.1.7", "192.168.1.20"),

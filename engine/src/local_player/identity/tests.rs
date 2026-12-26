@@ -1507,4 +1507,28 @@ mod for_addresses {
         assert!(bytes.len() < MAX_ADDRESSES, "{}", bytes.len());
         assert_eq!(split(&bytes)[0], shown[1].1.as_ref());
     }
+
+    #[test]
+    fn two_files_saved_at_once_stay_two_files() {
+        let state = Synthetic::new();
+        let folder = state.open().unwrap();
+        let start = EARLIEST_CLOCK + 1000 * DAY;
+        let now = u64::try_from(start).unwrap();
+        folder.load("192.168.1.20".parse().unwrap(), now).unwrap();
+        let mut list = Networks::default();
+        list.add("10.8.0.0/24", "", 7, false).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for at in 0..300 {
+                    let address = format!("10.1.{}.{}", at / 250, at % 250 + 1);
+                    let _ =
+                        folder.certify_all(&wanted(&[&address]), &Vec::new(), When::Change, now);
+                }
+            });
+            for _ in 0..300 {
+                folder.save_networks(&list).unwrap();
+                assert_eq!(folder.networks().unwrap(), list);
+            }
+        });
+    }
 }

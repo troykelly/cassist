@@ -44,7 +44,7 @@ struct Everywhere {
 
 struct Shown {
     addresses: Vec<ShownAddress>,
-    /// The time that all their certificates share. Asked for with each write to an app.
+    /// The time that all their certificates share.
     validity: (i64, i64),
     /// Where new devices find this engine. `None` without a private address.
     origin: Option<(IpAddr, String)>,
@@ -385,13 +385,6 @@ impl Identity {
             Some(everywhere) => Some(everywhere.shown().origin.as_ref()?.1.clone()),
             None => Some(self.origin.clone()),
         }
-    }
-
-    /// The address in it, for a service on every address.
-    #[cfg(target_os = "linux")]
-    pub(super) fn handoff_address(&self) -> Option<IpAddr> {
-        let shown = self.everywhere.as_ref()?.shown();
-        shown.origin.as_ref().map(|(address, _)| *address)
     }
 
     /// The TLS settings for a connection to this address. `only` are those of a service on

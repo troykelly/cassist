@@ -53,6 +53,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use x509_parser::{extensions::GeneralName, parse_x509_certificate, time::ASN1Time};
@@ -303,6 +304,8 @@ pub(super) struct Folder {
     identity: Flock<OwnedFd>,
     pairings: OwnedFd,
     owner: u32,
+    /// All writers share one temporary file, also threads that nobody waits for any more.
+    writing: Mutex<()>,
     /// When the directory was closed. Any later change of its mode shows here.
     closed_at: Option<(i64, i64)>,
 }
@@ -392,6 +395,7 @@ impl Folder {
             identity,
             pairings,
             owner,
+            writing: Mutex::default(),
             closed_at,
         }))
     }
@@ -607,13 +611,19 @@ impl Folder {
     }
 
     /// The address that new devices got before this start.
+    ///
+    /// Known limit: the store saves it only when it opens. If the address changed since, this
+    /// is the older one, and a start goes back to it if this computer still has it. Both work.
+    /// If it is gone, devices paired after the change are marked `address_changed` too, without
+    /// need. Settle this before the owner's page or the announcements rely on either.
     pub(super) fn earlier_origin(&self) -> Option<SocketAddr> {
         let stored = restore::read_pairings(&self.pairings, self.owner).ok()??;
         let origin = crate::lan::stored_origin(&stored)?;
         origin.strip_prefix("https://")?.parse().ok()
     }
 
-    /// Empty if the owner never added one.
+    /// Empty if the owner never added one. `Failed` if the list is damaged: any other error
+    /// may pass.
     pub(super) fn networks(&self) -> Result<Networks, Error> {
         let stored = read_private(&self.identity, NETWORKS, self.owner, networks::MOST_BYTES)?;
         let stored = stored.map(|bytes| Networks::decode(&bytes));
@@ -788,6 +798,7 @@ impl Folder {
     }
 
     fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        let _alone = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         replace_private(&self.identity, TEMPORARY, name, self.owner, bytes)
     }
 
