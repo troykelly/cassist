@@ -1148,12 +1148,12 @@ keeps others out, and is checked before anything is read from the cookie or coun
   Stop of a browser, with or without a stream, its commands that name no stream count as too old
   too:** the engine cannot see which of the two was sent first. What makes it quieter is done,
   anything else gets `not_received`; `check` is not concerned. The page then begins its stream at
-  once, without the usual pause, and sends such a command again only if the person did not press
-  Stop after it. An `apply` with a `stop` counts like a Stop, and so does every `pause`, also in
-  ending the streams. All of this does not hold for a Stop that was refused, for one that was
-  carried out before, for one with `ask` or `check`, and for one with an old `engineInstance`. Each
-  tab then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport` and
-  `output`,** because a browser may send a `POST` a second time by itself if a kept connection
+  once, without the usual pause, and sends such a command again only if the person pressed neither
+  Stop nor Pause after it. An `apply` with a `stop` counts like a Stop, and so does every `pause`,
+  also in ending the streams. All of this does not hold for a Stop that was refused, for one that
+  was carried out before, for one with `ask` or `check`, and for one with an old `engineInstance`.
+  Each tab then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport`
+  and `output`,** because a browser may send a `POST` a second time by itself if a kept connection
   breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
   a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
   all its tabs together:** 4 open requests, one more place for a `stop` and one for a `search`, 16
