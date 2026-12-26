@@ -5,9 +5,10 @@ It specifies requirements, not capabilities of the scaffold. Building and instal
 from a checkout on your own computer or a test machine is neither a deployment nor a
 publication.
 
-**One exception, decided by the owner on 26 December 2026:** the customer portal's staging
-Worker may be deployed to `staging.cassist.app` without a GitHub Release. This covers only
-that Worker on only that host, only through the workflow
+**One exception, since 26 December 2026.** The owner approved the customer portal's staging
+site `staging.cassist.app`, its DNS record and its deployment. The lead agent, not the owner,
+decided that this needs no GitHub Release, and set these limits: only the portal's staging
+Worker on only that host, only through the workflow
 [`portal-staging.yml`](../.github/workflows/portal-staging.yml) from the head of `main` after the
 workflow Scaffold passed there, with test data and Stripe test mode only, and with rollback. The
 same workflow may take the address away at any time, also when `main` is not green. Every other
