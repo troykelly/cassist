@@ -582,7 +582,7 @@ class Handler(BaseHTTPRequestHandler):
                     stream.silent = True
             elif self.path == '/fake/disk':
                 self.server.disk = body['works'] is True
-                self.engine.disk_slow = body.get('slow') is True
+                self.engine.disk_slow = 'not_guarded' if body.get('guarded') is False else body.get('slow') is True
             elif self.path == '/fake/lose':
                 times = body.get('times', 1)
                 if body['what'] not in ('request', 'answer') or type(times) is not int or not 0 <= times <= 100:
@@ -659,7 +659,7 @@ class Handler(BaseHTTPRequestHandler):
         def work(message, late):
             with self.engine.lock:  # Answers and events come in the order of the changes.
                 good, answer = call(self.engine, message['op'].removeprefix('router.') if message['op'].startswith('router.') else '', message['body'], client, late=late,
-                                    line=(line, message['sentMs']) if 'sentMs' in message else None)
+                                    line=(line, message['sentMs'], 'in order') if 'sentMs' in message else None)
                 open_ones.discard(message['id'])
                 try:
                     socket.send({'type': 'result', 'id': message['id'], 'body': answer} if good else {'type': 'error', 'id': message['id'], 'error': answer})

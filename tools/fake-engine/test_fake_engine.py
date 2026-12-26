@@ -95,7 +95,7 @@ class Rules(unittest.TestCase):
 
     def test_the_same_request_acts_once(self):
         self.apply(play())
-        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 0}
         self.assertNotIn('repeated', self.ask('transport', body))
         title = self.state()['inputs']['in-1']['player']['track']['title']
         self.assertTrue(self.ask('transport', body)['repeated'])
@@ -133,6 +133,7 @@ class Rules(unittest.TestCase):
                     answer = self.ask(step['op'], body, step['client'], step.get('lateMs', 0))
                     gives = answer.get('code') or ('repeated' if answer.get('repeated') else 'done' if answer.get('changed', True) else 'unchanged')
                     self.assertEqual(gives, step['gives'], step)
+                    self.assertEqual((answer.get('warning') or {}).get('code'), step.get('warns'), step)
                 one = self.state()['inputs']['in-1']
                 self.assertEqual(one['state'], case['then']['state'])
                 if 'volume' in case['then']:
@@ -325,36 +326,112 @@ class Rules(unittest.TestCase):
         self.now += 0.1
         self.assertEqual(act('play', 'a', 10_300)['code'], 'newer_command')
         self.assertNotIn('code', act('play', 'a', 10_500))
-        self.assertEqual(act('stop', 'a', 10_450), {'changed': False})  # Overtaken: what was sent later stays.
-        self.assertEqual(self.state()['inputs']['in-1']['state'], 'playing')
-        self.assertNotIn('code', act('stop', 'b', 20))  # Another tab: nobody knows the order, so it is silent.
+        self.assertNotIn('code', act('stop', 'a', 10_450))  # Overtaken, and done all the same.
         self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
 
-    def test_in_one_connection_what_was_sent_later_stays(self):
-        first, second = [one['id'] for one in self.apply(play(), play('out-living'))['results']]
+    def test_quieter_acts_on_what_is_there_also_within_one_connection(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})
         self.now += 100
-        sent = lambda at, *changes: self.ask('apply', {'changes': list(changes)}, line=('a', at))
-        volume = lambda at, id, percent: self.ask('output', {'id': id, 'percent': percent}, line=('a', at))
-        volumes = lambda: [self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-living')]
-        group = self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
+        volume = lambda at, percent, **more: self.ask('output', {'id': 'out-kitchen', 'percent': percent, **more}, line=('a', at))
+        self.assertNotIn('code', volume(200, 60))
+        self.assertNotIn('code', volume(100, 5))
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 5)
+        self.assertEqual(volume(150, 30)['code'], 'newer_command')
+        self.assertNotIn('code', self.ask('apply', {'changes': [{'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': False}]}, line=('a', 400)))
+        self.assertNotIn('code', self.ask('apply', {'changes': [{'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True}]}, line=('a', 300)))
+        self.assertTrue(self.way('in-studio', 'out-living')['mute'])
+
+    def test_at_the_same_time_the_quieter_one_is_newer_except_in_a_websocket(self):
+        for order, code in (((), 'newer_command'), (('in order',), None)):
+            self.setUp()
+            self.apply(play())
+            self.now += 100
+            self.ask('transport', {'input': 'in-1', 'action': 'stop'}, line=('a', 500, *order))
+            self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'play'}, line=('a', 500, *order)).get('code'), code)
+
+    def test_a_list_that_only_seems_to_make_quieter(self):
+        for more, code in (({'ageMs': 12_000}, 'not_received'), ({}, 'invalid_request'), ({'ageMs': 0}, None)):
+            self.setUp()
+            self.plain()
+            self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living', 'mute': True})
+            self.now += 100
+            both = {'kind': 'unroute', 'from': 'in-studio', 'to': 'out-living'}, {'kind': 'setRoutes', 'to': 'out-living', 'from': ['in-studio']}
+            self.assertEqual(self.apply(*both, requestId='r1', engineInstance=self.engine.instance, **more).get('code'), code)
+            self.assertEqual(self.way('in-studio', 'out-living')['mute'], code is not None)
+
+    def test_a_late_command_that_would_connect_a_speaker(self):
+        self.plain()
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})
         self.now += 100
-        self.assertNotIn('code', volume(200, 'out-kitchen', 60))
-        self.assertNotIn('code', volume(100, group, 5))
-        self.assertEqual(volumes()[0], 60, 'the newer one stays')
-        self.assertLess(volumes()[1], 6, 'and the older one does the rest')
-        self.assertNotIn('code', sent(400, {'kind': 'transport', 'input': first, 'action': 'resume'}))
-        silent = self.ask('transport', {'output': group, 'action': 'stop'}, line=('a', 300))
-        self.assertEqual(silent, {'silenced': ['out-living']})
-        self.assertEqual([self.state()['inputs'][id]['state'] for id in (first, second)], ['playing', 'stopped'])
-        on = {'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}
-        self.assertNotIn('code', sent(600, {**on, 'mute': False, 'ifBusy': 'mix'}))
-        self.assertEqual(sent(500, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True})['changed'], False)
-        self.assertEqual(sent(500, {'kind': 'unroute', 'from': 'in-studio', 'to': 'out-living'})['changed'], False)
-        self.assertNotIn('code', sent(500, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'gain': -100}))
-        route = self.way('in-studio', 'out-living')
-        self.assertEqual((route['mute'], route['gain'], route['state']), (False, -100, 'playing'), 'nobody had set the gain later')
-        self.assertNotIn('code', sent(700, {'kind': 'unroute', 'from': 'in-studio', 'to': 'out-living'}))
-        self.assertEqual(self.heard('out-living'), [second])
+        self.engine.data['routes'][self.way('in-studio', 'out-living')['id']].update(reason='other_app', state='waiting')
+        for more, code in (({'ageMs': 12_000}, 'not_received'), ({}, 'invalid_request')):
+            self.assertEqual(self.apply({'kind': 'setRoutes', 'to': 'out-living', 'from': ['in-studio']}, requestId='r1', engineInstance=self.engine.instance, **more)['code'], code)
+            self.engine.requests.clear()
+
+    def fading(self, **fade):
+        """The studio line in the living room, in the middle of a fade of ten seconds."""
+        self.setUp()
+        self.engine.real_fades = True
+        self.plain()
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})
+        self.now += 100
+        self.apply({'kind': 'fade', 'from': 'in-studio', 'to': 'out-living', 'ms': 10_000, **fade}, client='other')
+        self.now += 5
+        return lambda: self.way('in-studio', 'out-living')
+
+    def test_nothing_stops_what_is_getting_quieter(self):
+        ids = {'requestId': 'r1', 'engineInstance': self.engine.instance}
+        for change in ({'kind': 'setRoute', 'gain': -100}, {'kind': 'fade', 'gain': -200, 'ms': 60_000}, {'kind': 'fade', 'mute': True, 'ms': 60_000}):
+            for more, code in (({'ageMs': 9000}, 'newer_command'), ({}, 'invalid_request')):
+                way = self.fading(gain=-200)
+                ids['engineInstance'] = self.engine.instance
+                self.assertEqual(self.apply({**change, 'from': 'in-studio', 'to': 'out-living'}, **ids, **more)['code'], code, change)
+                self.now += 5
+                self.assertEqual((way()['gain'], way()['fade']), (-200, None))
+        way = self.fading(gain=-200)
+        self.assertNotIn('code', self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True}, **{**ids, 'engineInstance': self.engine.instance}, ageMs=9000))
+        self.assertTrue(way()['mute'])
+
+    def test_only_down_for_one_sound(self):
+        down = lambda gain: self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'gain': gain, 'onlyDown': True})
+        way = self.fading(gain=-200)
+        now = way()['gain']
+        self.assertNotIn('code', down(0))
+        self.assertAlmostEqual(way()['gain'], now, delta=1)
+        self.assertNotIn('code', down(-150))
+        self.assertAlmostEqual(way()['gain'], -150, delta=1)
+        self.assertEqual((way()['fade']['to'], way()['fade']['leftMs']), (-200, 5000), 'it goes on, in the time that it has left')
+        self.now += 5
+        self.assertEqual(way()['gain'], -200)
+        self.assertNotIn('code', down(-100))
+        self.assertEqual(way()['gain'], -200)
+        self.apply({'kind': 'fade', 'from': 'in-studio', 'to': 'out-living', 'gain': -60, 'ms': 10_000})
+        self.now += 1
+        now = way()['gain']
+        self.assertNotIn('code', down(-40))
+        self.assertEqual((way()['gain'], way()['fade']), (now, None), 'a fade upwards ends')
+        self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True})
+        self.assertNotIn('code', down(-300))
+        self.assertEqual((way()['gain'], way()['mute']), (-300, True))
+
+    def test_the_old_side_of_a_crossfade_rises_only_by_a_command_of_now(self):
+        for change, more, end in (({'kind': 'unroute'}, {'ageMs': 9000}, 'held'), ({'kind': 'unroute'}, {'ageMs': 0}, 0), ({'kind': 'setRoute', 'gain': -100, 'onlyDown': True}, {'ageMs': 0}, None)):
+            self.setUp()
+            self.engine.real_fades = True
+            self.plain()
+            self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})
+            player = self.apply(play('out-kitchen'))['results'][0]['id']
+            self.now += 100
+            self.apply({'kind': 'crossfade', 'to': 'out-living', 'out': 'in-studio', 'in': player, 'ms': 10_000}, client='other')
+            self.now += 5
+            level = self.way('in-studio', 'out-living')['gain']
+            self.assertLess(level, 0)
+            self.assertNotIn('code', self.apply({**change, 'from': player, 'to': 'out-living'}, requestId='r1', engineInstance=self.engine.instance, **more))
+            if end is None:
+                self.now += 5
+                self.assertEqual(self.heard('out-living'), [player], 'it goes on to its end')
+            else:
+                self.assertEqual(self.way('in-studio', 'out-living')['gain'], level if end == 'held' else end)
 
     def test_a_disk_that_is_slow(self):
         self.engine.disk_slow = True
@@ -655,7 +732,7 @@ class Rules(unittest.TestCase):
 
     def wish(self, *changes, **more):
         self.wishes = getattr(self, 'wishes', 0) + 1
-        return self.apply(*changes, requestId=f'wish-{self.wishes}', engineInstance=self.engine.instance, **more)
+        return self.apply(*changes, requestId=f'wish-{self.wishes}', engineInstance=self.engine.instance, **{'ageMs': 0, **more})
 
     def plain(self):
         """No Cast speakers here: after a restart they are not taken for a live line anyway, which is another reason."""
@@ -852,7 +929,7 @@ class Rules(unittest.TestCase):
 
     def test_the_same_step_again(self):
         self.volume('out-kitchen', 40)
-        body = {'from': {'out-kitchen': 40}, 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        body = {'from': {'out-kitchen': 40}, 'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 0}
         self.assertEqual(self.volume('out-kitchen', 45, **body), {'volumes': {'out-kitchen': 45}})
         self.assertEqual(self.volume('out-kitchen', 45, **body), {'volumes': {'out-kitchen': 45}, 'repeated': True})
         self.assertEqual(self.apply({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 50, 'from': {'out-kitchen': 45}})['results'], [{'id': 'out-kitchen', 'volumes': {'out-kitchen': 50}}])
@@ -870,7 +947,7 @@ class Rules(unittest.TestCase):
     def test_a_stop_names_the_rooms_that_are_silent_now(self):
         player, _ = self.made()
         self.apply({'kind': 'route', 'from': player, 'to': 'out-living'}, {'kind': 'route', 'from': 'in-studio', 'to': 'out-living', 'ifBusy': 'mix'})
-        body = {'input': player, 'action': 'stop', 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        body = {'input': player, 'action': 'stop', 'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 0}
         self.assertEqual(self.ask('transport', body), {'silenced': ['out-kitchen']}, 'the studio line is still heard in the living room')
         self.assertEqual(self.ask('transport', body), {'silenced': ['out-kitchen'], 'repeated': True})
         self.assertEqual(self.ask('transport', {'input': player, 'action': 'stop'}), {'changed': False})
@@ -2578,7 +2655,7 @@ class Wire(unittest.TestCase):
 
     def test_a_lost_answer_and_a_lost_request(self):
         self.begin_page()
-        wish = {'op': 'router.apply', 'body': {'changes': [play()], 'requestId': 'req-1', 'engineInstance': self.server.engine.instance}}
+        wish = {'op': 'router.apply', 'body': {'changes': [play()], 'requestId': 'req-1', 'engineInstance': self.server.engine.instance, 'ageMs': 0}}
         for what, done in (('request', False), ('answer', True)):
             self.http('POST', '/fake/lose', {'what': what})
             with self.assertRaises((http.client.HTTPException, ConnectionError)):
@@ -2685,9 +2762,9 @@ class Wire(unittest.TestCase):
         self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
         self.assertEqual(len(self.server.streams()), 1)
         engine = {'engineInstance': self.server.engine.instance}
-        for more in ({'requestId': 'r2', **engine, 'ask': True}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
+        for more in ({'requestId': 'r2', **engine, 'ask': True, 'ageMs': 1000}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
             self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', **more}})
-            self.assertEqual(len(self.server.streams()), 0 if 'ageMs' in more else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
+            self.assertEqual(len(self.server.streams()), 0 if more.get('ageMs') == 2000 else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
         self.line(self.stream('a'))
         self.assertTrue(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', 'requestId': 'r2', **engine}})[1]['body']['repeated'])
         self.assertEqual(len(self.server.streams()), 1)  # Nor does a repeated one.
@@ -2865,7 +2942,7 @@ class Wire(unittest.TestCase):
         ids = {'engineInstance': self.server.engine.instance}
         time.sleep(0.1)
         for number, (percent, sent, code) in enumerate(((5, 60_000, None), (90, 55_000, 'newer_command'), (80, 60_000, None)), 1):
-            client.send({'type': 'request', 'id': number, 'op': 'router.output', 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent, 'requestId': f'r{number}', **ids}})
+            client.send({'type': 'request', 'id': number, 'op': 'router.output', 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent, 'requestId': f'r{number}', 'ageMs': 0, **ids}})
             self.assertEqual(client.read().get('error', {}).get('code'), code)
 
     def test_a_wrong_message_ends_the_connection(self):

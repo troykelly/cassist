@@ -166,10 +166,10 @@ class Engine(lines.Setup, listing.Listing):
         self.right, self.pages, self.snapshots = 'setup', {}, {}
         self.start = 0  # The count at the start of this engine.
         self.began, self.of_now = clock(), False
+        self.late = None  # Why the command that is being carried out is late, if it is.
         self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
         self.disk_slow = False  # The disk has not answered in time, for tests.
-        self.told, self.newer = {}, set()  # What each connection has set, and when it was sent there: {(client, line): {what: time}}.
         self.meanwhile = []  # What somebody else does just before the next change is carried out, for tests.
         self.slow = 0  # So many seconds the answer of the next change takes, for tests.
         self.last, self.places = {}, {}  # The last wish for each room, player and value: {thing: {(client, line): time}}. And where each book was last heard (file, ms, time).
@@ -386,9 +386,10 @@ class Engine(lines.Setup, listing.Listing):
     def _fades(self, data):
         """Ends what is over, and begins a crossfade whose new sound is there. True, if something happened."""
         for route in list(data['routes'].values()):
-            if route['fade'] and route['_fade']['end'] and self._left(route) and not any(
+            if route['fade'] and route['_fade']['end'] and not route['_fade'].get('alone') and self._left(route) and not any(
                     one is not route and one['fade'] and one['_fade'].get('pair') == route['_fade'].get('pair') for one in data['routes'].values()):
-                route.update(gain=route['_fade']['keep'], fade=None)  # The new sound ended in another way: the old one goes on as before.
+                # The new sound ended in another way: the old one goes on as before. By a late command it does not get louder.
+                route.update(gain=self._gain(route) if self.late else route['_fade']['keep'], fade=None)
                 return True
             if route['fade'] and not self._left(route):
                 fade = route['_fade']
@@ -655,15 +656,14 @@ class Engine(lines.Setup, listing.Listing):
             asked = {name: body.get(name) for name in ('requestId', 'engineInstance', 'ask', 'ageMs')}
             body = {name: value for name, value in body.items() if name not in asked}
             told, key = asked['ageMs'] or 0, (client, asked['requestId'])
+            missing = asked['requestId'] and asked['ageMs'] is None and not body.get('check')
             age = told + late
             changes = body.get('changes', [{'kind': operation, **body}])
             wishes = self._wishes(changes)
             ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
             wished, self.wish_age = now - age / 1000, age
-            line = line and (line[0], line[1] - told)
-            told_here = self.told.setdefault((client, line[0]), {}) if line else {}
-            self.newer = {what for what, sent in told_here.items() if sent > line[1]} if line else set()
+            line = line and (line[0], line[1] - told, *line[2:])
             self.of_now = bool(asked['requestId']) and wished >= self.began  # Only such a command brings back what is silent after a crash.
             if keep:
                 if asked['engineInstance'] != self.instance:
@@ -680,76 +680,70 @@ class Engine(lines.Setup, listing.Listing):
                         raise answer
                     if answer is not None:
                         return {**answer, 'repeated': True}
+                if missing and any(kind != 'quiet' for kind, _ in wishes):
+                    raise Refused('invalid_request', 'ageMs')  # The id is not kept.
                 if ask:
                     self.requests[key] = now, content, None, max(told, self.requests[key][3] if key in self.requests else 0)
                     raise Refused('not_received')
             elif ask and not body.get('check'):
                 raise Refused('not_received')  # Too old, and nobody can ask what became of it.
             try:
-                if any(there[1] > line[1] if line and there and there[0] == line[0]  # In one connection the order of sending counts, exactly.
-                       else age and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
-                       for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
+                if any(self._newer(thing, client, line, age and wished - (WAY_SECONDS if kind == 'loud' else 0), wished) for kind, things in wishes if kind != 'quiet' for thing in things):
                     raise Refused('newer_command')
-                meant = self._meant(changes)
+                # What only makes quieter is done all the same, but if it is late, it raises nothing by the way.
+                self.late = 'invalid_request' if missing else 'not_received' if age > AGE_MS else 'newer_command' if any(
+                    self._newer(thing, client, line, age and wished, wished) for _, things in wishes for thing in things) else None
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
-                    if line:
-                        for what in meant | self._meant(changes, answer):
-                            told_here[what] = max(line[1], told_here.get(what, line[1]))
+                    if missing:
+                        self._age_missing(answer)
+                    silent = all(kind == 'quiet' for kind, _ in wishes)
                     for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
-                        for old in [old for old, (when, _) in mine.items() if now - when > KEEP_SECONDS]:
+                        for old in [old for old, (when, *_) in mine.items() if now - when > KEEP_SECONDS]:
                             del mine[old]
                         where = client, line and line[0]  # Two tabs of one browser are two lines.
-                        when, there = mine.get(where, (wished, None))
+                        when, there, _ = mine.get(where, (wished, None, False))
                         # They can arrive in another order.
                         if line[1] >= there[1] if line and there and there[0] == line[0] else wished >= when:
-                            mine[where] = wished, line
+                            mine[where] = wished, line, silent
             except Refused as refused:
                 answer = refused
-            if keep:
+            finally:
+                self.late = None
+            if keep and not (isinstance(answer, Refused) and answer.code == 'invalid_request' and answer.field == 'ageMs'):
                 self.requests[key] = now, content, answer, now + self.slow
                 self.slow = 0
             if isinstance(answer, Refused):
                 raise answer
             return answer
 
-    def _meant(self, changes, answer=None):
-        """What these changes set, exactly: only that stays when an older command of the same connection comes after them."""
-        found, made = set(), {f"ref:{change['ref']}": one.get('id') for change, one in zip(changes, (answer or {}).get('results', [])) if 'ref' in change}
-        for place, change in enumerate(changes):
-            kind, get = change['kind'], lambda name: made.get(change.get(name), change.get(name))
-            rooms = self._rooms(get('to') or get('output') or get('id')) if kind != 'remove' else []
-            if kind == 'transport' and 'input' in change:
-                found.add(('input', get('input')))
-            elif kind == 'transport':
-                found |= {('input', one['id']) for room in rooms for one in Batch(self, self.data, {}, '', '').sources_of(room) if one['player']}
-            elif kind in ('output', 'setVolume'):
-                found |= {('volume', room) for room in rooms}
-            elif kind == 'playHere' and answer and place < len(answer.get('results', [])):
-                found |= {('input', answer['results'][place]['id']), *(('there', answer['results'][place]['id'], room) for room in rooms)}
-            elif kind in ('route', 'crossfade', 'setRoutes', 'setRoute', 'unroute', 'fade'):
-                route = self.data['routes'].get(change.get('route'))
-                pairs = [(route['from'], route['to'])] if route else [(one, room) for one in (change['from'] if kind == 'setRoutes' else [get('in') or get('from')]) for room in rooms]
-                found |= {(name, *pair) for pair in pairs for name in ('there', 'gain', 'mute') if name in change or name == 'there' and kind not in ('setRoute', 'fade')}
-        return found
+    def _newer(self, thing, client, line, since, wished):
+        """Whether something newer was wished there. In one connection only the order of sending counts. At the same time what is
+        quieter counts as newer, except in a WebSocket, where they come in that order."""
+        for (who, _), (when, there, quiet) in self.last.get(thing, {}).items():
+            if line and there and there[0] == line[0]:
+                if there[1] > line[1] or there[1] == line[1] and quiet and len(line) == 2:
+                    return True
+            elif since and (when > (since if who != client else wished) or when == wished and quiet):  # A wish of now has nothing newer.
+                return True
+        return False
 
-    def _keep_newer(self, new):
-        """In one connection the order of sending wins: what a newer command has set stays, and the older one does the rest."""
-        for what, *names in self.newer:
-            if what == 'input' and names[0] in self.data['inputs']:
-                new['inputs'][names[0]] = copy.deepcopy(self.data['inputs'][names[0]])
-            elif what == 'volume' and names[0] in new['outputs']:
-                new['outputs'][names[0]].update({key: self.data['outputs'][names[0]].get(key) for key in ('volume', '_keep', '_wanted') if key in self.data['outputs'][names[0]]})
-            elif what in ('there', 'gain', 'mute'):
-                old = next((one for one in self.data['routes'].values() if (one['from'], one['to']) == tuple(names)), None)
-                now = next((one for one in new['routes'].values() if (one['from'], one['to']) == tuple(names)), None)
-                if what == 'there' and old and not now:
-                    new['routes'][old['id']] = copy.deepcopy(old)
-                    if new['inputs'].get(names[0], {}).get('pausedByStop'):
-                        new['inputs'][names[0]]['pausedByStop'] = self.data['inputs'][names[0]]['pausedByStop']
-                elif what != 'there' and old and now:
-                    now[what] = old[what]
+    @staticmethod
+    def _age_missing(answer):
+        one = next(iter(answer.get('results', [])), answer)
+        one.setdefault('warning', {'code': 'age_missing', 'message': API['warnings']['age_missing']})
+
+    def _falls(self, route):
+        fade = route['fade'] and route['_fade']
+        return bool(fade) and (fade['to'] is None or fade['to'] < self._gain(route))
+
+    def _risen(self, new):
+        """Whether anything is heard now that was not, or louder."""
+        def heard(data):
+            return {(one['from'], one['to']): self._gain(one) for one in data['routes'].values() if self._sounds(data, one)}
+        before = heard(self.data)
+        return any(gain > before.get(pair, -901) for pair, gain in heard(new).items())
 
     def _wishes(self, changes):
         """For each change (kind, things). `loud` can start sound, `value` sets one louder or otherwise, `quiet` is always done.
@@ -767,13 +761,17 @@ class Engine(lines.Setup, listing.Listing):
             values, louder = set(), False
             if action in ('output', 'setVolume') and 'percent' in change:
                 values = {('volume', id) for id in rooms(change.get('id') or change.get('output'))}
-                louder = change['percent'] > max((outputs[id]['volume'] or 0 for _, id in values if id in outputs), default=0)
+                louder = not change.get('onlyDown') and change['percent'] > max((outputs[id]['volume'] or 0 for _, id in values if id in outputs), default=0)
             elif action in ('repeat', 'shuffle', 'sleep'):
                 values, louder = {(action, change.get('input'))}, True
             elif action in ('setRoute', 'fade', 'route'):
                 mute = change.get('mute', False if action == 'fade' and 'gain' in change else None)  # A fade to a gain is heard.
-                values = {(name, route['id']) for route in ends for name, one in (('gain', change.get('gain')), ('mute', mute)) if one is not None}
-                louder = mute is False or any(route['gain'] < change.get('gain', -900) for route in ends)
+                values = {(name, route['id']) for route in ends for name, one in (('gain', change.get('gain', 0 if action == 'fade' else None)), ('mute', mute)) if one is not None}
+                # Another level could stop or delay what is getting quieter. Only `onlyDown` cannot.
+                louder = mute is False or not change.get('onlyDown') and any(
+                    self._gain(route) < change.get('gain', -900) or ('gain' in change or action == 'fade') and (self._falls(route) or route['mute'] and action == 'fade') for route in ends)
+            elif action == 'crossfade':  # The old sound gets quieter from now on, and an older command must know it.
+                wishes.append(('quiet', {('gain', route['id']) for route in routes.values() if route['from'] in (change['out'], change['in']) and route['to'] in rooms(change['to'])}))
             if action == 'sleep' and change['afterMs'] is not None:
                 wishes.append(('add', {change['input']}))  # Whoever did something with this player since is awake.
             if values:
@@ -795,7 +793,7 @@ class Engine(lines.Setup, listing.Listing):
                 found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
             if action in ('play', 'playHere') and change.get('source'):
                 wishes.append(('quiet', {('list', id) for id in found & set(self.data['inputs'])}))
-            begins = action != 'setRoutes' or any(not any(route['from'] == source and route['to'] == to for route in routes.values()) for source in change['from'] for to in rooms(change['to']))
+            begins = action != 'setRoutes' or any(not any(route['from'] == source and route['to'] == to and route['reason'] in (None, 'silent_after_crash') for route in routes.values()) for source in change['from'] for to in rooms(change['to']))
             wishes.append(('quiet' if action in QUIET or not begins else 'loud', found))
         return wishes
 
@@ -810,7 +808,8 @@ class Engine(lines.Setup, listing.Listing):
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **body}
         answer = self._run([change], client, name, 'transport')
-        late = {'code': 'not_saved_yet', 'message': API['warnings']['not_saved_yet']} if self.disk_slow and body['action'] == 'stop' and answer.get('changed', True) else None  # The last in rank.
+        word = 'not_guarded_yet' if self.disk_slow == 'not_guarded' else 'not_saved_yet'
+        late = {'code': word, 'message': API['warnings'][word]} if self.disk_slow and body['action'] == 'stop' and answer.get('changed', True) else None  # The last in rank.
         return {**short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning') or late}), **{key: answer[key] for key in ('silenced',) if key in answer}}
 
     def _output(self, body, client, name):
@@ -865,9 +864,9 @@ class Engine(lines.Setup, listing.Listing):
         except Refused:
             self.number, self.tracks, self.made_for = keep
             raise
-        if self.newer:
-            self._keep_newer(new)
-            self._settle(new)
+        if self.late and self._risen(new):  # Each change makes quieter, and all together do not.
+            self.number, self.tracks, self.made_for = keep
+            raise Refused(self.late, 'ageMs' if self.late == 'invalid_request' else None)
         ended = [id for id in self.data['routes'] if id not in new['routes']]
         if check:
             self.number, self.tracks, self.made_for = keep
@@ -1287,9 +1286,27 @@ class Batch(listing.Changes):
         if not routes:
             raise Refused('not_found', 'route', change.get('route'))
         for route in routes:
+            if change.get('onlyDown'):
+                self.lower(route, change['gain'])
+                continue
             self.still(route, both='gain' not in change)
             route.update({key: change[key] for key in ('gain', 'mute') if key in change})
         return self.only(change, routes)
+
+    def lower(self, route, gain):
+        """Never louder than now. A fade that ends no higher goes on from there, in the time that it has left."""
+        engine, level = self.engine, min(gain, self.engine._gain(route))
+        route.pop('_cross', None)
+        if route['fade'] and (route['_fade']['to'] is None or route['_fade']['to'] <= level):
+            left = engine._left(route)
+            route['_fade'].update({'from': level, 'since': engine.clock(), 'ms': left})
+            route['fade']['leftMs'] = left
+            return
+        if route['fade'] and (pair := route['_fade'].get('pair')):
+            for one in self.data['routes'].values():
+                if one is not route and one['fade'] and one['_fade'].get('pair') == pair:
+                    one['_fade']['alone'] = True  # The old sound goes on to its end.
+        route.update(gain=level, fade=None)
 
     def unroute(self, change):
         routes = self.named(change)
