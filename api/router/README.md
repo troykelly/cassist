@@ -734,9 +734,11 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 - **The aim: a mistake of a client can only make it quieter, never louder.** So what makes it
   quieter acts on what is there when it arrives, also if somebody wished that after it, or the same
   page did. And an older command that starts, moves or raises sound never undoes a newer Stop, mute
-  or lower level. Two limits are known. Over two connections, a Play that was sent up to 2 seconds
-  before a Stop, and arrives after it, can still begin, and up to 8 seconds if a connection was
-  silent for four hours (section 9); another Stop ends it. And an absolute volume from a client that
+  or lower level. Three limits are known. Over two connections whose clients send `sentMs`, a Play
+  that was sent up to 2 seconds before a Stop, and arrives after it, can still begin, and up to 8
+  seconds if a connection was silent for four hours (section 9); another Stop ends it. A command
+  without `sentMs`, from a program over HTTP, says nothing about its delay: if it was stuck, it
+  counts from its arrival, also after somebody's Stop. And an absolute volume from a client that
   does not know the volume of now can raise it. A `mute: false` from before a `stop` begins nothing:
   in a stopped room it changes only the mute. A `stop` in an `apply` does the same when the list
   takes effect. **A `stop` is carried out at once, also if the disk is slow.** Its answer waits at
