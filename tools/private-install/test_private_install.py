@@ -87,7 +87,7 @@ identity_key_damaged identity_key_missing identity_no_space identity_unavailable
 identity_unsafe_file internal invalid_arguments invalid_position invalid_response lan_address_invalid
 lan_address_not_private lan_listener_ambiguous lan_listener_invalid lan_listener_missing lan_listener_not_passed
 lan_listener_unknown lan_port_refused
-announce_card_unknown announce_failed announce_needs_lan_address announce_not_on_loopback announce_several_addresses
+announce_card_unknown announce_failed announce_needs_ipv4 announce_needs_lan_address announce_not_on_loopback announce_several_addresses
 lan_player_not_offered
 lan_no_thread pairing_authority_unavailable pairing_right_not_storable
 lan_unavailable library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
@@ -125,7 +125,9 @@ NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake
               # The list of pairings: two rights, and one that nobody has used.
               'control', 'setup', 'never',
               # Why Home Assistant's page made a code, and a user's id that is not written.
-              'first', 'lost', 'unknown'}
+              'first', 'lost', 'unknown',
+              # A format of ffmpeg.
+              'pcm_f32le'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player capabilities" ] && {{ echo '{{"schema":2}}'; exit 0; }}
@@ -3277,7 +3279,7 @@ os.{0} = broken
             if path.name == 'tests.rs':
                 continue
             text = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{$.*?^\}$', '', path.read_text())
-            names.update(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', text))
+            names.update(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+)"', text))
             # A single word counts only where an error is made.
             names.update(re.findall(r'(?:=>|\|_\||Err\(|ok_or\(|&str =|else \{)\s*"([a-z]+)"', text))
         self.assertLessEqual(private_install.BUSY | {'internal', 'not_running'}, names)  # The search works.

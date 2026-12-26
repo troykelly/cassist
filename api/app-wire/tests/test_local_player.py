@@ -57,8 +57,8 @@ OUTCOMES = {
         'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',
         'socket_unavailable', 'user_unavailable',
         'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
-        'announce_card_unknown', 'announce_failed', 'announce_needs_lan_address', 'announce_not_on_loopback',
-        'announce_several_addresses',
+        'announce_card_unknown', 'announce_failed', 'announce_needs_ipv4', 'announce_needs_lan_address',
+        'announce_not_on_loopback', 'announce_several_addresses',
         'speakers_address_refused', 'speakers_or_device', 'speakers_unavailable',
         'lan_listener_ambiguous', 'lan_listener_missing', 'lan_listener_unknown', 'lan_unavailable',
         'lan_listener_invalid', 'lan_listener_not_passed',
@@ -325,8 +325,8 @@ class LocalPlayer(unittest.TestCase):
         for path in (ROOT.parents[1] / 'engine/src/local_player').rglob('*.rs'):
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
-                used |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+|busy|internal)"', source))
-        used.remove('snake_case')  # An instruction to serde.
+                used |= set(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+|busy|internal)"', source))
+        used -= {'snake_case', 'pcm_f32le'}  # An instruction to serde, and a format of ffmpeg.
         stated = {}
         for names, *outcome in table('### Player error names'):
             for name in re.findall(r'`(\w+)`', names):
