@@ -453,7 +453,12 @@ impl Session {
     pub fn open(&mut self, sealed: &[u8], plain: &mut Vec<u8>) -> Result<()> {
         // With room for the seal, too: with less, `snow` decrypts in a new piece of memory each time,
         // copies the result, and does not wipe it.
-        plain.resize(sealed.len().min(MAX_MESSAGE), 0);
+        let room = sealed.len().min(MAX_MESSAGE);
+        if plain.capacity() < room {
+            // Growing would leave the message before in the old place.
+            plain.zeroize();
+        }
+        plain.resize(room, 0);
         let result = match &mut self.transport {
             // `snow` also refuses what is too short or too long.
             Some(transport) if transport.receiving_nonce() < self.most => {
@@ -475,6 +480,7 @@ impl Session {
             return Ok(());
         }
         self.transport = None;
+        self.plain.zeroize();
         Err(Broken)
     }
 }

@@ -18,7 +18,7 @@ fn key(kind: KeyKind, number: u8) -> Key {
 fn clear(text: &[u8]) -> Before<'_> {
     Before::Clear {
         client_init: text,
-        server_init: b"",
+        server_init: b"server",
     }
 }
 
@@ -163,6 +163,11 @@ fn a_key_that_the_client_does_not_know_is_noticed() {
 fn whatever_was_changed_on_the_way_is_noticed() {
     let open = Key::open();
     assert!(meet(Suite::AesGcm, &open, &[], [clear(b"one"), clear(b"other")]).is_err());
+    let other = Before::Clear {
+        client_init: b"one",
+        server_init: b"other",
+    };
+    assert!(meet(Suite::AesGcm, &open, &[], [clear(b"one"), other]).is_err());
 
     // Somebody else than the one whose id was named, on either side.
     let (server, client) = (identity(1), identity(2));
@@ -185,7 +190,6 @@ fn whatever_was_changed_on_the_way_is_noticed() {
         two[place] ^= 1;
         assert!(begun.finish(&two).is_err(), "{place}");
     }
-
 }
 
 /// Found in review: `snow` itself would go on after a failure, as if nothing had happened.
@@ -282,27 +286,45 @@ fn a_connection_can_change_its_keys() {
     assert_eq!(pass(&mut ours, &mut theirs, b"new").unwrap(), b"new");
 }
 
-/// Found in review: a key that was made with another server is no lost pairing. Somebody has mixed
-/// something up, or pretends to, so not even the open key may be used then (§7.4).
+/// Which key a client answers with, in the first handshake and in a later one (§7.4, §7.5). Found
+/// in review: a key that was made with another server is no lost pairing. Somebody has mixed
+/// something up, or pretends to, so not even the open key may be used then.
 #[test]
-fn the_key_of_another_server_ends_the_handshake() {
+fn a_client_answers_only_with_the_key_that_is_meant() {
+    use KeyKind::{LongTerm, Pairing, Sentinel};
     let (server, client) = (identity(1), identity(2));
-    let key = key(KeyKind::LongTerm, 7);
-    let other = Secret([8; 32]);
-    let suite = Suite::AesGcm;
-    let (_, one) = begin(suite, &server, client.id(), &key, clear(b"")).unwrap();
-    let kind = |servers: &[(Id, &Secret)]| {
-        let known = Known {
-            pairing: None,
-            servers,
-        };
-        let answered = answer(suite, &client, server.id(), clear(b""), &one, &known);
-        answered.map(|(session, _)| session.kind())
-    };
-    let theirs = (identity(3).id(), &key.psk);
-    let ours = (server.id(), &key.psk);
-    assert_eq!(kind(&[theirs]), Err(Broken));
-    assert_eq!(kind(&[(server.id(), &other), theirs]), Err(Broken));
-    assert_eq!(kind(&[theirs, ours]), Ok(KeyKind::LongTerm));
-    assert_eq!(kind(&[(server.id(), &other)]), Ok(KeyKind::Sentinel));
+    let (named, other) = (Secret([7; 32]), Secret([8; 32]));
+    let ours = (server.id(), &named);
+    let theirs = (identity(3).id(), &named);
+    for suite in Suite::ALL {
+        for before in [clear(b""), Before::Handshake { hash: [5; 32] }] {
+            let kind = |kind, pairing, servers: &[(Id, &Secret)]| {
+                let psk = named.clone();
+                let (_, one) =
+                    begin(*suite, &server, client.id(), &Key { kind, psk }, before).unwrap();
+                let known = Known { pairing, servers };
+                let answered = answer(*suite, &client, server.id(), before, &one, &known);
+                answered.map(|(session, _)| session.kind())
+            };
+            // A key that is not known: only the first handshake goes on.
+            let missing = match before {
+                Before::Clear { .. } => Ok(Sentinel),
+                Before::Handshake { .. } => Err(Broken),
+            };
+            assert_eq!(kind(LongTerm, None, &[ours]), Ok(LongTerm));
+            assert_eq!(kind(LongTerm, None, &[theirs, ours]), Ok(LongTerm));
+            assert_eq!(kind(LongTerm, None, &[]), missing);
+            assert_eq!(kind(LongTerm, None, &[(server.id(), &other)]), missing);
+            assert_eq!(kind(LongTerm, None, &[theirs]), Err(Broken));
+            let mixed = [(server.id(), &other), theirs];
+            assert_eq!(kind(LongTerm, None, &mixed), Err(Broken));
+            assert_eq!(kind(Pairing, Some(&named), &[]), Ok(Pairing));
+            assert_eq!(kind(Pairing, Some(&other), &[]), missing);
+            // Here, but as another kind. That is as good as not here.
+            assert_eq!(kind(LongTerm, Some(&named), &[]), missing);
+            assert_eq!(kind(Pairing, None, &[ours]), missing);
+            // Said to be the open one, and it is not.
+            assert_eq!(kind(Sentinel, Some(&named), &[ours]), missing);
+        }
+    }
 }

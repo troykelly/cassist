@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The numbers come from draft-irtf-cfrg-cpace-21, appendix B.1.
+//! Most numbers come from draft-irtf-cfrg-cpace-21, appendix B.1.
 
 use super::*;
 use crate::sendspin::{
@@ -43,6 +43,146 @@ fn the_numbers_of_the_draft_come_out() {
         "aa82c300bea7b65d2b671da71922ddf6472301b79bc270adfa8bf413285f2263",
     ));
     assert_eq!(*key, expected);
+}
+
+/// One pairing with all its numbers.
+struct Vector {
+    code: Vec<u8>,
+    scalars: [u8; 2],
+    point: &'static str,
+    /// Of the server, and of the client. So are the tags.
+    shares: [&'static str; 2],
+    key: &'static str,
+    tags: [&'static str; 2],
+    /// A key and a number, both 32 times 9, sealed with each cipher.
+    aes: [&'static str; 2],
+    chacha: [&'static str; 2],
+}
+
+/// With the `sid` and the names of Sendspin. The numbers come from another program, written in Python
+/// for a review after the same two texts. They notice what both sides here would do wrong alike.
+#[test]
+fn the_numbers_of_another_program_come_out() {
+    let channel = Channel {
+        hash: std::array::from_fn(|at| at as u8),
+        index: 1,
+        key: KeyKind::Sentinel,
+    };
+    let sid = channel.sid(1);
+    let vectors = [
+        Vector {
+            code: b"806729".to_vec(),
+            scalars: [17, 34],
+            point: "844df3761443be5a5989fae6d41e12dd5198ed6af38a148c079e56343ffea436",
+            shares: [
+                "54c2810af8fcfcfd5b927739f1ef4f22890c90e58b85dea3a2ae1262a840bc5a",
+                "2b09264659283150c2246835fb1858d4d6ded1832446cd3e7d692b6605efb558",
+            ],
+            key: concat!(
+                "58e110476583c7b84bcf0aebdf699b03b96ccdc1172d54d02b3a8d12400436c8",
+                "e01572ab2c3f7ad79be60e1f8b817b49027e371da1d2d4f937bb558a02fd52d5",
+            ),
+            tags: [
+                concat!(
+                    "923c41fdd84424c4382fb57e5c7c5094a521b72f9565febc96c38fa8c8335558",
+                    "c42756d96124528b1be3fe9e7448c1ccd16571cb3e72593b531cbd8d06270ec7",
+                ),
+                concat!(
+                    "059367d119ab30777d4e5ec7bda92553f4e7f5d7e787e0725ffabaceeec9167e",
+                    "0e2b5a2e15ce81036d9a7020bbd04b061a512595788d16ac883aa367698f883f",
+                ),
+            ],
+            aes: [
+                concat!(
+                    "d3b538fca6cd6e0cedad48c9bfd4662f71fd3b463becdef453af6b8547a62f97",
+                    "ebcff17cb3285c4574c302fbca2efd30",
+                ),
+                concat!(
+                    "6bc0c6d677c080acc35d16468910b4366f773fd8a1cdf57a2bae77f6ecb10613",
+                    "f59695c03c279aa6ac53ade0377355b6",
+                ),
+            ],
+            chacha: [
+                concat!(
+                    "6430742b90adf1139be6678bada474e345ae5903278926a184a5015985da7865",
+                    "49f7ab8428574323fc92992fde577d61",
+                ),
+                concat!(
+                    "6f701e6b4be25a2c234261b2017dc87794b429b7588edef1179d4cb9ca002e3a",
+                    "d8baa31208f2deab91b33d17e4c8a160",
+                ),
+            ],
+        },
+        Vector {
+            code: (0..24).collect(),
+            scalars: [51, 68],
+            point: "3ec08b6e238656aef3968801e1dc1d7135dbcf80df402bbc244061c1bcc1d018",
+            shares: [
+                "8c88d446198950980f5b329c748c065eaf1201741cbe2a53f0e36e4584bd2350",
+                "9edc3777660db116b535c327f418ba6973ac6037559238da15af3f1d305e1f53",
+            ],
+            key: concat!(
+                "b50622d1c10614d3b2bec417eb716fc0b6f4d89bec9ea25202a335008947bb5e",
+                "8b4607fe74e37a31080b90cbfeb3d84b3c84c583833f0d644088057eabe1ca78",
+            ),
+            tags: [
+                concat!(
+                    "c6d7161e6b08523992476a636176d93795407716dad3536af8dbaf6d1d937d29",
+                    "61135cf9bdcd362df156a379a190e2571ad733e0d1ace693dee8af5b30c78df4",
+                ),
+                concat!(
+                    "97e297ab9ed878c7405e3e4a44c4011b9ad90ab4ae83008da71e4128777eea03",
+                    "e50c944edf4464a2b5ed39f4d14ba9191fe2d42a0aa436e1e58ef6321eb41b43",
+                ),
+            ],
+            aes: [
+                concat!(
+                    "9bc1e10f5b5c41ec23f63ee74fa5bfea15428bdfcead2f421becd302b02e501b",
+                    "a4bd7de5ba4e7e6728d9b58f76bb5c98",
+                ),
+                concat!(
+                    "1635464fb8f8259ab7c881c214f3f0f77e88e5abdffa53dd117c0d839f49746b",
+                    "44aaf75e444f28171574ae7bf9044be2",
+                ),
+            ],
+            chacha: [
+                concat!(
+                    "cd132856b6f532e8d66ffb60c76bc5ce9f1172af95974e2549f3e42150eb5a5e",
+                    "1f6b36bcec0d1ca0983ba1c7058ba20d",
+                ),
+                concat!(
+                    "9231ae29fffaa645732dbbb91df896ef82309576693d570bfc98e0a4512b1deb",
+                    "cb416d0c1f5dd98c673da35931b5dd72",
+                ),
+            ],
+        },
+    ];
+    for vector in vectors {
+        let point = generator(&vector.code, b"", &sid);
+        assert_eq!(*point, hex(vector.point));
+        let run = |scalar| Run::new(Zeroizing::new([scalar; 32]), &point, &sid);
+        let [server, client] = vector.scalars.map(run);
+        assert_eq!([server.share, client.share], vector.shares.map(hex));
+        let shares = [Raw(client.share), Raw(server.share)];
+        for (run, side, theirs) in [
+            (server, Side::Server, shares[0]),
+            (client, Side::Client, shares[1]),
+        ] {
+            let proof = Cpace(Suite::AesGcm).finish(run, side, theirs).unwrap();
+            assert_eq!(*proof.key, hex(vector.key));
+            assert_eq!(
+                [proof.server_tag.0, proof.client_tag.0],
+                vector.tags.map(hex)
+            );
+            for (suite, sealed) in [
+                (Suite::AesGcm, vector.aes),
+                (Suite::ChaChaPoly, vector.chacha),
+            ] {
+                let seal = |what| Cpace(suite).seal(what, &sid, &proof.key, &[9; 32]).0;
+                assert_eq!([seal(Sealed::Psk), seal(Sealed::Nonce)], sealed.map(hex));
+            }
+        }
+    }
 }
 
 /// B.1.10: points of small groups, and some that only look like them.
