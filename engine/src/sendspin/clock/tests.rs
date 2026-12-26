@@ -33,6 +33,20 @@ fn it_agrees_with_an_independent_filter() {
         (135, 5_005_102_243, -101_523, 164),
         (160, 5_005_111_314, -111_098, 226),
     ];
+    // How uncertain the drift is, and whether it counts. These come from the C++ filter of the
+    // authors of the specification (github.com/Sendspin/time-filter, 26 December 2026), run with the
+    // same measurements. It gives the same times as above, too.
+    let of_drift = [
+        (1, 0.0, false),
+        (2, 6.512_285_989_912_388_5e-9, false),
+        (3, 5.009_855_994_349_538e-9, false),
+        (50, 1.561_386_515_881_295_6e-13, true),
+        (100, 4.536_932_955_515_582e-14, true),
+        (130, 5.395_931_131_701_107e-14, true),
+        (131, 2.143_786_756_071_911_7e-13, true),
+        (135, 5.756_513_885_654_116_5e-12, true),
+        (160, 7.055_835_509_232_627_5e-12, true),
+    ];
     let mut dice = Dice(0x5eed);
     let mut filter = Filter::default();
     let mut at = 1_000_000;
@@ -51,6 +65,11 @@ fn it_agrees_with_an_independent_filter() {
             max_error,
             at
         }));
+        if let Some((_, p_dd, use_drift)) = of_drift.iter().find(|one| one.0 == count) {
+            let off = (filter.p_dd - p_dd).abs();
+            assert!(off <= p_dd * 1e-12, "{count}: {}", filter.p_dd);
+            assert_eq!(filter.use_drift, *use_drift, "{count}");
+        }
         if expected.iter().any(|(wanted, ..)| *wanted == count) {
             found.push((
                 count,
