@@ -1269,6 +1269,25 @@ class Lines(Rules):
         self.ask('remove_line', {'id': 'out-garden', 'revision': self.lines()['out-garden']['revision']})
         self.assertEqual(self.paused(id), ['out-kitchen'])
 
+    def test_a_line_that_is_being_faded_out(self):
+        self.engine.real_fades = True
+        id = self.begins()
+        player = self.apply(play('out-garden'))['results'][0]['id']
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': id, 'in': player, 'ms': 10_000})
+        self.now += 2
+        self.assertEqual(sorted(self.heard('out-kitchen')), sorted([id, player]))
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual((self.paused(id), id in self.again(id)), (['out-kitchen'], False))
+
+    def test_a_restart_is_no_break_of_a_moment(self):
+        id = self.begins()
+        self.engine.pretend(id, sending=False)
+        self.now += 300
+        self.engine.restart()
+        self.now += 5
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertIsNone(self.paused(id))
+
     def test_what_holds_a_line_up(self):
         self.apply(play())
         for action, begins in (('pause', False), ('stop', True)):

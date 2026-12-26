@@ -863,6 +863,8 @@ class Engine(lines.Setup, listing.Listing):
                 else:
                     begins = change['sending'] and one['state'] != 'playing'
                     one['_away'] = None if change['sending'] else one.get('_away') or self.clock()
+                    if change['sending']:
+                        one.pop('_ago', None)
                     one['state'], one['reason'], one['forMs'] = ('playing', None, None) if change['sending'] else ('waiting', 'input_lost', 0)
                     if begins:
                         self.by_itself(new, one)
@@ -910,6 +912,7 @@ class Engine(lines.Setup, listing.Listing):
             for one in self.data['inputs'].values():
                 if one.get('_away') is not None:
                     one['_away'] = self.clock()  # The time begins anew.
+                    one['_ago'] = True  # But it did not break off just now.
             self.instance = secrets.token_urlsafe(16)  # 128 random bits, as in api/app-wire.
             self.snapshots, self.gone_at, self.start = {self.count: self.data}, {}, self.count
             self.requests.clear()
@@ -1266,6 +1269,8 @@ class Batch(listing.Changes):
         if stop:  # First the out sides of crossfades: nobody chose them any more, and ending the other side would hide which they are.
             for route in old:
                 self.touch(route)
+                for one in self.sources(route['from']):
+                    self.hush(one, ends)
             self.end(old)
             for to in ends:
                 for route in self.to(to):
@@ -1311,7 +1316,7 @@ class Batch(listing.Changes):
         """A line that begins here by itself stays silent, until somebody wants it here again."""
         begins = self.engine.lines.get(one['id'], {}).get('startOn')
         rooms = self.data['groups'][begins]['outputs'] if begins in self.data['groups'] else [begins]
-        sounds = one['state'] == 'playing' or one.get('_away') is not None and self.engine.clock() - one['_away'] < BREAK_SECONDS
+        sounds = one['state'] == 'playing' or one.get('_away') is not None and not one.get('_ago') and self.engine.clock() - one['_away'] < BREAK_SECONDS
         if not one['player'] and sounds:
             one['pausedByStop'] = sorted({*(one['pausedByStop'] or []), *(stopped & set(rooms))}) or None
 
