@@ -75,7 +75,7 @@ pub(super) struct Entry {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Listing {
+pub(crate) struct Listing {
     pub(super) entries: Vec<Entry>,
     /// The directory holds more than one request may scan or return.
     pub(super) truncated: bool,

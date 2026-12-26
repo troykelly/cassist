@@ -32,24 +32,24 @@ use std::{
 };
 
 /// The first argument after `player`. Not for owners, so it is in no help.
-pub(super) const MODE: &str = "confined-helper";
+pub(crate) const MODE: &str = "confined-helper";
 
 /// The same for the program that looks at its limits from the inside.
-pub(super) const PROBE: &str = "confined-probe";
+pub(crate) const PROBE: &str = "confined-probe";
 /// How that ends if they are there. Nothing else here ends like this.
 const LIMITED: i32 = 42;
 
 /// Even if its file was replaced or removed since the player started.
-pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
+pub(crate) const THIS_PROGRAM: &str = "/proc/self/exe";
 
 /// Instead of the numbers of lifelines. For a trial, which reads only the player's own
 /// samples, and if the player has no lock at all.
 const NO_LIFELINE: &str = "no-lifeline";
 
 /// The limits for `ffmpeg`.
-pub(super) const DECODER: &str = "decoder";
+pub(crate) const DECODER: &str = "decoder";
 /// The limits for `aplay`.
-pub(super) const OUTPUT: &str = "output";
+pub(crate) const OUTPUT: &str = "output";
 
 /// This system can never limit a helper. Nothing else ends like this, and a helper
 /// cannot bring it about.
@@ -61,7 +61,7 @@ const NOT_STARTED: i32 = 126;
 
 /// What comes before the path of the program. `kind` is one of the two above. Must be
 /// used by the process that starts it, on a thread that outlives it.
-pub(super) fn arguments(kind: &str, lifelines: &[RawFd]) -> [String; 5] {
+pub(crate) fn arguments(kind: &str, lifelines: &[RawFd]) -> [String; 5] {
     let numbers: Vec<String> = lifelines.iter().map(RawFd::to_string).collect();
     let lifelines = match numbers.is_empty() {
         true => NO_LIFELINE.to_owned(),
@@ -72,7 +72,7 @@ pub(super) fn arguments(kind: &str, lifelines: &[RawFd]) -> [String; 5] {
 }
 
 /// Whether the launcher gave up, so that the helper never ran.
-pub(super) fn did_not_start(status: ExitStatus) -> bool {
+pub(crate) fn did_not_start(status: ExitStatus) -> bool {
     matches!(
         status.code(),
         Some(NOT_POSSIBLE | NOT_CONFINED | NOT_STARTED)
@@ -80,23 +80,23 @@ pub(super) fn did_not_start(status: ExitStatus) -> bool {
 }
 
 /// Whether this system can never limit a helper.
-pub(super) fn is_not_possible(status: ExitStatus) -> bool {
+pub(crate) fn is_not_possible(status: ExitStatus) -> bool {
     status.code() == Some(NOT_POSSIBLE)
 }
 
 /// Whether it had its limits, but there is no such program, or it cannot be run.
-pub(super) fn has_no_program(status: ExitStatus) -> bool {
+pub(crate) fn has_no_program(status: ExitStatus) -> bool {
     status.code() == Some(NOT_STARTED)
 }
 
 /// What makes the launcher look at its own limits, instead of starting a helper.
-pub(super) fn probe_arguments(kind: &str) -> Vec<String> {
+pub(crate) fn probe_arguments(kind: &str) -> Vec<String> {
     let mut arguments = arguments(kind, &[]).to_vec();
     arguments.extend([THIS_PROGRAM, "player", PROBE, kind].map(String::from));
     arguments
 }
 
-pub(super) fn is_limited(status: ExitStatus) -> bool {
+pub(crate) fn is_limited(status: ExitStatus) -> bool {
     status.code() == Some(LIMITED)
 }
 
@@ -104,7 +104,7 @@ pub(super) fn is_limited(status: ExitStatus) -> bool {
 /// limits of that kind. It tries a call that no helper may make, and one that tells the
 /// two kinds apart. The answer must be the one of the filter here: that of systemd, or
 /// of a container, has another number.
-pub(super) fn probe(mut args: impl Iterator<Item = OsString>) -> ! {
+pub(crate) fn probe(mut args: impl Iterator<Item = OsString>) -> ! {
     let refused = |error: std::io::Error| error.raw_os_error() == Some(libc::ENOSYS);
     let no_socket = std::os::unix::net::UnixStream::pair().is_err_and(refused);
     let device = std::fs::File::options()
@@ -126,7 +126,7 @@ pub(super) fn probe(mut args: impl Iterator<Item = OsString>) -> ! {
 /// A lifeline is an open file that the player has locked and passes on. The
 /// lock lasts until the player and all its helpers are gone, however they end,
 /// because the helper can neither close its last copy nor unlock it.
-pub(super) fn run(args: impl Iterator<Item = OsString>) -> ! {
+pub(crate) fn run(args: impl Iterator<Item = OsString>) -> ! {
     let code = match prepare(args) {
         // Only returns if it failed.
         Some(mut program) => {

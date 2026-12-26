@@ -20,10 +20,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) const NO_PLAYER: &str = "\
+pub(crate) const NO_PLAYER: &str = "\
 No player is running for this user.
 Start the player, or run this as the user who started it.";
-pub(super) const NO_RUNTIME: &str = "\
+pub(crate) const NO_RUNTIME: &str = "\
 This command cannot look for a player: this login has no private runtime folder.
 Log in directly as the user who started the player, without sudo or su.
 Then run this again.";
@@ -45,14 +45,14 @@ cassist-engine player pair --browser --setup";
 const NOT_FIRST_EXIT: i32 = 3;
 
 #[derive(Clone, Copy)]
-pub(super) enum Command {
+pub(crate) enum Command {
     Pair,
     Paired,
     Unpair,
 }
 
 impl Command {
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "pair" => Self::Pair,
             "paired" => Self::Paired,
@@ -111,7 +111,7 @@ fn short_id(id: &str) -> bool {
     (1..=10).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub(super) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io::Result<()> {
+pub(crate) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let failure = match carry_out(command, args) {
         // In one write and with its last newline, so that the buffer of standard
         // output keeps no copy of a code.
@@ -234,7 +234,7 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
     Ok(Said { text, aside })
 }
 
-pub(super) fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
@@ -248,7 +248,7 @@ fn is_address(address: &str) -> bool {
 }
 
 /// Whether a name cannot control a terminal, or hide a part of itself.
-pub(super) fn is_plain(name: &str) -> bool {
+pub(crate) fn is_plain(name: &str) -> bool {
     let hides = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     !name.chars().any(|c| c.is_control() || hides(c))
 }
@@ -491,7 +491,7 @@ fn age(time: u64, now: u64) -> String {
 }
 
 /// Whole days only, because the time of the last use is no more exact.
-pub(super) fn used(time: u64, now: u64) -> String {
+pub(crate) fn used(time: u64, now: u64) -> String {
     match now.checked_sub(time) {
         Some(0..DAY) => "in the last day".into(),
         _ => age(time, now),
@@ -510,7 +510,7 @@ fn dated(relative: &str, time: u64) -> String {
 }
 
 /// The date in UTC, such as `2026-12-22`.
-pub(super) fn date(unix_seconds: u64) -> String {
+pub(crate) fn date(unix_seconds: u64) -> String {
     // The last second of the year 9999.
     if unix_seconds > 253_402_300_799 {
         return "unknown date".into();
@@ -529,7 +529,7 @@ pub(super) fn date(unix_seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-pub(super) fn access(right: Permission) -> &'static str {
+pub(crate) fn access(right: Permission) -> &'static str {
     match right {
         Permission::Read => "view only",
         Permission::Control => "control",
@@ -890,7 +890,7 @@ Cassist finds no home network on this computer, so only this computer can connec
 }
 
 /// Network control in words, for `status`.
-pub(super) fn lan_status(lan: &LanReport) -> String {
+pub(crate) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
     let mut text = match lan.state.as_str() {
         "running" if lan.reason.as_deref() == Some("home_network_unknown") => {
@@ -978,7 +978,7 @@ Wait a few seconds. Then run this again."
 }
 
 /// What is wrong with the state folder, for commands that need no player.
-pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
+pub(crate) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
     let (cause, step) = lan_reason(reason)?;
     let step = match step {
         Step::Restart(text) | Step::Follow(text) | Step::Retries(text) => text,
@@ -988,7 +988,7 @@ pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
 }
 
 /// Why network control does not run, and what to do.
-pub(super) fn lan_failed(reason: &str) -> String {
+pub(crate) fn lan_failed(reason: &str) -> String {
     explained("not running", reason)
 }
 

@@ -7,8 +7,8 @@
 pub(super) mod command;
 pub(super) mod restore;
 mod source;
-pub(super) mod spool;
-pub(super) mod stopped;
+pub(crate) mod spool;
+pub(crate) use crate::guard::stopped;
 pub(super) mod target;
 
 use super::identity::Exported;
@@ -26,14 +26,14 @@ pub(super) const MAX_FILE: usize = 128 * 1024;
 
 const DAMAGED: &str = "backup_file_damaged";
 
-pub(super) struct Archive {
+pub(crate) struct Archive {
     /// When it was made, in Unix seconds.
-    pub(super) time: u64,
-    pub(super) content: Exported,
+    pub(crate) time: u64,
+    pub(crate) content: Exported,
 }
 
 impl Archive {
-    pub(super) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, &'static str> {
         let none = Zeroizing::default();
         let parts: [&[u8]; 3] = [
             &self.content.key,

@@ -110,7 +110,7 @@ const QUIET_PAUSE: Duration = Duration::from_millis(100);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
-pub(super) const NOT_FIRST: &str = "not_first_setup";
+pub(crate) const NOT_FIRST: &str = "not_first_setup";
 const PAIRING_NOW: &str = "pairing_now";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
@@ -360,7 +360,7 @@ impl Log {
     }
 }
 
-pub(super) struct Lan {
+pub(crate) struct Lan {
     source: Source,
     state: PathBuf,
     announce: bool,
@@ -499,7 +499,7 @@ impl Drop for GiveUp {
 
 #[allow(dead_code, reason = "for the operations of the owner's page")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NetworkError {
+pub(crate) enum NetworkError {
     Refused(networks::Error),
     /// Nothing has changed.
     NotSaved,
@@ -645,7 +645,7 @@ struct Removal {
 }
 
 /// What is left of network control that is off, but whose key can still be there.
-pub(super) struct Off {
+pub(crate) struct Off {
     limits: Arc<Limits>,
     is_direct: bool,
     /// Why the folder may not be shut, if that is so.
@@ -655,7 +655,7 @@ pub(super) struct Off {
 impl Off {
     /// `None` only if this start showed that the key is out of reach of the helpers of this
     /// player. Nobody looks again later, or for one that an earlier player left over.
-    pub(super) fn report(&self) -> Option<LanReport> {
+    pub(crate) fn report(&self) -> Option<LanReport> {
         // The worst first: every program could get into an open folder.
         let reason = if let Some(category) = self.open {
             category
@@ -683,7 +683,7 @@ impl Off {
 impl Lan {
     /// `passed` is what systemd passed, and `runtime` the private directory of the
     /// socket. Starts only the thread of the log.
-    pub(super) fn new(
+    pub(crate) fn new(
         options: LanOptions,
         passed: Result<Option<TcpListener>, &'static str>,
         owner: u32,
@@ -763,7 +763,7 @@ impl Lan {
     /// if the folder cannot be used now, because there can be a key in it. It runs
     /// without them only if this system can never limit a helper, and no key lies
     /// open.
-    pub(super) async fn claim(&self, audio: &audio::Config) -> Helpers {
+    pub(crate) async fn claim(&self, audio: &audio::Config) -> Helpers {
         const WAITING: u8 = 0;
         const OPENING: u8 = 1;
         const TOO_LATE: u8 = 2;
@@ -906,13 +906,13 @@ impl Lan {
 
     /// The state folder, once `claim` has taken it. It stays open for this process, although
     /// it is shut for every other. Do not keep it: network control can still give it up.
-    pub(super) fn folder(&self) -> Option<Arc<Folder>> {
+    pub(crate) fn folder(&self) -> Option<Arc<Folder>> {
         self.claimed()?.ok()
     }
 
     /// The volume in the state folder. Call this after `claim`. A missing folder is no sign that
     /// nobody ever set one: its disk may not be mounted.
-    pub(super) fn volume(&self) -> Saved {
+    pub(crate) fn volume(&self) -> Saved {
         self.volume.get().copied().unwrap_or(Saved::Unread)
     }
 
@@ -922,7 +922,7 @@ impl Lan {
 
     /// Call this after `claim`. `Some` if that was all that was wanted: then nothing else
     /// of this is needed any more.
-    pub(super) fn off(&self, audio: &audio::Config) -> Option<Off> {
+    pub(crate) fn off(&self, audio: &audio::Config) -> Option<Off> {
         // With these, `claim` has seen that no key lies open. Any other failure can mean
         // that it does, or that nobody knows.
         let shut = [OFF, HELPERS_NOT_PROTECTED, HELPERS_UNCLEAR, NOT_PROTECTED];
@@ -967,7 +967,7 @@ impl Lan {
 
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
     /// `player` is the only link of this process, and lent to each service here.
-    pub(super) async fn run(self: Arc<Self>, player: Arc<PlayerLink>) {
+    pub(crate) async fn run(self: Arc<Self>, player: Arc<PlayerLink>) {
         if let Err(category) = self.wait_for_helpers().await {
             // Nothing was read from it but the volume and the time of the last backup. The
             // locks for the helpers are others, and stay.
@@ -1044,7 +1044,7 @@ impl Lan {
     ///
     /// Call it only after `run` was aborted and has ended. Waits for `limit` at
     /// most, and reports what went wrong only to the log.
-    pub(super) async fn stop(&self, limit: Duration) {
+    pub(crate) async fn stop(&self, limit: Duration) {
         let phase = std::mem::replace(&mut *self.lock(), Phase::Stopped);
         if let Phase::Running(running) = phase {
             let log = self.log.clone();
@@ -1343,7 +1343,7 @@ impl Lan {
     /// listens there, takes it as `Host` and shows its certificate: it comes last, and goes
     /// first. Empty while the service does not run, or runs on one address only.
     #[allow(dead_code, reason = "for the announcements")]
-    pub(super) fn reachable(&self) -> watch::Receiver<Vec<Reachable>> {
+    pub(crate) fn reachable(&self) -> watch::Receiver<Vec<Reachable>> {
         self.reachable.subscribe()
     }
 
@@ -1364,7 +1364,7 @@ impl Lan {
     /// very end, or if nobody waits for this any more, the new list can be on the disk. Then
     /// the next start would let in a network of which the owner was told that it was not saved.
     #[allow(dead_code, reason = "for the operations of the owner's page")]
-    pub(super) async fn change_networks<T>(
+    pub(crate) async fn change_networks<T>(
         &self,
         change: impl FnOnce(&mut Networks) -> Result<T, networks::Error>,
     ) -> Result<T, NetworkError> {
@@ -1594,7 +1594,7 @@ impl Lan {
     }
 
     /// `None` once the player shuts down.
-    pub(super) fn report(&self) -> Option<LanReport> {
+    pub(crate) fn report(&self) -> Option<LanReport> {
         let known = match &self.source {
             Source::Address(address) => Some(*address),
             Source::Passed(listener) => listener.local_addr().ok(),
@@ -1659,11 +1659,11 @@ impl Lan {
         }
     }
 
-    pub(super) fn pair(&self, right: Permission) -> Response {
+    pub(crate) fn pair(&self, right: Permission) -> Response {
         respond(self.with_service(|running| self.issue(running, right)))
     }
 
-    pub(super) fn pair_browser(&self, right: Permission, first_only: bool) -> Response {
+    pub(crate) fn pair_browser(&self, right: Permission, first_only: bool) -> Response {
         respond(self.with_service(|running| {
             // Before all other reasons, so that a repeated installation is told this one.
             if first_only && running.service.ever_paired().map_err(refusal)? {
@@ -1857,7 +1857,7 @@ impl Lan {
         })
     }
 
-    pub(super) async fn paired(&self) -> Response {
+    pub(crate) async fn paired(&self) -> Response {
         self.list(self.waits_without_saving().await)
     }
 
@@ -1911,7 +1911,7 @@ impl Lan {
 
     /// The report with the last backup, which needs the disk. Left out if that is
     /// slow, as `status` must always answer.
-    pub(super) async fn full_report(&self) -> Option<LanReport> {
+    pub(crate) async fn full_report(&self) -> Option<LanReport> {
         let mut report = self.report()?;
         if let Some(folder) = self.folder() {
             // One look at a time, or they would pile up on a disk that hangs.
@@ -1946,7 +1946,7 @@ impl Lan {
     }
 
     /// The backup of that time is safely on a disk.
-    pub(super) async fn backed_up(&self, time: u64) -> Response {
+    pub(crate) async fn backed_up(&self, time: u64) -> Response {
         // Another backup may have been handed over since. That one stays.
         let made = lock(&self.exported).take_if(|made| made.time == time);
         let folder = self.with_service(|running| Ok(Arc::clone(&running.folder)));
@@ -1967,7 +1967,7 @@ impl Lan {
     }
 
     /// Writes everything that a restore needs into the file that the command made.
-    pub(super) async fn backup(&self, file: String) -> Response {
+    pub(crate) async fn backup(&self, file: String) -> Response {
         respond(self.save_and_export(file).await)
     }
 
@@ -2011,7 +2011,7 @@ impl Lan {
         }
     }
 
-    pub(super) async fn unpair(&self, pairing: &str) -> Response {
+    pub(crate) async fn unpair(&self, pairing: &str) -> Response {
         respond(self.remove_and_wait(pairing).await)
     }
 
@@ -2155,7 +2155,7 @@ fn share(barrier: &File) -> Result<OwnedFd, &'static str> {
 /// How helpers run in a player without network control: without limits, but with the lock
 /// in the runtime folder. So a later player with network control notices one that is left
 /// over. Without the lock, the music plays all the same, and this never waits.
-pub(super) fn helpers_without_network_control(runtime: &Path) -> Helpers {
+pub(crate) fn helpers_without_network_control(runtime: &Path) -> Helpers {
     let helpers = Helpers::default();
     let barrier = identity::open_barrier(runtime).ok();
     if let Some(lifeline) = barrier.and_then(|barrier| share(&barrier).ok()) {

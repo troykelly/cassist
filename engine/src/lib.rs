@@ -22,6 +22,8 @@ pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
+#[cfg(target_os = "linux")]
+pub(crate) mod guard;
 pub mod io;
 pub mod lan;
 pub mod lan_service;

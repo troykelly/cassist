@@ -238,13 +238,13 @@ fn confined_decoder_command(
 
 /// Decodes a moment of silence in every format, with limits, before there is any music.
 /// Blocks for twice `limit` and a few seconds at most.
-pub(in crate::local_player) fn try_limits(ffmpeg: &Path, limit: Duration) -> Trial {
+pub(crate) fn try_limits(ffmpeg: &Path, limit: Duration) -> Trial {
     let start = || Ok(launcher());
     run_trial(ffmpeg, start, limit, TRIAL_REAP_LIMIT, &|| false)
 }
 
 /// The same beside the music. `give_up` is asked all the time.
-pub(in crate::local_player) fn try_limits_again(
+pub(crate) fn try_limits_again(
     ffmpeg: &Path,
     limit: Duration,
     give_up: &dyn Fn() -> bool,

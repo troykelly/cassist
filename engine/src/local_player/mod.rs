@@ -3,28 +3,21 @@
 //!
 //! See `docs/local-player.md`. Output is not synchronised with any broadcast.
 
-mod addresses;
-mod announce;
-mod audio;
-mod backup;
+pub(crate) mod audio;
+pub(crate) mod backup;
 mod capabilities;
-mod client;
-mod confine;
-mod confirm;
+pub(crate) mod client;
 #[cfg(test)]
 pub(crate) mod fixture;
-mod identity;
-mod lan;
 mod library;
-mod listener;
-mod owner;
 pub(crate) mod preparing;
-mod protocol;
+pub(crate) mod protocol;
 pub(crate) mod remote;
-mod server;
+pub(crate) mod server;
 mod source;
-mod volume;
+pub(crate) mod volume;
 
+use crate::guard::{announce, confine, confirm, identity, lan, listener, owner};
 use crate::speaker_stream::Address;
 use std::{
     borrow::Cow,
@@ -178,16 +171,16 @@ struct ServeOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LanOptions {
+pub(crate) struct LanOptions {
     /// Where the key, the certificate and the pairings are kept.
-    state: PathBuf,
-    listener: LanListener,
+    pub(crate) state: PathBuf,
+    pub(crate) listener: LanListener,
     /// Tell the network that this player is here. A first step for tests.
-    announce: bool,
+    pub(crate) announce: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum LanListener {
+pub(crate) enum LanListener {
     Address(SocketAddr),
     /// Already open, and passed by systemd. It decides the address.
     Systemd,
@@ -317,7 +310,7 @@ fn lan_address(value: &OsStr) -> Result<SocketAddr, &'static str> {
 }
 
 /// All addresses of this computer. The service then lets in only who is at home.
-fn listens_everywhere(address: SocketAddr) -> Result<SocketAddr, &'static str> {
+pub(crate) fn listens_everywhere(address: SocketAddr) -> Result<SocketAddr, &'static str> {
     match address.port() {
         ..1024 => Err("lan_port_refused"),
         _ => Ok(address),
@@ -326,7 +319,7 @@ fn listens_everywhere(address: SocketAddr) -> Result<SocketAddr, &'static str> {
 
 /// One address that the LAN service can listen on, and that a certificate can
 /// name. It accepts the same ones, and refuses all others later.
-fn private_address(address: SocketAddr) -> Result<SocketAddr, &'static str> {
+pub(crate) fn private_address(address: SocketAddr) -> Result<SocketAddr, &'static str> {
     let private = match address.ip() {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         // A link-local one means nothing without the name of an interface.
@@ -353,7 +346,7 @@ impl Scratch {
     }
 
     /// As the runtime folder of a user is.
-    fn in_memory() -> Self {
+    pub(crate) fn in_memory() -> Self {
         Self::below(std::path::Path::new("/dev/shm"))
     }
 

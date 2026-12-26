@@ -59,7 +59,7 @@ use std::{
 use x509_parser::{extensions::GeneralName, parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
 
-pub(super) mod restore;
+pub(crate) mod restore;
 #[cfg(test)]
 mod tests;
 
@@ -105,7 +105,7 @@ const LONGEST: i64 = 825 * DAY;
 const RENEW_BEFORE: i64 = 200 * DAY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     /// It is never created here: a disk that is not mounted would then lead to
     /// a new key.
     StateMissing,
@@ -149,7 +149,7 @@ pub(super) enum Error {
 }
 
 impl Error {
-    pub(super) fn category(self) -> &'static str {
+    pub(crate) fn category(self) -> &'static str {
         match self {
             Self::StateMissing => "state_directory_missing",
             Self::UnsafeDirectory => "identity_unsafe_directory",
@@ -178,7 +178,7 @@ impl Error {
 /// The name of another program, for the owner. It chose that itself, so only plain
 /// characters stay.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Program([u8; 15]);
+pub(crate) struct Program([u8; 15]);
 
 impl Program {
     const NONE: Self = Self([b' '; 15]);
@@ -253,22 +253,22 @@ fn step<T>(step: Step, mut call: impl FnMut() -> nix::Result<T>) -> nix::Result<
 }
 
 /// The key and a certificate for it that is valid now.
-pub(super) struct Identity {
-    pub(super) leaf: CertificateDer<'static>,
+pub(crate) struct Identity {
+    pub(crate) leaf: CertificateDer<'static>,
     key: Zeroizing<Vec<u8>>,
     /// The key is new, as nothing here showed an earlier one. Tell the owner: a
     /// disk that is not mounted can leave an empty directory in its place. Also
     /// set if the key is there without a certificate or any pairing: the start
     /// that made it may have failed before it could tell.
-    pub(super) created: bool,
+    pub(crate) created: bool,
     /// The certificate should have been renewed, but that failed. It is still
     /// valid, and the next start tries again.
-    pub(super) not_renewed: Option<Error>,
+    pub(crate) not_renewed: Option<Error>,
 }
 
 impl Identity {
     /// Give `LocalService` a `clone_key` of this: it wipes what it takes.
-    pub(super) fn key(&self) -> Zeroizing<PrivateKeyDer<'static>> {
+    pub(crate) fn key(&self) -> Zeroizing<PrivateKeyDer<'static>> {
         Zeroizing::new(PrivatePkcs8KeyDer::from(self.key.to_vec()).into())
     }
 }
@@ -281,7 +281,7 @@ impl fmt::Debug for Identity {
 
 /// What becomes of the state directory once its folders are open.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Access {
+pub(crate) enum Access {
     /// Nobody gets to the key by its path any more, not even this user, who is
     /// also the user of the helper programs. Their filter keeps them from
     /// changing that. It stays so when the player ends.
@@ -297,7 +297,7 @@ const CLOSED: u32 = 0o400;
 
 /// The open state directory. Keep it until the player ends: everything is
 /// reached through it, and it keeps other players away from the key.
-pub(super) struct Folder {
+pub(crate) struct Folder {
     /// Locked, together with every lifeline: exclusively while it is opened, and
     /// shared from then on. Closing it does not unlock those, which `Flock` would
     /// do. Never turned back into an exclusive lock: a failed try can lose it.
@@ -316,23 +316,23 @@ pub(super) struct Folder {
 /// A folder that may not be durable yet, and may have somebody inside. It gives
 /// out neither the key nor the pairings before `settle`, only the volume.
 #[must_use]
-pub(super) struct Unsettled(Folder);
+pub(crate) struct Unsettled(Folder);
 
 impl Unsettled {
     /// See `Folder::lifeline`. The lock is there already.
-    pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
+    pub(crate) fn lifeline(&self) -> Result<OwnedFd, Error> {
         self.0.lifeline()
     }
 
     /// See `Folder::volume`. The only content that may be read before `settle`: it is no secret,
     /// and decides about nothing else.
-    pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
+    pub(crate) fn volume(&self) -> Result<Option<u8>, Error> {
         self.0.volume()
     }
 
     /// Makes sure that the folder is durable and closed, and that nobody else is
     /// inside. Removes what a crash left. Can wait for the disk.
-    pub(super) fn settle(self) -> Result<Folder, Error> {
+    pub(crate) fn settle(self) -> Result<Folder, Error> {
         self.0.settle()
     }
 }
@@ -346,7 +346,7 @@ impl Folder {
     /// may run. `begin` is asked last, right before that: `false` means that it
     /// is too late, and leaves everything as it is. Nothing here waits for a
     /// disk to write. Call `settle` before anything else.
-    pub(super) fn open(
+    pub(crate) fn open(
         state: &Path,
         owner: u32,
         access: Access,
@@ -454,7 +454,7 @@ impl Folder {
     /// Whether nobody opened the directory since, not even for a moment. Does not
     /// wait for a disk. Older kernels count this time in steps of up to 10 ms: whoever
     /// opens and closes it within the step in which it was closed is not noticed.
-    pub(super) fn is_untouched(&self) -> bool {
+    pub(crate) fn is_untouched(&self) -> bool {
         let same = changed_at(&self.state).is_ok_and(|time| Some(time) == self.closed_at);
         same && self.has_closed_mode() == Ok(true)
     }
@@ -463,7 +463,7 @@ impl Folder {
     /// helper. One that this user may not look at is no way for a helper either:
     /// both have the same rights. Any other failure is no proof. Can hang if a
     /// program uses a dead network drive.
-    pub(super) fn is_entered(&self, limit: Duration) -> Result<bool, Error> {
+    pub(crate) fn is_entered(&self, limit: Duration) -> Result<bool, Error> {
         // If something else is mounted there, it has another way in.
         let mount = mount_of(&self.state)?;
         if mount_of(&*self.identity)? != mount || mount_of(&self.pairings)? != mount {
@@ -502,7 +502,7 @@ impl Folder {
     }
 
     /// The directory of the pairings, as the next start will find it.
-    pub(super) fn find_pairings(&self) -> Result<OwnedFd, Error> {
+    pub(crate) fn find_pairings(&self) -> Result<OwnedFd, Error> {
         let found = open(&self.path, FOLDER, Mode::empty())?;
         let (held, found) = (fstat(&self.state)?, fstat(&found)?);
         let same = (held.st_dev, held.st_ino) == (found.st_dev, found.st_ino);
@@ -516,7 +516,7 @@ impl Folder {
 
     /// Reads the key and certificate, and makes what may be made. `now` is in
     /// Unix seconds. Another `address` gets another certificate.
-    pub(super) fn load(&self, address: IpAddr, now: u64) -> Result<Identity, Error> {
+    pub(crate) fn load(&self, address: IpAddr, now: u64) -> Result<Identity, Error> {
         let now = i64::try_from(now).map_err(|_| Error::Clock)?;
         let stored = self.read(KEY)?;
         let made = stored.is_none();
@@ -594,7 +594,7 @@ impl Folder {
     /// Whether a running service has to get a new certificate, if the clock is right.
     /// `validity` is that of the one in use. One that begins later than now was made
     /// while the clock was ahead.
-    pub(super) fn is_due(validity: (i64, i64), now: u64) -> bool {
+    pub(crate) fn is_due(validity: (i64, i64), now: u64) -> bool {
         let (from, until) = validity;
         i64::try_from(now).is_ok_and(|now| {
             now >= EARLIEST_CLOCK
@@ -604,14 +604,14 @@ impl Folder {
 
     /// Makes a certificate for the present time, whatever the old one says. Only if
     /// `is_due` says so and the clock is surely right.
-    pub(super) fn renew(&self, address: IpAddr, now: u64) -> Result<Vec<u8>, Error> {
+    pub(crate) fn renew(&self, address: IpAddr, now: u64) -> Result<Vec<u8>, Error> {
         let now = i64::try_from(now).map_err(|_| Error::Clock)?;
         let key = Key::parse(self.read(KEY)?.ok_or(Error::KeyMissing)?)?;
         self.certify_anew(self.read(CERTIFICATE)?.as_ref(), &key, address, now)
     }
 
     /// The address in the stored certificate, if the service can start with it.
-    pub(super) fn certified_address(&self) -> Option<IpAddr> {
+    pub(crate) fn certified_address(&self) -> Option<IpAddr> {
         let der = self.read(CERTIFICATE).ok()??;
         let (_, certificate) = parse_x509_certificate(&der).ok()?;
         let names = certificate.subject_alternative_name().ok()??;
@@ -636,7 +636,7 @@ impl Folder {
     /// is the older one, and a start goes back to it if this computer still has it. Both work.
     /// If it is gone, devices paired after the change are marked `address_changed` too, without
     /// need. Settle this before the owner's page or the announcements rely on either.
-    pub(super) fn earlier_origin(&self) -> Option<SocketAddr> {
+    pub(crate) fn earlier_origin(&self) -> Option<SocketAddr> {
         let stored = restore::read_pairings(&self.pairings, self.owner).ok()??;
         let origin = crate::lan::stored_origin(&stored)?;
         origin.strip_prefix("https://")?.parse().ok()
@@ -644,7 +644,7 @@ impl Folder {
 
     /// Empty if the owner never added one. `Failed` if the list is damaged: any other error
     /// may pass.
-    pub(super) fn networks(&self) -> Result<Networks, Error> {
+    pub(crate) fn networks(&self) -> Result<Networks, Error> {
         let stored = read_private(&self.identity, NETWORKS, self.owner, networks::MOST_BYTES)?;
         let stored = stored.map(|bytes| Networks::decode(&bytes));
         stored
@@ -652,7 +652,7 @@ impl Folder {
             .map_err(|_| Error::Failed)
     }
 
-    pub(super) fn save_networks(&self, networks: &Networks) -> Result<(), Error> {
+    pub(crate) fn save_networks(&self, networks: &Networks) -> Result<(), Error> {
         let bytes = networks.encode().map_err(|_| Error::Failed)?;
         self.replace(NETWORKS, &bytes)
     }
@@ -660,7 +660,7 @@ impl Folder {
     /// One certificate for each of these addresses. `load` must have made the key. `shown`
     /// are those in use now. The second value says why they could not be stored: then the
     /// next start makes others, and browsers ask again whether to trust them.
-    pub(super) fn certify_all(
+    pub(crate) fn certify_all(
         &self,
         wanted: &[Wanted],
         shown: &Leaves,
@@ -773,7 +773,7 @@ impl Folder {
 
     /// Whether `load` would make a new certificate for this address, because the present
     /// one seems to have ended.
-    pub(super) fn has_ended(&self, address: IpAddr, now: u64) -> bool {
+    pub(crate) fn has_ended(&self, address: IpAddr, now: u64) -> bool {
         let (Ok(Some(key)), Ok(Some(der)), Ok(now)) =
             (self.read(KEY), self.read(CERTIFICATE), i64::try_from(now))
         else {
@@ -788,14 +788,14 @@ impl Folder {
 
     /// The directory for the pairing store. Call `load` first: once there are
     /// pairings, a missing key is never made again.
-    pub(super) fn pairings(&self) -> Result<OwnedFd, Error> {
+    pub(crate) fn pairings(&self) -> Result<OwnedFd, Error> {
         Ok(self.pairings.try_clone().map_err(|error| errno(&error))?)
     }
 
     /// For the helper programs, which all inherit it. The directory stays locked
     /// until the player and every helper are gone, so the next player cannot open
     /// it while an old one still runs.
-    pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
+    pub(crate) fn lifeline(&self) -> Result<OwnedFd, Error> {
         as_lifeline(self.state.try_clone().map_err(|error| errno(&error))?)
     }
 
@@ -832,13 +832,13 @@ impl Folder {
     }
 
     /// Notes that a backup was made at `time`, in Unix seconds, and of which pairings.
-    pub(super) fn note_backup(&self, time: u64, pairings: Option<&[u8]>) -> Result<(), Error> {
+    pub(crate) fn note_backup(&self, time: u64, pairings: Option<&[u8]>) -> Result<(), Error> {
         let note = format!("{time} {}\n", fingerprint(pairings));
         let note = note.as_bytes();
         replace_private(&self.identity, NEW_BACKED_UP, BACKED_UP, self.owner, note)
     }
 
-    pub(super) fn save_volume(&self, percent: u8) -> Result<(), Error> {
+    pub(crate) fn save_volume(&self, percent: u8) -> Result<(), Error> {
         let text = volume::written(percent);
         replace_private(
             &self.identity,
@@ -850,7 +850,7 @@ impl Folder {
     }
 
     /// `None` if none was ever saved.
-    pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
+    pub(crate) fn volume(&self) -> Result<Option<u8>, Error> {
         let read = read_private(&self.identity, VOLUME, self.owner, volume::LONGEST)?;
         let Some(content) = read else {
             return Ok(None);
@@ -861,7 +861,7 @@ impl Folder {
 
     /// The time of the last backup, and whether the pairings were changed since.
     /// `None` if there is none. An error if that cannot be told.
-    pub(super) fn last_backup(&self) -> Result<Option<(u64, bool)>, Error> {
+    pub(crate) fn last_backup(&self) -> Result<Option<(u64, bool)>, Error> {
         match self.read(BACKED_UP)? {
             Some(note) => self.read_note(&note).map(Some).ok_or(Error::UnsafeFile),
             None => Ok(None),
@@ -877,7 +877,7 @@ impl Folder {
     }
 
     /// What a backup holds of this folder. Never makes anything.
-    pub(super) fn export(&self) -> Result<Exported, Error> {
+    pub(crate) fn export(&self) -> Result<Exported, Error> {
         let key = match self.read(KEY)? {
             Some(key) => Key::parse(key)?.der,
             None if restore::is_marked(&self.pairings)? => return Err(Error::RestoreUnfinished),
@@ -908,7 +908,7 @@ fn fingerprint(pairings: Option<&[u8]>) -> String {
 /// What a backup holds, of a folder that no player uses. Makes no
 /// key, at most the folder for the pairings, and does not
 /// touch a folder without a key: it may be another one, named by mistake.
-pub(super) fn export_stopped(
+pub(crate) fn export_stopped(
     _stopped: &Stopped,
     state: &Path,
     owner: u32,
@@ -930,11 +930,11 @@ pub(super) fn export_stopped(
 }
 
 /// The content of the files, each as it is stored.
-pub(super) struct Exported {
-    pub(super) key: Zeroizing<Vec<u8>>,
+pub(crate) struct Exported {
+    pub(crate) key: Zeroizing<Vec<u8>>,
     /// Empty if there is none. A start makes another one.
-    pub(super) certificate: Vec<u8>,
-    pub(super) pairings: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) certificate: Vec<u8>,
+    pub(crate) pairings: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// How often to open a file that has lost its name, and the pause before each new try.
@@ -965,7 +965,7 @@ fn open_named(
 
 /// The content of a private file of ours, with at most one byte more than
 /// allowed. Neither a key nor a certificate can be that long.
-pub(super) fn read_private(
+pub(crate) fn read_private(
     folder: &OwnedFd,
     name: &str,
     owner: u32,
@@ -1010,7 +1010,7 @@ pub(super) fn read_private(
 
 /// Returns only once the new content would survive a power cut. After an
 /// error, the old or the new content is there, never a mixture.
-pub(super) fn replace_private(
+pub(crate) fn replace_private(
     folder: &OwnedFd,
     temporary: &str,
     name: &str,
@@ -1080,7 +1080,7 @@ fn folder_error(error: Errno) -> Error {
 /// A folder in the private directory of the socket, which is in memory. It is
 /// locked like the state directory, and at once also if the disk is slow. Only
 /// the lock counts, so it is never removed.
-pub(super) fn open_barrier(directory: &Path) -> Result<File, Error> {
+pub(crate) fn open_barrier(directory: &Path) -> Result<File, Error> {
     let path = directory.join("helpers");
     match mkdir(&path, Mode::S_IRWXU) {
         Ok(()) | Err(Errno::EEXIST) => {}
@@ -1089,7 +1089,7 @@ pub(super) fn open_barrier(directory: &Path) -> Result<File, Error> {
     Ok(open(&path, FOLDER, Mode::empty())?.into())
 }
 
-pub(super) fn as_lifeline(locked: File) -> Result<OwnedFd, Error> {
+pub(crate) fn as_lifeline(locked: File) -> Result<OwnedFd, Error> {
     // Tests run side by side in one process, and start programs that would keep
     // the locks of others.
     if cfg!(not(test)) {
@@ -1105,7 +1105,7 @@ pub(super) fn as_lifeline(locked: File) -> Result<OwnedFd, Error> {
 /// another player keeps that for long, `late` gets the lifeline afterwards.
 ///
 /// Also returns whether no key lies open now.
-pub(super) fn keep_shut(
+pub(crate) fn keep_shut(
     state: &Path,
     late: impl FnOnce(OwnedFd) + Send + 'static,
 ) -> (Option<OwnedFd>, bool) {
@@ -1262,9 +1262,9 @@ fn is_elsewhere(line: &[u8], inside: &HashSet<(u64, u64)>) -> bool {
 /// No helper runs yet then, so whoever has left before the end cannot have let one in. A
 /// look ends once it has found nobody. It takes this long only on a computer that is very
 /// busy, or beside a program with very many threads and open files.
-pub(super) const START_LOOK: Duration = Duration::from_secs(10);
+pub(crate) const START_LOOK: Duration = Duration::from_secs(10);
 /// The same while the service runs. That look opens nothing, and comes again.
-pub(super) const LATER_LOOK: Duration = Duration::from_secs(2);
+pub(crate) const LATER_LOOK: Duration = Duration::from_secs(2);
 
 /// A process that is just being started has everything open for a moment, and does
 /// not count. Nor does one that cannot be looked at for a moment, for example because
@@ -1675,11 +1675,11 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
 }
 
 /// Each address with its certificate.
-pub(super) type Leaves = Vec<(IpAddr, CertificateDer<'static>)>;
+pub(crate) type Leaves = Vec<(IpAddr, CertificateDer<'static>)>;
 
 /// Why certificates for addresses are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum When {
+pub(crate) enum When {
     /// The service starts. Those that end within months are made anew.
     Start,
     /// An address came or went. No certificate in use changes.

@@ -1383,7 +1383,7 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertTrue((self.state / 'active').exists())
 
     def test_the_wait_for_network_control_covers_one_slow_trial(self):
-        source = (Path(private_install.__file__).resolve().parents[2] / 'engine/src/local_player/lan.rs').read_text()
+        source = (Path(private_install.__file__).resolve().parents[2] / 'engine/src/guard/lan.rs').read_text()
         limits = [re.findall(rf'(?m)^{words} Duration::from_secs\((\d+)\)[;,]$', source) for words in (
             '    first_pause:', 'const LATER_CHECK_LIMIT: Duration =', '    patience:')]
         self.assertEqual([len(found) for found in limits], [1, 1, 1])
@@ -2555,10 +2555,10 @@ os.{0} = broken
 
     def test_the_words_for_the_launcher_are_those_of_the_player(self):
         """The stand-in and LIMITS copy them. This says only that the copy is right, not that the player works."""
-        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/confine.rs').read_text()
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/guard/confine.rs').read_text()
 
         def value(name):
-            found, = re.findall(rf'^(?:pub\(super\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
+            found, = re.findall(rf'^(?:pub\((?:super|crate)\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
             return found
         self.assertEqual([value(name) for name in (
             'MODE', 'DECODER', 'OUTPUT', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
@@ -2733,8 +2733,8 @@ os.{0} = broken
 
     def test_every_file_of_the_player_is_known(self):
         engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'
-        for folder, sources in (('identity', ('local_player/identity.rs', 'acme/store.rs')),
-                                ('pairings', ('local_player/identity/restore.rs',))):
+        for folder, sources in (('identity', ('guard/identity.rs', 'acme/store.rs')),
+                                ('pairings', ('guard/identity/restore.rs',))):
             found = {name for path in sources for name in
                      re.findall(r'(?m)^const \w+: &str = "([a-z][a-z.-]*)";', (engine / path).read_text())}
             self.assertEqual(found, set(private_install.LAN_FILES[folder]), folder)
@@ -3387,9 +3387,9 @@ print('all as expected')'''
         self.assertTrue(self.installer().status())
 
     def test_busy_answers_match_the_player(self):
-        source = Path(private_install.__file__).parents[2] / 'engine/src/local_player'
+        source = Path(private_install.__file__).parents[2] / 'engine/src'
         names = set()
-        for path in source.rglob('*.rs'):
+        for path in [*(source / 'local_player').rglob('*.rs'), *(source / 'guard').rglob('*.rs')]:
             if path.name == 'tests.rs':
                 continue
             text = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{$.*?^\}$', '', path.read_text())

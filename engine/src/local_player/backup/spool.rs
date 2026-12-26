@@ -62,7 +62,7 @@ impl Drop for Spool {
 }
 
 /// What the player does with it, before it writes anything.
-pub(in crate::local_player) fn take(directory: &Path, name: &str, owner: u32) -> io::Result<File> {
+pub(crate) fn take(directory: &Path, name: &str, owner: u32) -> io::Result<File> {
     let refused = || io::Error::from(io::ErrorKind::InvalidData);
     if !is_name(name) {
         return Err(refused());
@@ -97,7 +97,7 @@ pub(super) fn in_memory(file: &File) -> bool {
 }
 
 /// The player removes such files at its start: a killed command can leave one.
-pub(in crate::local_player) fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     name.strip_prefix(PREFIX).is_some_and(|digits| {
         let plain = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
         digits.len() == 2 * RANDOM_BYTES && digits.bytes().all(plain)

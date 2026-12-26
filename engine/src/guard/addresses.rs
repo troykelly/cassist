@@ -10,10 +10,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 const MOST: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Wanted {
-    pub(super) address: IpAddr,
+pub(crate) struct Wanted {
+    pub(crate) address: IpAddr,
     /// It comes back after a restart, so its certificate is worth storing.
-    pub(super) is_stable: bool,
+    pub(crate) is_stable: bool,
 }
 
 /// Whether a listener on this address, which stands for all, takes connections to `address`.
@@ -26,7 +26,7 @@ fn takes(listener: IpAddr, address: IpAddr) -> bool {
 /// is let in there, and no link-local IPv6 address, which means nothing without its card.
 /// The one for new devices comes first, by `own` with the same `before`, so that it is never
 /// among those that are too many.
-pub(super) fn wanted(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Vec<Wanted> {
+pub(crate) fn wanted(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Vec<Wanted> {
     let itself = [IpAddr::V4(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()];
     let mut all: Vec<_> = itself
         .into_iter()
@@ -71,7 +71,7 @@ pub(crate) struct Reachable {
 }
 
 /// What the service answers at now, where `shown` are the addresses with a certificate.
-pub(super) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
+pub(crate) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
     let of_card = |card: &'_ Card| {
         let index = card.index;
         let own = card.addresses.iter().map(|own| own.address);
@@ -95,7 +95,7 @@ pub(super) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
 
 /// Why no new device can be paired now. `status` and the codes both ask this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NoHome {
+pub(crate) enum NoHome {
     /// There is no list, or the home may be on a card that could not be judged.
     Unknown,
     /// All is known: only tunnels, virtual cards or a public address.
@@ -106,7 +106,7 @@ pub(super) enum NoHome {
 }
 
 /// `None` if there is an address for new devices, by the same `own` that the codes use.
-pub(super) fn no_home(cards: &Cards, listener: IpAddr) -> Option<NoHome> {
+pub(crate) fn no_home(cards: &Cards, listener: IpAddr) -> Option<NoHome> {
     let Some(list) = cards.as_deref() else {
         return Some(NoHome::Unknown);
     };
@@ -145,7 +145,7 @@ pub(super) fn no_home(cards: &Cards, listener: IpAddr) -> Option<NoHome> {
 }
 
 /// What this computer has in place of a home, for the owner: fixed words, each once.
-pub(super) fn saw(cards: &Cards) -> Vec<&'static str> {
+pub(crate) fn saw(cards: &Cards) -> Vec<&'static str> {
     let mut words: Vec<_> = cards
         .as_deref()
         .unwrap_or_default()
@@ -167,14 +167,14 @@ pub(super) fn saw(cards: &Cards) -> Vec<&'static str> {
 /// The names of the cards that could not be judged. Only this computer gets in over them.
 /// Linux allows signs in a name that could control a terminal or turn text round. Each of
 /// them becomes `?`, so that the card is still named.
-pub(super) fn unclear(cards: &Cards) -> Vec<String> {
+pub(crate) fn unclear(cards: &Cards) -> Vec<String> {
     let cards = cards.as_deref().unwrap_or_default().iter();
     let unclear = cards.filter(|card| is_unclear(card));
     unclear.map(|card| cleaned(&card.name)).collect()
 }
 
 /// Each bridge that one port keeps closed, with the name of that port.
-pub(super) fn closed(cards: &Cards) -> Vec<(String, String)> {
+pub(crate) fn closed(cards: &Cards) -> Vec<(String, String)> {
     let cards = cards.as_deref().unwrap_or_default().iter();
     let closed = cards.filter_map(|card| Some((&card.name, card.closed_by.as_ref()?)));
     closed
@@ -196,7 +196,7 @@ fn is_unclear(card: &Card) -> bool {
 
 /// The address for new devices: the one from before if it is still there, else private
 /// IPv4, else unique local IPv6.
-pub(super) fn own(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Option<IpAddr> {
+pub(crate) fn own(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Option<IpAddr> {
     let stable = local(cards)
         .flat_map(|card| &card.addresses)
         .filter(|own| !own.temporary && !own.deprecated)

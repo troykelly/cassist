@@ -322,7 +322,8 @@ class LocalPlayer(unittest.TestCase):
 
     def test_every_player_error_name_is_mapped_once(self):
         used = set()
-        for path in (ROOT.parents[1] / 'engine/src/local_player').rglob('*.rs'):
+        source = ROOT.parents[1] / 'engine/src'
+        for path in [*(source / 'local_player').rglob('*.rs'), *(source / 'guard').rglob('*.rs')]:
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+|busy|internal)"', source))

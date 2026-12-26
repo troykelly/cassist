@@ -31,7 +31,7 @@ const INVALID: &str = "lan_listener_invalid";
 ///
 /// If `LISTEN_PID` names another process, nothing is taken or closed, unless one
 /// of the variables is not text: that is an error like any other.
-pub(super) fn take() -> Result<Option<TcpListener>, &'static str> {
+pub(crate) fn take() -> Result<Option<TcpListener>, &'static str> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::Relaxed) {
         return Err(INVALID);
