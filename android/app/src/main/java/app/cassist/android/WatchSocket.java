@@ -78,10 +78,13 @@ final class WatchSocket implements AutoCloseable {
         private static final long serialVersionUID = 1L;
         final int status;
         final long retryAfterMs;
-        private Refused(int status, long retryAfterMs) {
+        /** Why this device has no access for now, in a word of the engine, or null if it did not say that. */
+        final String noAccess;
+        private Refused(int status, long retryAfterMs, String noAccess) {
             super("Player upgrade refused");
             this.status = status;
             this.retryAfterMs = retryAfterMs;
+            this.noAccess = noAccess;
         }
     }
 
@@ -91,6 +94,10 @@ final class WatchSocket implements AutoCloseable {
         private Unproven() { super("Engine identity not verified"); }
     }
 
+    /**
+     * The key counts, and nothing else of the certificate but its address, which {@link #verifiedTls} checks. Its two dates
+     * do not: the engine renews it with the same key, so a date that does not fit only shows that a clock is wrong.
+     */
     static final class Pin implements X509TrustManager {
         private final byte[] bytes;
         Pin(String pin) {
@@ -106,7 +113,6 @@ final class WatchSocket implements AutoCloseable {
         @Override public void checkServerTrusted(X509Certificate[] chain, String auth) throws CertificateException {
             if (chain == null || chain.length == 0 || chain[0] == null) throw new CertificateException("Missing peer certificate");
             X509Certificate leaf = chain[0];
-            leaf.checkValidity();
             if (leaf.getSubjectAlternativeNames() == null) throw new CertificateException("Missing peer SAN");
             try {
                 if (!MessageDigest.isEqual(bytes, MessageDigest.getInstance("SHA-256").digest(leaf.getPublicKey().getEncoded())))
@@ -189,14 +195,20 @@ final class WatchSocket implements AutoCloseable {
         } finally { timeout.cancel(false); }
     }
 
-    /**
-     * Offers the local player's extension and no other. ProtocolException means that the proven
-     * engine does not follow that contract; any other IOException, that it could not be reached.
-     *
-     * @param silence lets the kernel notice a vanished engine, or returns false if it cannot
-     */
     void openPlayer(DirectLocalSession.Binding selected, LocalOrigin origin, String pin, String bearer,
                     java.util.function.Predicate<Socket> silence) throws IOException, GeneralSecurityException {
+        openExtended(selected, origin, pin, bearer, silence, "Cassist-Local-Player");
+    }
+
+    /**
+     * Offers one extension of the app protocol and no other. ProtocolException means that the proven
+     * engine does not follow that contract; any other IOException, that it could not be reached.
+     *
+     * @param extension its header, such as Cassist-Local-Player
+     * @param silence lets the kernel notice a vanished engine, or returns false if it cannot
+     */
+    void openExtended(DirectLocalSession.Binding selected, LocalOrigin origin, String pin, String bearer,
+                      java.util.function.Predicate<Socket> silence, String extension) throws IOException, GeneralSecurityException {
         if (!bearer.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")) throw new IllegalArgumentException("Invalid credential");
         origin.requireAddress(selected.address());
         binding = selected;
@@ -222,14 +234,14 @@ final class WatchSocket implements AutoCloseable {
             String key = Base64.getEncoder().encodeToString(nonce);
             byte[] upgrade = ("GET /v1/app HTTP/1.1\r\nHost: " + origin.authority() + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
-                    + "\r\nCassist-Local-Player: 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+                    + "\r\n" + extension + ": 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
             offered = true;
             try {
                 if (abandoned) throw new IOException("Socket cancelled");
                 output.write(upgrade);
             } finally { java.util.Arrays.fill(upgrade, (byte) 0); }
             output.flush();
-            acceptPlayer(key);
+            acceptExtended(key, extension.toLowerCase(Locale.ROOT));
             controlLimit = 8;
             requireLive();
         } catch (IOException | GeneralSecurityException | RuntimeException bad) {
@@ -258,7 +270,7 @@ final class WatchSocket implements AutoCloseable {
         return false;
     }
 
-    private void acceptPlayer(String key) throws IOException, GeneralSecurityException {
+    private void acceptExtended(String key, String extension) throws IOException, GeneralSecurityException {
         int[] budget = {8192};
         String status = line(budget);
         if (!status.matches("HTTP/1\\.1 [1-5][0-9]{2}( .*)?")) throw protocol();
@@ -271,7 +283,7 @@ final class WatchSocket implements AutoCloseable {
         }
         if (code == 101) {
             if (!headers.keySet().equals(java.util.Set.of("connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol",
-                    "cassist-local-player")) || !"1".equals(headers.get("cassist-local-player"))
+                    extension)) || !"1".equals(headers.get(extension))
                     || !acceptance(key).equals(headers.get("sec-websocket-accept")) || !SUBPROTOCOL.equals(headers.get("sec-websocket-protocol"))
                     || !"websocket".equalsIgnoreCase(headers.get("upgrade")) || !"upgrade".equalsIgnoreCase(headers.get("connection")))
                 throw protocol();
@@ -293,13 +305,17 @@ final class WatchSocket implements AutoCloseable {
         byte[] body = new byte[Integer.parseInt(length)];
         fill(body, 0, body.length);
         var problem = WatchJson.parse(utf8(body, 0, body.length));
+        long wait = code == 401 ? 0 : Long.parseLong(value);
+        if (wait > 86_400) throw protocol();
+        if (code == 503 && "/problems/no_access_now".equals(problem.get("type"))) {
+            // The status and the type decide. To be stricter with the rest would stop this phone for good.
+            throw new Refused(code, wait * 1000, problem.get("noAccess") instanceof String word && !word.isEmpty() ? word : "unknown");
+        }
         WatchJson.fields(problem, "type", "title", "status");
         WatchJson.number(problem.get("status"), code, code);
         if (!title.equals(problem.get("title"))
                 || !("/problems/" + title.toLowerCase(Locale.ROOT).replace(' ', '_')).equals(problem.get("type"))) throw protocol();
-        long wait = code == 401 ? 0 : Long.parseLong(value);
-        if (wait > 86_400) throw protocol();
-        throw new Refused(code, wait * 1000);
+        throw new Refused(code, wait * 1000, null);
     }
 
     private static String acceptance(String key) throws GeneralSecurityException {
@@ -318,7 +334,25 @@ final class WatchSocket implements AutoCloseable {
         catch (IOException gone) { /* Also an end. */ }
     }
 
-    /** Fresh handshake on an already connected, caller-owned socket. No application bytes. */
+    /**
+     * Whether the certificate is for this name or address. Java's TLS checks that too, so no test here fails without
+     * this one. It stays, because it holds also where a platform does not check it.
+     */
+    private static boolean names(X509Certificate leaf, String host) throws CertificateException, IOException {
+        boolean literal = host.indexOf(':') >= 0 || host.matches("[0-9.]+");
+        for (List<?> san : leaf.getSubjectAlternativeNames()) {
+            if (san.size() < 2 || !(san.get(1) instanceof String name)) continue;
+            if (!literal && Integer.valueOf(2).equals(san.get(0)) && host.equalsIgnoreCase(name)) return true;
+            if (literal && Integer.valueOf(7).equals(san.get(0)) && name.matches("[0-9a-fA-F:.]+")
+                    && InetAddress.getByName(host).equals(InetAddress.getByName(name))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The one check of a paired engine, for pairing, daily use, another address and the search. A fresh handshake on a
+     * connected socket of the caller, and no byte of the app.
+     */
     static SSLSocket verifiedTls(Socket bound, String host, int port, String pin)
             throws IOException, GeneralSecurityException {
         SSLContext context = SSLContext.getInstance("TLS");
@@ -337,17 +371,9 @@ final class WatchSocket implements AutoCloseable {
                     ciphers.add(cipher);
             params.setCipherSuites(ciphers.toArray(new String[0]));
             tls.setSSLParameters(params);
-            tls.startHandshake(); // Pin, SAN and certificate validity must pass before the bearer is written.
+            tls.startHandshake(); // The pin and possession of its key, then the address below, before the bearer is written.
             var leaf = (X509Certificate) tls.getSession().getPeerCertificates()[0];
-            boolean literal = host.indexOf(':') >= 0 || host.matches("[0-9.]+");
-            boolean matched = false;
-            for (List<?> san : leaf.getSubjectAlternativeNames()) {
-                if (san.size() < 2 || !(san.get(1) instanceof String name)) continue;
-                if (!literal && Integer.valueOf(2).equals(san.get(0)) && host.equalsIgnoreCase(name)) matched = true;
-                if (literal && Integer.valueOf(7).equals(san.get(0)) && name.matches("[0-9a-fA-F:.]+")
-                        && InetAddress.getByName(host).equals(InetAddress.getByName(name))) matched = true;
-            }
-            if (!matched) throw new javax.net.ssl.SSLPeerUnverifiedException("Engine SAN mismatch");
+            if (!names(leaf, host)) throw new javax.net.ssl.SSLPeerUnverifiedException("Engine SAN mismatch");
             return tls;
         } catch (IOException | GeneralSecurityException | RuntimeException bad) {
             try { tls.close(); } catch (IOException ignored) {}

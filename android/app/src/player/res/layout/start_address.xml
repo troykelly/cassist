@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        style="@style/Body"
+        android:layout_marginTop="8dp"
+        android:text="@string/address_text" />
+
+    <TextView
+        android:id="@+id/address_label"
+        style="@style/Body.Strong"
+        android:layout_marginTop="20dp"
+        android:labelFor="@id/address"
+        android:text="@string/address_label" />
+
+    <EditText
+        android:id="@id/address"
+        style="@style/Field"
+        android:importantForAutofill="no"
+        android:saveEnabled="false"
+        android:imeOptions="actionDone|flagNoPersonalizedLearning"
+        android:inputType="textUri|textNoSuggestions"
+        android:textDirection="ltr" />
+
+    <TextView
+        android:id="@+id/field_error"
+        style="@style/Body"
+        android:layout_marginTop="6dp"
+        android:accessibilityLiveRegion="polite"
+        android:textColor="@color/error"
+        android:visibility="gone" />
+
+    <Button
+        android:id="@+id/submit"
+        style="@style/Pill.Primary"
+        android:layout_marginTop="16dp"
+        android:text="@string/go_on" />
+</LinearLayout>

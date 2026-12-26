@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- So that lines stay short on wide screens. -->
+    <dimen name="side">16dp</dimen>
+    <!-- What the camera sees, and the frame in it. More where there is the height for it. -->
+    <dimen name="camera">180dp</dimen>
+    <dimen name="finder">148dp</dimen>
+</resources>

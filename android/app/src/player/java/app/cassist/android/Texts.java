@@ -1,27 +1,26 @@
 package app.cassist.android;
 
+import android.text.SpannableStringBuilder;
+import android.widget.TextView;
+import java.util.regex.Pattern;
+
 /** The text for each result. The words are in strings.xml. */
 final class Texts {
+    private static final Pattern ADDRESS = Pattern.compile("(https://)?(\\[[0-9a-f:]+\\]|[0-9]{1,3}(\\.[0-9]{1,3}){3})(:[0-9]+)?");
+
     private Texts() { }
 
-    static int pairing(PairingFlow.Outcome outcome) {
-        return switch (outcome) {
-            case PAIRED, PAIRED_AGAIN -> throw new IllegalArgumentException("Not a problem");
-            case INVALID_ADDRESS -> R.string.pair_invalid_address;
-            case INVALID_CODE -> R.string.pair_invalid_code;
-            case ADDRESS_MISMATCH -> R.string.pair_mismatch;
-            case OTHER_PLAYER -> R.string.pair_other_player;
-            case NO_LOCAL_NETWORK -> R.string.pair_no_network;
-            case CANNOT_REACH -> R.string.pair_cannot_reach;
-            case NOT_CONFIRMED -> R.string.pair_not_confirmed;
-            case CANCELLED -> R.string.pair_cancelled;
-            case CODE_REFUSED -> R.string.pair_code_refused;
-            case UNCERTAIN -> R.string.pair_uncertain;
-            case NOT_SAVED -> R.string.pair_not_saved;
-            case UNREADABLE -> R.string.unreadable_text;
-            case SENT_BEFORE -> R.string.pair_sent_before;
-            case STORE_UNAVAILABLE -> R.string.store_unavailable_text;
-        };
+    /**
+     * An address is there to be compared with another screen, so it breaks after "https://" and nowhere else as long as
+     * it fits. What is spoken has none of the joints.
+     */
+    static void show(TextView view, CharSequence text) {
+        var whole = new SpannableStringBuilder(text);
+        var found = ADDRESS.matcher(text);
+        int more = 0;
+        while (found.find()) for (int at = found.start() + 1; at < found.end(); at++) whole.insert(at + more++, found.group(1) != null && at == found.end(1) ? "\u200b" : "\u2060");
+        view.setText(whole);
+        view.setContentDescription(more == 0 ? null : text.toString());
     }
 
     static int command(CommandResult result) {

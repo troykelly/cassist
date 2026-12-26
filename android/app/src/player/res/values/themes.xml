@@ -9,6 +9,14 @@
         <item name="android:windowLightNavigationBar">true</item>
     </style>
 
+    <style name="Theme.Cassist.Sheet" parent="@android:style/Theme.DeviceDefault.Light.Dialog.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimAmount">0.6</item>
+        <item name="android:windowCloseOnTouchOutside">true</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:textColorHighlight">@color/ripple</item>
+    </style>
+
     <style name="Button" parent="@android:style/Widget.Material.Button.Borderless">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
@@ -84,5 +92,47 @@
         <item name="android:textColorHint">@color/muted</item>
         <item name="android:textSize">16sp</item>
         <item name="android:maxLines">1</item>
+    </style>
+
+    <!-- The boards for the router: round buttons, text in the middle. -->
+    <style name="Pill" parent="Button">
+        <item name="android:layout_marginTop">10dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:background">@drawable/pill_outline</item>
+        <item name="android:stateListAnimator">@null</item>
+    </style>
+
+    <style name="Pill.Primary">
+        <item name="android:background">@drawable/pill_primary</item>
+        <item name="android:textColor">@color/pill_text</item>
+        <item name="android:drawableTint">@color/on_primary</item>
+    </style>
+
+    <style name="Pill.Quiet">
+        <item name="android:background">@drawable/pill_quiet</item>
+        <item name="android:textColor">@color/accent</item>
+    </style>
+
+    <style name="Body" parent="Text">
+        <item name="android:textColor">@color/ink</item>
+        <item name="android:lineSpacingMultiplier">1.15</item>
+    </style>
+
+    <style name="Body.Strong">
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="Body.Small">
+        <item name="android:textColor">@color/muted</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <style name="Section" parent="Text">
+        <item name="android:layout_marginTop">28dp</item>
+        <item name="android:layout_marginBottom">8dp</item>
+        <item name="android:accessibilityHeading">true</item>
+        <item name="android:textColor">@color/accent</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textStyle">bold</item>
     </style>
 </resources>

@@ -95,6 +95,10 @@ public final class PairingFlowTest {
         return DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), InetAddress.getLoopbackAddress());
     }
 
+    private CompletableFuture<Outcome> pair(String code) {
+        try { return flow.pair(PairingCode.code(code), "Synthetic phone"); } catch (PairingCode.Invalid invalid) { throw new AssertionError(invalid); }
+    }
+
     private static Outcome now(CompletableFuture<Outcome> result) {
         var outcome = result.getNow(null);
         assertNotNull("it has ended", outcome);
@@ -106,29 +110,21 @@ public final class PairingFlowTest {
         try (var probe = new ServerSocket(0)) { return probe.getLocalPort(); }
     }
 
-    @Test public void refusesBadInputWithoutANetwork() {
-        assertEquals(Outcome.INVALID_ADDRESS, now(flow.pair("http://127.0.0.1:8443", code(8443, 'p', 'g'))));
-        assertEquals(Outcome.INVALID_CODE, now(flow.pair("127.0.0.1:8443", "short")));
-        assertEquals(Outcome.ADDRESS_MISMATCH, now(flow.pair("127.0.0.1:8444", code(8443, 'p', 'g'))));
-        assertEquals(null, network);
-        assertFalse(flow.running());
-    }
-
     @Test public void endsWithoutANetworkAndCanBeRepeated() {
-        var first = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var first = pair(code(8443, 'p', 'g'));
         network.accept(null);
         assertFalse(first.isDone());
         waiting.remove(0).run();
         assertEquals(Outcome.NO_LOCAL_NETWORK, now(first));
         assertTrue(stopped);
-        flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        pair(code(8443, 'p', 'g'));
         assertTrue(flow.running());
     }
 
     @Test public void aCodeThatWasNotSentCanBeUsedAgain() throws Exception {
         int port = closedPort();
         for (int i = 0; i < 2; i++) {
-            var result = flow.pair("127.0.0.1:" + port, code(port, 'p', 'g'));
+            var result = pair(code(port, 'p', 'g'));
             network.accept(loopback());
             assertEquals(Outcome.CANNOT_REACH, now(result));
             assertFalse(file.load().attemptOpen());
@@ -138,7 +134,7 @@ public final class PairingFlowTest {
     @Test public void aLeftoverStaysKnownAfterAnAttemptThatSentNothing() throws Exception {
         file.beginAttempt("a".repeat(64));
         int port = closedPort();
-        var result = flow.pair("127.0.0.1:" + port, code(port, 'p', 'g'));
+        var result = pair(code(port, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.CANNOT_REACH, now(result));
         assertTrue(file.load().attemptOpen());
@@ -146,7 +142,7 @@ public final class PairingFlowTest {
 
     @Test public void aCodeThatMayHaveBeenSentIsNotSentAgain() throws Exception {
         file.beginAttempt(PairingFile.grantHash(secret('g')));
-        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var result = pair(code(8443, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.SENT_BEFORE, now(result));
         assertTrue(file.load().attemptOpen());
@@ -154,16 +150,32 @@ public final class PairingFlowTest {
 
     @Test public void anotherPlayerNeedsTheOldOneRemoved() throws Exception {
         file.save(new PairingFile.Pairing("https://127.0.0.1:8443", secret('q'), secret('b'), "control", 1_900_000_000L, 0, true), false);
-        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var result = pair(code(8443, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.OTHER_PLAYER, now(result));
         assertEquals(PairingFile.State.PAIRED, file.load().state());
     }
 
+    /** It answers at the saved address with a key of its own, and has a good code for that key. Only removing the true one would help it. */
+    @Test public void aFalseCassistAtTheSavedAddressGetsNothing() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            var mine = new PairingFile.Pairing("https://" + player.address(), secret('q'), secret('b'), "control", 1_900_000_000L, 0, true);
+            file.save(mine, false);
+            var played = player.play(PairingPlayer.receipt()); // It would gladly pair.
+            var result = pair(player.code('g'));
+            network.accept(loopback());
+            assertEquals(Outcome.OTHER_PLAYER, now(result));
+            assertEquals(List.of(), player.requests);
+            assertFalse("nobody has connected", played.isDone());
+            assertEquals(mine, file.load().pairing());
+            assertFalse(file.load().attemptOpen());
+        }
+    }
+
     @Test public void sendsNothingIfTheMarkCannotBeSaved() throws Exception {
         try (var player = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             failing = PairingFile.Step.WRITE;
-            var result = flow.pair("127.0.0.1:" + player.getLocalPort(), code(player.getLocalPort(), 'p', 'g'));
+            var result = pair(code(player.getLocalPort(), 'p', 'g'));
             network.accept(loopback());
             assertEquals(Outcome.NOT_SAVED, now(result));
             player.setSoTimeout(100);
@@ -179,7 +191,7 @@ public final class PairingFlowTest {
                 try (Socket one = player.accept()) { assertTrue(one.getInputStream().read() >= 0); }
                 catch (IOException failed) { throw new java.io.UncheckedIOException(failed); }
             });
-            var result = flow.pair("127.0.0.1:" + player.getLocalPort(), code(player.getLocalPort(), 'p', 'g'));
+            var result = pair(code(player.getLocalPort(), 'p', 'g'));
             network.accept(loopback());
             assertEquals(Outcome.CANNOT_REACH, now(result));
             peer.get(5, TimeUnit.SECONDS);
@@ -187,7 +199,7 @@ public final class PairingFlowTest {
     }
 
     private Outcome pairWithNobody(int port) {
-        var result = flow.pair("127.0.0.1:" + port, code(port, 'p', 'g'));
+        var result = pair(code(port, 'p', 'g'));
         network.accept(loopback());
         return now(result);
     }
@@ -219,7 +231,7 @@ public final class PairingFlowTest {
     }
 
     @Test public void anUnexpectedFaultBeforeTheCodeWasSentEndsTheRun() throws Exception {
-        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var result = pair(code(8443, 'p', 'g'));
         network.accept(DirectLocalSession.Binding.revocable(new Sockets() {
             @Override public Socket createSocket() { throw new IllegalStateException("synthetic"); }
         }, InetAddress.getLoopbackAddress()));
@@ -232,7 +244,7 @@ public final class PairingFlowTest {
     @Test public void anUnexpectedFaultAfterTheCodeWasSentIsUncertain() throws Exception {
         try (var player = new PairingPlayer(identity)) {
             var played = player.play(PairingPlayer.REFUSED);
-            var result = flow.pair(player.address(), player.code('g'));
+            var result = pair(player.code('g'));
             network.accept(DirectLocalSession.Binding.revocable(new Sockets() {
                 @Override public Socket createSocket() {
                     return new Socket() {
@@ -261,7 +273,7 @@ public final class PairingFlowTest {
 
     @Test public void aSearchThatCannotStartEndsTheRun() throws Exception {
         networksFail = true;
-        assertEquals(Outcome.NO_LOCAL_NETWORK, now(flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'))));
+        assertEquals(Outcome.NO_LOCAL_NETWORK, now(pair(code(8443, 'p', 'g'))));
         assertFalse(flow.running());
         networksFail = false;
         assertEquals(Outcome.CANNOT_REACH, pairWithNobody(closedPort()));
@@ -274,7 +286,7 @@ public final class PairingFlowTest {
 
     private Outcome pair(PairingPlayer player, String... answers) throws Exception {
         var played = player.play(answers);
-        var result = flow.pair(player.address(), player.code('g'));
+        var result = pair(player.code('g'));
         network.accept(loopback());
         var outcome = now(result);
         PairingPlayer.finished(played);
@@ -293,7 +305,7 @@ public final class PairingFlowTest {
     }
 
     private CompletableFuture<Outcome> again(PairingPlayer player) throws IOException {
-        var result = flow.pair(player.address(), player.code('g'));
+        var result = pair(player.code('g'));
         network.accept(loopback());
         return result;
     }
@@ -325,7 +337,7 @@ public final class PairingFlowTest {
     @Test public void sendsNothingToAnotherPlayer() throws Exception {
         try (var player = new PairingPlayer(identity)) {
             var played = player.play(PairingPlayer.receipt());
-            var result = flow.pair(player.address(), player.codeWithAnotherPin('g'));
+            var result = pair(player.codeWithAnotherPin('g'));
             network.accept(loopback());
             assertEquals(Outcome.NOT_CONFIRMED, now(result));
             PairingPlayer.finished(played);
@@ -398,7 +410,7 @@ public final class PairingFlowTest {
     }
 
     @Test public void cancelBeforeANetworkEndsAtOnce() {
-        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var result = pair(code(8443, 'p', 'g'));
         flow.cancel();
         assertEquals(Outcome.CANCELLED, now(result));
         assertTrue(stopped);
@@ -410,14 +422,14 @@ public final class PairingFlowTest {
         file.beginAttempt("a".repeat(64));
         file.endAttempt();
         keyStoreFails = true;
-        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var result = pair(code(8443, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.STORE_UNAVAILABLE, now(result));
     }
 
     @Test public void saysWhenTheStoreCannotBeRead() throws Exception {
         Files.write(folder.getRoot().toPath().resolve("pairing"), new byte[]{1, 2, 3});
-        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        var result = pair(code(8443, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.UNREADABLE, now(result));
     }

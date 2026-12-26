@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import android.view.View;
 import app.cassist.android.PlayerView.Access;
 import app.cassist.android.Shown.Network;
 import app.cassist.android.Shown.Press;
@@ -49,6 +50,18 @@ public final class ShownTest {
         assertEquals(R.string.failed_output, shown(live(FAILED)).text());
         assertTrue(shown(live(FAILED)).problem());
         assertEquals(R.string.unconfirmed_title, shown(view(Access.LIVE, PLAYING, true, false, false)).title());
+    }
+
+    @Test public void theBarKeepsItsPlaceWhileTheLengthIsUnknown() {
+        for (var state : new Player.State[]{Player.State.PLAYING, Player.State.PAUSED}) {
+            for (Long length : new Long[]{null, 0L}) {
+                var track = new Player.Track(7, "Made up", 0, 0, length);
+                assertEquals(Shown.Bar.WAITING, Shown.bar(new Player.Snapshot(state, true, track, null, null, null, 0)));
+            }
+            assertEquals(Shown.Bar.THERE, Shown.bar(snapshot(state, true)));
+        }
+        for (var none : new Player.Snapshot[]{null, STOPPED, FAILED}) assertEquals(Shown.Bar.NONE, Shown.bar(none));
+        assertEquals("GONE would move the buttons, and a second tap on Next could hit Stop", View.INVISIBLE, Shown.Bar.WAITING.visibility);
     }
 
     @Test public void aRunningCommandKeepsTheButtonsInPlace() {

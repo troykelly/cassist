@@ -232,6 +232,28 @@ public final class PairingFileTest {
         file().beginAttempt(hash(1));
     }
 
+    @Test public void anotherAddressBelongsToItsPairing() throws Exception {
+        var place = LocalOrigin.parse(java.net.URI.create("https://192.168.1.30:8443"));
+        file().save(OLD, false);
+        file().beginAttempt(hash(1));
+        writes = 0;
+        file().follow(NEW, place); // A late report of another pairing.
+        assertEquals(0, writes);
+        file().follow(OLD, place);
+        file().follow(OLD, place);
+        assertEquals(1, writes);
+        file().markLive(OLD); // This one does not know the address, and must not lose it.
+        stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true, place.uri().toString(), true), true);
+        var home = LocalOrigin.parse(java.net.URI.create(ORIGIN));
+        file().follow(OLD, home);
+        assertFalse("back at the old one", file().load().pairing().moved());
+        assertEquals("and the other one is still known", place.uri().toString(), file().load().pairing().followed());
+        file().follow(OLD, place);
+        assertTrue(file().load().pairing().moved());
+        file().save(NEW, false);
+        assertNull(file().load().pairing().followed());
+    }
+
     @Test public void marksLiveOncePerPairing() throws Exception {
         file().save(OLD, false);
         file().beginAttempt(hash(1));

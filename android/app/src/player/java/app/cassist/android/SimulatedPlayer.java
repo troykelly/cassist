@@ -45,7 +45,7 @@ final class SimulatedPlayer implements Player.Opener {
     /** The app around this player: its own state, no stored pairing and no network. */
     static Home home(PlayerRuntime.Around around, java.util.concurrent.Executor lane) {
         var player = new SimulatedPlayer(around.nanos(), around.later());
-        return new Home(new NothingStored(), new NoNetwork(), new NoNetwork(), Runnable::run, lane, around, (pairing, binding) -> player);
+        return new Home(new NothingStored(), new NoNetwork(), new NoNetwork(), Runnable::run, lane, around, (pairing, binding) -> player, new Nothing(), new Knock((place, id, way) -> Knock.Answer.NONE, Runnable::run, lane, new java.util.Random()));
     }
 
     @Override public Player.Opening open(Player.Events events) {
@@ -216,6 +216,13 @@ final class SimulatedPlayer implements Player.Opener {
     }
 
     /** Says at once that all is well. Nobody can open a socket through it. */
+    /** The simulation looks for nothing. */
+    private static final class Nothing implements Nearby.Ears {
+        @Override public void start(Nearby.Heard heard) { }
+        @Override public void stop() { }
+        @Override public Nearby.Ways ways() { return places -> java.util.Map.of(); }
+    }
+
     private static final class NoNetwork implements PairingFlow.Networks {
         @Override public void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) {
             listener.accept(DirectLocalSession.Binding.revocable(new SocketFactory() {
