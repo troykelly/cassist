@@ -659,8 +659,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       counts as the newer one,** except over one WebSocket, where the later one in the order of
       arrival is newer. **In the first row, a wish of another client from up to 5 seconds before
       counts too,** because it may have been on its way: in doubt it is silent. **A command with
-      `ageMs` 0 and without a delay is a wish of now: nothing that was accepted before it is
-      newer,** so a Play right after somebody's Stop plays.
+      `ageMs` 0 and without a delay is a wish of now: nothing that came before it over another
+      connection or stream is newer,** so a Play right after somebody's Stop plays.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
     - Greater and smaller: than the present value when it arrives, for a group, than the volume of
