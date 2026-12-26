@@ -101,7 +101,7 @@ pairing_store_damaged pairing_store_in_use pairing_store_invalid_identity pairin
 pairing_store_unavailable pairing_store_unsafe_directory pairing_store_unsafe_file pairing_store_unsupported_version pairing_stored_clock_ahead
 pairing_capacity pairing_clock_ahead pairing_failed pairing_no_place pairing_save_failed
 pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_unknown
-certificate_renewing clock_behind clock_not_set restart_needed save_failed storage_full
+certificate_renewing clock_behind clock_not_set no_private_address home_networks_lost home_network_unknown network_card_unclear no_home_network restart_needed save_failed storage_full
 storage_slow unsaved_removal owner_not_confirmed state_directory_not_closed lan_helpers_not_protected state_directory_entered state_directory_opened state_directory_unclear state_directory_check_slow state_directory_not_ready not_first_setup pairing_now lan_sound_not_direct
 confirmation_unavailable lan_lock_unavailable
 decoder_limits output_limits lan_helpers_slow lan_helpers_unclear lan_key_unprotected
@@ -126,6 +126,8 @@ NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake
               'control', 'setup', 'never',
               # Why Home Assistant's page made a code, and a user's id that is not written.
               'first', 'lost', 'unknown',
+              # What "status" found in place of a home network.
+              'virtual', 'tunnel', 'mobile', 'public_address',
               # A format of ffmpeg.
               'pcm_f32le'}
 ENGINE = r'''#!/bin/sh

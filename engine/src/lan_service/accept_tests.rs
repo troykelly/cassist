@@ -74,15 +74,15 @@ struct Scripted {
 }
 
 impl Accept for Scripted {
-    async fn next_socket(&self) -> io::Result<TcpStream> {
+    async fn next_socket(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let scripted = self.script.lock().unwrap().front().copied();
         let error = match scripted.or(self.then) {
             Some(Step::Fail(errno)) => io::Error::from_raw_os_error(errno),
             Some(Step::NoAddress) => io::ErrorKind::InvalidInput.into(),
             Some(Step::Accept) | None => {
-                let (socket, _) = self.listener.accept().await?;
+                let accepted = self.listener.accept().await?;
                 self.script.lock().unwrap().pop_front();
-                return Ok(socket);
+                return Ok(accepted);
             }
         };
         self.script.lock().unwrap().pop_front();
@@ -344,6 +344,58 @@ fn exhaustion_leaves_existing_work_expiry_and_revocation_running() {
     service.shutdown().unwrap();
 }
 
+/// The service closes it by itself, and does not only say nothing.
+fn assert_closed(mut socket: std::net::TcpStream) {
+    socket
+        .set_read_timeout(Some(4 * CONNECTION_DEADLINE))
+        .unwrap();
+    let mut byte = [0];
+    match std::io::Read::read(&mut socket, &mut byte) {
+        Ok(read) => assert_eq!(read, 0),
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+    }
+}
+
+/// By a newer one, by a fault in its task, or by its own time limit.
+#[test]
+fn no_end_of_one_connection_ends_the_service() {
+    let (service, peer) = start(&[], None);
+    // All of these are this computer, which has eight places.
+    let silent: Vec<_> = (0..40).map(|_| peer.connect()).collect();
+    std::thread::sleep(Duration::from_millis(500));
+    peer.assert_served(peer.connect());
+    drop(silent);
+
+    service.state.places().panics = true;
+    for _ in 0..3 {
+        assert_closed(peer.connect());
+    }
+    service.state.places().panics = false;
+    peer.assert_served(peer.connect());
+
+    assert_closed(peer.connect());
+    peer.assert_served(peer.connect());
+    assert!(!service.is_terminated());
+    service.shutdown().unwrap();
+}
+
+/// Otherwise every answer would be "unavailable" until somebody restarts the engine.
+#[test]
+fn pairings_that_a_fault_left_half_changed_end_the_service() {
+    let (service, peer) = start(&[], None);
+    let state = Arc::clone(&service.state);
+    let fault = std::thread::spawn(move || {
+        let _held = state.authority.lock().unwrap();
+        panic!("synthetic fault");
+    });
+    assert!(fault.join().is_err());
+    drop(peer.connect());
+    runtime().block_on(async {
+        time::timeout(LIMIT, service.terminated()).await.unwrap();
+    });
+    assert!(service.shutdown().is_err());
+}
+
 #[test]
 fn unusable_listener_terminates_the_service_with_its_error() {
     for &errno in errno::LISTENER {
@@ -367,7 +419,7 @@ struct Observed {
 
 #[cfg(target_os = "linux")]
 impl Accept for Observed {
-    async fn next_socket(&self) -> io::Result<tokio::net::TcpStream> {
+    async fn next_socket(&self) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
         let result = self.listener.next_socket().await;
         if let Err(error) = &result {
             self.errors.lock().unwrap().push(error.raw_os_error());

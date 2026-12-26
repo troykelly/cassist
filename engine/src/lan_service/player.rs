@@ -31,9 +31,9 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// What an identifier costs apart from its name: its places in four tables, which
 /// can be half empty or a little more, and its allocations. Calculated, not measured.
 const FIXED_COST: usize = 400;
-/// All identifiers of the engine, with their fixed cost. Four controllers with
-/// full tables need about as much.
-const MAX_TOTAL: usize = 12 * 1024 * 1024;
+/// All identifiers of the engine, with their fixed cost. Only if every device that can
+/// be paired has read lists of the longest names. Usually it is far less.
+const MAX_TOTAL: usize = 36 * 1024 * 1024;
 /// A controller does not lose its newest identifiers to others as long as it has
 /// no more than this. The longest list needs less, with its folder and their paths.
 const KEPT: usize = 1024 * 1024;

@@ -79,7 +79,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 | `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
-| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
+| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known. `running` with the `reason` `home_network_unknown` means that only this computer gets in for now, because the player cannot read its network |
 
 All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
@@ -141,6 +141,31 @@ Other programs cannot use that card while the player plays.
 
 If you used `default` or a sound server until now,
 [network control goes off with this version](#if-you-used-default-or-a-sound-server).
+
+With `[::]:8443` instead, the player listens on all addresses of this computer and follows
+them when they change. It then lets in only this computer and devices in your home network
+([who counts](../engine/lan-service.md#on-every-address)). It must run in the computer's own
+network, not in that of a container. This is only for a player that you start by hand: the
+installer's service cannot see the network cards, so it would let in nobody else.
+
+**If a network bridge of this computer has a VPN in it:** with OpenVPN's `tap` or ZeroTier,
+everybody in that VPN can reach the player as if at home, but still needs a pairing. A bridge with
+another kind of tunnel in it stays closed for all devices, and `status` says so.
+
+**If `status` says `no_home_network`:** the player knows the network of this computer, but none
+of it is a home. So nobody else can connect. What to do depends on where it runs:
+
+- **In a container:** let the container use the network of its computer, with Docker for example
+  `--network host`. If it must keep a network of its own, name the one address that your devices
+  use, such as `--lan-address 10.0.3.5:8443`. Neither was tried in a real LXC container.
+- **Only a VPN, virtual machines or a mobile connection:** connect the computer to your home
+  network, by cable or Wi-Fi. If your devices reach it only through your own VPN, name its
+  address in the VPN in the same way.
+- **On a rented server:** Cassist is made for a computer in your home. Do not open it to the
+  Internet.
+
+With one named address, the player lets in everybody who can reach that address, so never do this
+with one that strangers reach. If the address changes, start the player with the new one.
 
 Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
 its addresses.

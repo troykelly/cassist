@@ -192,20 +192,22 @@ impl Servers {
             root: pem("CERTIFICATE", made.cert.der()),
             authority: CertifiedIssuer::self_signed(params, key).unwrap(),
         });
-        // All threads end with the test program.
-        let (own, config) = (Arc::clone(&servers), Arc::new(config));
+        // Each ends at the first connection after the servers are dropped.
+        let (weak, config) = (Arc::downgrade(&servers), Arc::new(config));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (own, config) = (Arc::clone(&own), Arc::clone(&config));
+                let Some(own) = weak.upgrade() else { return };
+                let config = Arc::clone(&config);
                 std::thread::spawn(move || own.serve(stream, config));
             }
         });
-        let own = Arc::clone(&servers);
+        let weak = Arc::downgrade(&servers);
         std::thread::spawn(move || loop {
             let mut buffer = [0; 1500];
             let Ok((length, from)) = socket.recv_from(&mut buffer) else {
                 continue;
             };
+            let Some(own) = weak.upgrade() else { return };
             if let Some(mut answer) = own.resolve(&buffer[..length]) {
                 if own.lock().dns_cuts {
                     answer[2] |= 2;
@@ -215,10 +217,10 @@ impl Servers {
                 let _ = socket.send_to(&answer, from);
             }
         });
-        let own = Arc::clone(&servers);
+        let weak = Arc::downgrade(&servers);
         std::thread::spawn(move || {
             for mut stream in long.incoming().flatten() {
-                let own = Arc::clone(&own);
+                let Some(own) = weak.upgrade() else { return };
                 std::thread::spawn(move || {
                     let mut length = [0; 2];
                     while stream.read_exact(&mut length).is_ok() {
@@ -692,6 +694,18 @@ impl Servers {
             reply.extend_from_slice(&data);
         }
         Some(reply)
+    }
+}
+
+impl Drop for Servers {
+    /// Wakes the threads, so that no socket stays open for the other tests.
+    fn drop(&mut self) {
+        for address in [self.https, self.dns] {
+            let _ = TcpStream::connect(address);
+        }
+        if let Ok(socket) = UdpSocket::bind("127.0.0.1:0") {
+            let _ = socket.send_to(&[], self.dns);
+        }
     }
 }
 

@@ -26,6 +26,97 @@ pub(super) struct Identity {
     /// Of the origin.
     port: u16,
     certificates: Arc<Certificates>,
+    /// `None` if it listens on one address.
+    everywhere: Option<Everywhere>,
+}
+
+/// For a service that listens on every address of this computer. Each has a certificate of
+/// its own, all from the same key, so that nobody reads the other addresses in it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Everywhere {
+    /// All but the certificate.
+    config: Arc<ServerConfig>,
+    /// For a connection to an address without a certificate, such as a link-local one. Only
+    /// the owner's name works there.
+    nameless: TlsAcceptor,
+    shown: RwLock<Shown>,
+}
+
+struct Shown {
+    addresses: Vec<ShownAddress>,
+    /// The time that all their certificates share.
+    validity: (i64, i64),
+    /// Where new devices find this engine. `None` without a private address.
+    origin: Option<(IpAddr, String)>,
+}
+
+#[derive(Clone)]
+struct ShownAddress {
+    address: IpAddr,
+    certified: Arc<CertifiedKey>,
+    validity: (i64, i64),
+    tls: TlsAcceptor,
+}
+
+/// Chooses for one address.
+struct ForAddress {
+    certified: Option<Arc<CertifiedKey>>,
+    web: Arc<WebName>,
+}
+
+impl fmt::Debug for ForAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ForAddress([REDACTED])")
+    }
+}
+
+impl ResolvesServerCert for ForAddress {
+    /// `None` ends the handshake. Never shows the certificate of another address.
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let Some(name) = hello.server_name() else {
+            return self.certified.clone();
+        };
+        let named = self.web.read();
+        let named = named.as_ref()?;
+        if !named.name.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        named.certificate.clone().or_else(|| self.certified.clone())
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Everywhere {
+    fn new(tls: &TlsAcceptor, web: &Arc<WebName>) -> Self {
+        let config = Arc::clone(tls.config());
+        Self {
+            nameless: acceptor(&config, None, web),
+            config,
+            shown: RwLock::new(Shown {
+                addresses: Vec::new(),
+                validity: (i64::MIN, i64::MAX),
+                origin: None,
+            }),
+        }
+    }
+
+    fn shown(&self) -> RwLockReadGuard<'_, Shown> {
+        self.shown.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn acceptor(
+    config: &ServerConfig,
+    certified: Option<Arc<CertifiedKey>>,
+    web: &Arc<WebName>,
+) -> TlsAcceptor {
+    let mut config = config.clone();
+    config.cert_resolver = Arc::new(ForAddress {
+        certified,
+        web: Arc::clone(web),
+    });
+    TlsAcceptor::from(Arc::new(config))
 }
 
 /// What the listener shows. Every handshake looks here again, so a new certificate
@@ -191,33 +282,16 @@ impl Identity {
         {
             return Err(bad("listener does not match local origin"));
         }
-        if leaf.len() > 8 * 1024 {
-            return Err(bad("local certificate too large"));
-        }
         let name = match host {
             Host::Dns(dns) => {
                 ServerName::try_from(dns).map_err(|_| bad("invalid local DNS name"))?
             }
             Host::Ip(ip) => ServerName::from(ip),
         };
-        let end = webpki::EndEntityCert::try_from(leaf).map_err(|_| bad("invalid local leaf"))?;
-        end.verify_is_valid_for_subject_name(&name)
-            .map_err(|_| bad("local leaf SAN does not match the origin"))?;
-        let ([], cert) =
-            parse_x509_certificate(leaf).map_err(|_| bad("invalid local certificate DER"))?
-        else {
-            return Err(bad("trailing data in local certificate"));
-        };
-        let validity = (
-            cert.validity().not_before.timestamp(),
-            cert.validity().not_after.timestamp(),
-        );
-        if validity.0 > validity.1 {
-            return Err(bad("invalid local certificate validity interval"));
-        }
+        let (pin, validity) = check_leaf(leaf, &name)?;
         Ok(Self {
             origin: origin.to_owned(),
-            pin: URL_SAFE_NO_PAD.encode(Sha256::digest(cert.public_key().raw)),
+            pin,
             address,
             authority: authority.to_owned(),
             port,
@@ -232,7 +306,98 @@ impl Identity {
                 },
                 web: Arc::default(),
             }),
+            everywhere: None,
         })
+    }
+
+    /// From now on for a service on every address. `show` says which ones.
+    #[cfg(target_os = "linux")]
+    pub(super) fn everywhere(mut self, tls: &TlsAcceptor) -> Self {
+        self.everywhere = Some(Everywhere::new(tls, &self.certificates.web));
+        self
+    }
+
+    /// Shows exactly these certificates from the next handshake on, each at its own address,
+    /// and answers to exactly these addresses. `own` is the one for new devices.
+    #[cfg(target_os = "linux")]
+    pub(super) fn show(
+        &self,
+        leaves: Vec<(IpAddr, CertificateDer<'static>)>,
+        own: Option<IpAddr>,
+    ) -> io::Result<()> {
+        let everywhere = self.everywhere.as_ref();
+        let everywhere = everywhere.ok_or_else(|| bad("this listens on one address"))?;
+        let key = self.certificates.own().certified.clone();
+        let key = Arc::clone(&key.ok_or_else(|| bad("no signing key"))?.key);
+        let before = everywhere.shown().addresses.clone();
+        let mut addresses = Vec::with_capacity(leaves.len());
+        for (address, leaf) in leaves {
+            let same = |shown: &&ShownAddress| {
+                shown.address == address && shown.certified.cert.first() == Some(&leaf)
+            };
+            if let Some(shown) = before.iter().find(same) {
+                addresses.push(shown.clone());
+                continue;
+            }
+            let (pin, validity) = check_leaf(&leaf, &ServerName::from(address))?;
+            if pin != self.pin {
+                return Err(bad("the certificate of an address has another key"));
+            }
+            let certified = Arc::new(CertifiedKey::new(vec![leaf], Arc::clone(&key)));
+            let web = &self.certificates.web;
+            addresses.push(ShownAddress {
+                address,
+                tls: acceptor(&everywhere.config, Some(Arc::clone(&certified)), web),
+                certified,
+                validity,
+            });
+        }
+        let origin = own.map(|own| (own, origin(own, self.port)));
+        let both = |a: (i64, i64), b: (i64, i64)| (a.0.max(b.0), a.1.min(b.1));
+        let each = addresses.iter().map(|shown| shown.validity);
+        let shown = Shown {
+            validity: each.fold((i64::MIN, i64::MAX), both),
+            addresses,
+            origin,
+        };
+        *everywhere
+            .shown
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = shown;
+        Ok(())
+    }
+
+    /// The addresses that it answers to, with their certificates.
+    #[cfg(target_os = "linux")]
+    pub(super) fn shown(&self) -> Vec<(IpAddr, CertificateDer<'static>)> {
+        let Some(everywhere) = &self.everywhere else {
+            return Vec::new();
+        };
+        let shown = everywhere.shown();
+        let leaf =
+            |shown: &ShownAddress| Some((shown.address, shown.certified.cert.first()?.clone()));
+        shown.addresses.iter().filter_map(leaf).collect()
+    }
+
+    /// Where new devices find this engine now.
+    pub(super) fn handoff_origin(&self) -> Option<String> {
+        match &self.everywhere {
+            Some(everywhere) => Some(everywhere.shown().origin.as_ref()?.1.clone()),
+            None => Some(self.origin.clone()),
+        }
+    }
+
+    /// The TLS settings for a connection to this address. `only` are those of a service on
+    /// one address.
+    pub(super) fn tls_at(&self, own: IpAddr, only: &TlsAcceptor) -> TlsAcceptor {
+        let Some(everywhere) = &self.everywhere else {
+            return only.clone();
+        };
+        let own = own.to_canonical();
+        let shown = everywhere.shown();
+        let here = shown.addresses.iter().find(|shown| shown.address == own);
+        here.map_or(&everywhere.nameless, |shown| &shown.tls)
+            .clone()
     }
 
     pub(super) fn configure(
@@ -320,16 +485,42 @@ impl Identity {
         shown.is_some_and(|shown| shown.cert.first() == Some(leaf))
     }
 
-    /// When it begins and ends, in Unix seconds.
+    /// When it begins and ends, in Unix seconds. With several, the time that they share.
     pub(super) fn validity(&self) -> (i64, i64) {
+        let own = self.certificates.own().validity;
+        let Some(everywhere) = &self.everywhere else {
+            return own;
+        };
+        let others = everywhere.shown().validity;
+        (own.0.max(others.0), own.1.min(others.1))
+    }
+
+    /// Of the certificate that is not only for one address among many.
+    #[cfg(target_os = "linux")]
+    pub(super) fn own_validity(&self) -> (i64, i64) {
         self.certificates.own().validity
     }
 
-    /// As browsers show it, so that the owner can compare. `None` if there is only the
-    /// public part.
+    /// The address in that certificate.
+    #[cfg(target_os = "linux")]
+    pub(super) fn own_address(&self) -> IpAddr {
+        self.address.ip()
+    }
+
+    /// As browsers show it at the address for new devices, so that the owner can compare.
+    /// `None` if there is only the public part, or no such address.
     pub(super) fn fingerprint(&self) -> Option<String> {
-        let own = self.certificates.own();
-        let digest = Sha256::digest(own.certified.as_ref()?.cert.first()?);
+        let certified = match &self.everywhere {
+            Some(everywhere) => {
+                let shown = everywhere.shown();
+                let own = shown.origin.as_ref()?.0;
+                let mut addresses = shown.addresses.iter();
+                let at = addresses.find(|shown| shown.address == own)?;
+                Arc::clone(&at.certified)
+            }
+            None => self.certificates.own().certified.clone()?,
+        };
+        let digest = Sha256::digest(certified.cert.first()?);
         let pairs: Vec<_> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
         Some(pairs.join(":"))
     }
@@ -354,25 +545,95 @@ impl Identity {
             443 => name,
             port => format!("{name}:{port}"),
         });
-        std::iter::once(self.authority.clone())
-            .chain(named)
-            .collect()
+        let mut all = match &self.everywhere {
+            Some(everywhere) => {
+                let shown = everywhere.shown();
+                let addresses = shown.addresses.iter();
+                addresses
+                    .map(|shown| authority(shown.address, self.port))
+                    .collect()
+            }
+            None => vec![self.authority.clone()],
+        };
+        all.extend(named);
+        all
     }
 
-    /// Our own spelling of this `Host`, if it is one of ours.
+    /// Our own spelling of this `Host`, if it is one of ours. Asks `accepts_host`, so that both
+    /// always agree.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn own_authority(&self, host: &[u8]) -> Option<String> {
+        if !self.accepts_host(host) {
+            return None;
+        }
         let is = |own: &String| own.as_bytes().eq_ignore_ascii_case(host);
         self.authorities().into_iter().find(is)
     }
 
-    pub(super) fn accepts_host(&self, authority: &[u8]) -> bool {
-        // Names are the same in capitals. Addresses have only one spelling here.
-        authority == self.authority.as_bytes()
-            || self.authorities()[1..]
-                .iter()
-                .any(|name| name.as_bytes().eq_ignore_ascii_case(authority))
+    pub(super) fn accepts_host(&self, host: &[u8]) -> bool {
+        let Ok(host) = std::str::from_utf8(host) else {
+            return false;
+        };
+        // Addresses have only one spelling here.
+        let is_own = match &self.everywhere {
+            Some(everywhere) => match parse_authority(host) {
+                Some((Host::Ip(address), port)) => {
+                    let shown = everywhere.shown();
+                    let mut addresses = shown.addresses.iter();
+                    port == self.port && addresses.any(|shown| shown.address == address)
+                }
+                _ => false,
+            },
+            None => host == self.authority,
+        };
+        // Names are the same in capitals.
+        let name = match self.port {
+            443 => Some(host),
+            port => host.strip_suffix(&format!(":{port}")),
+        };
+        is_own || name.is_some_and(|name| self.certificates.web.is(name))
     }
+}
+
+/// As a URL has it: IPv6 in brackets, and no port if that is 443.
+#[cfg(target_os = "linux")]
+fn origin(address: IpAddr, port: u16) -> String {
+    format!("https://{}", authority(address, port))
+}
+
+fn authority(address: IpAddr, port: u16) -> String {
+    match (address, port) {
+        (IpAddr::V4(address), 443) => address.to_string(),
+        (IpAddr::V6(address), 443) => format!("[{address}]"),
+        (address, port) => SocketAddr::new(address, port).to_string(),
+    }
+}
+
+/// Its pin, and when it begins and ends.
+fn check_leaf(
+    leaf: &CertificateDer<'_>,
+    name: &ServerName<'_>,
+) -> io::Result<(String, (i64, i64))> {
+    if leaf.len() > 8 * 1024 {
+        return Err(bad("local certificate too large"));
+    }
+    let end = webpki::EndEntityCert::try_from(leaf).map_err(|_| bad("invalid local leaf"))?;
+    end.verify_is_valid_for_subject_name(name)
+        .map_err(|_| bad("local leaf SAN does not match the origin"))?;
+    let ([], cert) =
+        parse_x509_certificate(leaf).map_err(|_| bad("invalid local certificate DER"))?
+    else {
+        return Err(bad("trailing data in local certificate"));
+    };
+    let validity = (
+        cert.validity().not_before.timestamp(),
+        cert.validity().not_after.timestamp(),
+    );
+    if validity.0 > validity.1 {
+        return Err(bad("invalid local certificate validity interval"));
+    }
+    let pin = URL_SAFE_NO_PAD.encode(Sha256::digest(cert.public_key().raw));
+    Ok((pin, validity))
 }
 
 fn bad(message: &'static str) -> io::Error {
@@ -402,6 +663,11 @@ fn valid_ipv6_scope(host: Host<'_>, address: SocketAddr) -> bool {
 
 fn parse_origin(origin: &str) -> Option<(&str, Host<'_>, u16)> {
     let authority = origin.strip_prefix("https://")?;
+    let (host, port) = parse_authority(authority)?;
+    Some((authority, host, port))
+}
+
+fn parse_authority(authority: &str) -> Option<(Host<'_>, u16)> {
     if !authority.is_ascii() || authority.len() > 259 {
         return None;
     }
@@ -442,7 +708,7 @@ fn parse_origin(origin: &str) -> Option<(&str, Host<'_>, u16)> {
             parsed
         }
     };
-    Some((authority, host, port))
+    Some((host, port))
 }
 
 fn canonical_dns(host: &str) -> bool {
