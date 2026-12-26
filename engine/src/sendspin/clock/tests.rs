@@ -135,18 +135,27 @@ fn wild_numbers_do_no_harm() {
 /// microseconds, and how many questions were asked.
 fn simulate(
     dice: &mut Dice,
-    seconds: i64,
-    settled: i64,
+    (seconds, settled): (i64, i64),
+    warms: bool,
     delay: impl Fn(&mut Dice) -> f64,
 ) -> (f64, u32) {
     /// Of the other clock: 60 millionths faster, which is more than usual.
     const SPEED: f64 = 1.000_06;
-    let server = |time: f64| 1e12 + time * SPEED;
+    // It gets warm: 3 millionths more within the first 20 minutes, evenly.
+    let server = |time: f64| {
+        let warm = time.min(1.2e9);
+        let gained = 3e-6 * (warm * warm / 2.4e9 + (time - warm));
+        1e12 + time * SPEED + if warms { gained } else { 0.0 }
+    };
     let mut bursts = Bursts::default();
     let mut filter = Filter::default();
     let (mut now, mut asked, mut worst) = (1_000_000_i64, 0, 0_f64);
     let mut begins = Vec::new();
-    while now < seconds * 1_000_000 {
+    for step in 0.. {
+        assert!(step < 100_000, "it does not get on");
+        if now >= seconds * 1_000_000 {
+            break;
+        }
         let step = bursts.step(now);
         if begins.last() != bursts.began.as_ref() {
             begins.extend(bursts.began);
@@ -193,12 +202,15 @@ fn simulate(
 #[test]
 fn it_learns_the_other_clock() {
     let mut dice = Dice(1);
-    for _ in 0..20 {
-        let (worst, asked) = simulate(&mut dice, 1_800, 120, |dice| 150.0 + 100.0 * dice.part());
+    for round in 0..20 {
+        let warms = round % 2 == 1;
+        let (worst, asked) = simulate(&mut dice, (1_800, 120), warms, |dice| {
+            150.0 + 100.0 * dice.part()
+        });
         assert!(worst < 500.0, "cable: {worst}");
         // Never more than about one question each second at rest.
         assert!(asked < 1_800, "{asked}");
-        let (worst, _) = simulate(&mut dice, 1_800, 120, |dice| {
+        let (worst, _) = simulate(&mut dice, (1_800, 120), warms, |dice| {
             // Mostly quick, sometimes very late.
             1_000.0 - 3_000.0 * (1.0 - dice.part()).ln()
         });
@@ -305,4 +317,28 @@ fn a_burst_that_was_stopped_begins_anew_at_its_time() {
     bursts.stop();
     assert_eq!(answer(&mut bursts, 0, 1), None);
     assert_eq!(bursts.step(1), Step::Wait(1_000_000));
+}
+
+/// Found in review: a thread that was held up hands over a late answer before it asks what to do.
+#[test]
+fn a_late_answer_does_not_count_either_way() {
+    let mut bursts = Bursts::default();
+    assert_eq!(bursts.step(0), Step::Ask);
+    bursts.asked(0);
+    assert_eq!(answer(&mut bursts, 0, 1_250_000), None);
+    assert_eq!(bursts.burst.map(|burst| burst.answers), None);
+    // The last moment that still counts, and the first that does not.
+    for (way, is_open) in [(999_999, true), (1_000_000, false)] {
+        let mut bursts = Bursts::default();
+        assert_eq!(bursts.step(0), Step::Ask);
+        bursts.asked(0);
+        answer(&mut bursts, 0, way);
+        assert_eq!(bursts.burst.is_some(), is_open, "{way}");
+    }
+    // In time for the question, but the burst is over.
+    let mut bursts = Bursts::default();
+    assert_eq!(bursts.step(0), Step::Ask);
+    bursts.asked(8_500_000);
+    answer(&mut bursts, 8_500_000, 250_000);
+    assert!(bursts.burst.is_none());
 }

@@ -87,7 +87,14 @@ impl Bursts {
     /// nobody waits for any more is left out.
     pub fn answered(&mut self, exchange: Exchange) -> Option<Measurement> {
         let burst = self.burst.as_mut()?;
-        if burst.open != Some(exchange.client_transmitted) {
+        let asked = burst.open?;
+        if asked != exchange.client_transmitted {
+            return None;
+        }
+        // Also if nobody has called `step` since then, because the thread was held up.
+        let end = self.began.unwrap_or(asked).saturating_add(APART);
+        if exchange.client_received >= asked.saturating_add(PATIENCE).min(end) {
+            self.stop();
             return None;
         }
         burst.open = None;

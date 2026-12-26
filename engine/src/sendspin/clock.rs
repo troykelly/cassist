@@ -62,6 +62,10 @@ impl Exchange {
 
 /// The time filter of §9.1, line by line, with its recommended values. The random walk of the
 /// offset is 0 there, so it is left out.
+///
+/// **One for each connection.** Before 100 measurements it forgets nothing, so after a jump of the
+/// other clock an old one would be wrong for minutes. And its count is 1 at once, but the times
+/// can still be wrong by some milliseconds: call nothing "in sync" in the first 30 seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Filter {
     offset: f64,
