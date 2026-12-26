@@ -3,7 +3,7 @@
 [Sendspin](https://github.com/Sendspin/spec) is an open protocol of the Open Home Foundation for music in several
 rooms. Cassist is to speak it in both directions, as server and as client
 ([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages
-([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who may do what ([`rules`](src/sendspin/rules.rs)). Nothing in the engine uses them,** and nothing was tried with another
+([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who may do what ([`rules`](src/sendspin/rules.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)). Nothing in the engine uses them,** and nothing was tried with another
 program yet.
 
 **Edition:** the specification at commit `ab78a8fbfb7d55c72010c25ccbffebe814371fed`, 24 December 2026. That is
@@ -57,3 +57,15 @@ filter that the specification prescribes (its section 9.1), on `RawTime`.
   never one whose pairing runs right now.
 - **What Cassist uses on a device** is only what its owner allowed: nothing on an unknown one, no input without a yes of
   its own, and nothing at all if a paired device does not know the pairing any more.
+
+## Pairing
+
+Both sides, in all three ways, as state machines. **The cryptography is not there yet:** the tests use a stand-in of the
+same form.
+
+- **The key leaves a device only sealed,** and only after the server has proven that it knows the code. Nobody in between
+  gets it: each connection has another hash, which goes into the proof.
+- **Guessing is limited:** 20 rounds with a code that the device makes, 5 tries with one that never changes, and then only
+  after somebody opens a new window at the device.
+- **Refused:** a key that everybody knows, a device that changes its part of the code after it saw ours, and answers in the
+  wrong order. Late answers to an old pairing are left out.
