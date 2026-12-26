@@ -293,7 +293,8 @@ pub(super) struct LanReport {
     /// although `--state` was given.
     pub(super) state: String,
     /// With `failed` and `off`: the category, as with `lan_failed`. With `running` only
-    /// `home_network_unknown` and `no_home_network`: then no other device gets in, or
+    /// `home_network_unknown` and `no_home_network`: then no other device gets in,
+    /// `no_private_address`: then no new one can be paired, or
     /// `network_card_unclear`: then none does over `cards`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
@@ -310,9 +311,13 @@ pub(super) struct LanReport {
     /// Absent if the player could not look in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_backup: Option<LastBackup>,
-    /// The names of network cards whose kind nobody can tell. Nobody gets in over them.
+    /// The names of network cards of which nobody can tell whether all behind them are at home.
+    /// No other device gets in over them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) cards: Vec<String>,
+    /// Those of them that are a bridge, bond or team, each with the port that keeps it closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) closed: Vec<(String, String)>,
     /// Only with `no_home_network`: what the player found instead, as `virtual`, `tunnel`,
     /// `mobile` and `public_address`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

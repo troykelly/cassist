@@ -148,6 +148,10 @@ them when they change. It then lets in only this computer and devices in your ho
 network, not in that of a container. This is only for a player that you start by hand: the
 installer's service cannot see the network cards, so it would let in nobody else.
 
+**If a network bridge of this computer has a VPN in it:** with OpenVPN's `tap` or ZeroTier,
+everybody in that VPN can reach the player as if at home, but still needs a pairing. A bridge with
+another kind of tunnel in it stays closed for all devices, and `status` says so.
+
 **If `status` says `no_home_network`:** the player knows the network of this computer, but none
 of it is a home. So nobody else can connect. What to do depends on where it runs:
 

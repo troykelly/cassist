@@ -145,12 +145,22 @@ async fn only_a_connection_from_this_computer_counts_as_one() {
 /// senders of one.
 #[tokio::test]
 async fn a_sender_has_one_address_on_every_listener() {
-    let Ok(listener) = tokio::net::TcpListener::bind("[::]:0").await else {
+    use socket2::{Domain, Socket, Type};
+    let Ok(socket) = Socket::new(Domain::IPV6, Type::STREAM, None) else {
         return; // This computer has no IPv6.
     };
+    // As the player does it: some systems are set to IPv6 alone.
+    socket.set_only_v6(false).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let all = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    socket.bind(&all.into()).unwrap();
+    socket.listen(1).unwrap();
+    let listener = tokio::net::TcpListener::from_std(socket.into()).unwrap();
     let port = listener.local_addr().unwrap().port();
     let client = TcpStream::connect(("127.0.0.1", port));
-    let (client, accepted) = tokio::join!(client, listener.accept());
+    let both = async { tokio::join!(client, listener.accept()) };
+    let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+    let (client, accepted) = both.expect("nobody got through");
     let (_client, accepted) = (client.unwrap(), accepted.unwrap().0);
     assert!(accepted.peer_addr().unwrap().is_ipv6());
     assert_eq!(accepted.sender(), Some([127, 0, 0, 1].into()));

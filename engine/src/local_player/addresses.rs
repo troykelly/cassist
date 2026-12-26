@@ -24,11 +24,14 @@ fn takes(listener: IpAddr, address: IpAddr) -> bool {
 
 /// This computer itself, and what its real cards have. Not a public IPv4 address, as nobody
 /// is let in there, and no link-local IPv6 address, which means nothing without its card.
-pub(super) fn wanted(cards: &Cards, listener: IpAddr) -> Vec<Wanted> {
-    let own = [IpAddr::V4(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()];
-    let mut all: Vec<_> = own
+/// The one for new devices comes first, by `own` with the same `before`, so that it is never
+/// among those that are too many.
+pub(super) fn wanted(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Vec<Wanted> {
+    let itself = [IpAddr::V4(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()];
+    let mut all: Vec<_> = itself
         .into_iter()
         .filter(|own| takes(listener, *own))
+        .chain(own(cards, listener, before))
         .map(|address| Wanted {
             address,
             is_stable: true,
@@ -90,26 +93,55 @@ pub(super) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
         .collect()
 }
 
-/// Whether nobody knows who is at home: there is no list, or no card is at home and at least
-/// one could not be judged. A computer that only has a tunnel is no such case.
-pub(super) fn is_home_unknown(cards: &Cards) -> bool {
-    cards.as_deref().is_none_or(|cards| {
-        !cards.iter().any(|card| card.is_local()) && cards.iter().any(is_unclear)
-    })
+/// Why no new device can be paired now. `status` and the codes both ask this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoHome {
+    /// There is no list, or the home may be on a card that could not be judged.
+    Unknown,
+    /// All is known: only tunnels, virtual cards or a public address.
+    Elsewhere,
+    /// There is a card of the home, but no private address that stays, for example without its
+    /// cable. Neighbours may still get in, as with 169.254/16.
+    NotConnected,
 }
 
-/// Whether it is known that no card is at home: this computer has only tunnels, virtual cards
-/// or a public address. So nobody else gets in, unless the owner added a network.
-pub(super) fn has_no_home(cards: &Cards) -> bool {
-    let is_private = |address: IpAddr| match address {
-        IpAddr::V4(address) => address.is_private() || address.is_link_local(),
-        IpAddr::V6(address) => address.is_unique_local(),
+/// `None` if there is an address for new devices, by the same `own` that the codes use.
+pub(super) fn no_home(cards: &Cards, listener: IpAddr) -> Option<NoHome> {
+    let Some(list) = cards.as_deref() else {
+        return Some(NoHome::Unknown);
     };
-    let has_home = || {
-        let mut own = local(cards).flat_map(|card| &card.addresses);
-        own.any(|own| is_private(own.address))
+    if own(cards, listener, None).is_some() {
+        return None;
+    }
+    // Every card has a link-local IPv6 address, also one that is connected to nothing.
+    let of = |card: &Card| -> Vec<IpAddr> {
+        let own = card.addresses.iter().map(|own| own.address);
+        own.filter(|own| !matches!(own, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+            .collect()
     };
-    cards.is_some() && !is_home_unknown(cards) && !has_home()
+    let is_private = |own: &IpAddr| match own {
+        IpAddr::V4(own) => own.is_private(),
+        IpAddr::V6(own) => own.is_unique_local(),
+    };
+    let is_public =
+        |own: &IpAddr| !is_private(own) && !matches!(own, IpAddr::V4(own) if own.is_link_local());
+    let has_card = local(cards).next().is_some();
+    let at_home: Vec<IpAddr> = local(cards).flat_map(of).collect();
+    let may_be_home = |card: &Card| {
+        let own = of(card);
+        own.iter().any(is_private) || (at_home.is_empty() && !(has_card && own.is_empty()))
+    };
+    if list
+        .iter()
+        .any(|card| is_unclear(card) && may_be_home(card))
+    {
+        return Some(NoHome::Unknown);
+    }
+    let is_elsewhere = !has_card || (!at_home.is_empty() && at_home.iter().all(is_public));
+    Some(match is_elsewhere {
+        true => NoHome::Elsewhere,
+        false => NoHome::NotConnected,
+    })
 }
 
 /// What this computer has in place of a home, for the owner: fixed words, each once.
@@ -138,13 +170,24 @@ pub(super) fn saw(cards: &Cards) -> Vec<&'static str> {
 pub(super) fn unclear(cards: &Cards) -> Vec<String> {
     let cards = cards.as_deref().unwrap_or_default().iter();
     let unclear = cards.filter(|card| is_unclear(card));
+    unclear.map(|card| cleaned(&card.name)).collect()
+}
+
+/// Each bridge that one port keeps closed, with the name of that port.
+pub(super) fn closed(cards: &Cards) -> Vec<(String, String)> {
+    let cards = cards.as_deref().unwrap_or_default().iter();
+    let closed = cards.filter_map(|card| Some((&card.name, card.closed_by.as_ref()?)));
+    closed
+        .map(|(bridge, port)| (cleaned(bridge), cleaned(port)))
+        .collect()
+}
+
+fn cleaned(name: &str) -> String {
     let shown = |c: char| match is_plain(c.encode_utf8(&mut [0; 4])) {
         true => c,
         false => '?',
     };
-    unclear
-        .map(|card| card.name.chars().map(shown).collect())
-        .collect()
+    name.chars().map(shown).collect()
 }
 
 fn is_unclear(card: &Card) -> bool {
@@ -195,6 +238,7 @@ mod tests {
             addresses: addresses.iter().map(address).collect(),
             networks: Vec::new(),
             elsewhere: Vec::new(),
+            closed_by: None,
             seen: if local { Seen::Home } else { Seen::Tunnel },
         }
     }
@@ -204,7 +248,7 @@ mod tests {
     }
 
     fn names(cards: &Cards) -> Vec<String> {
-        let wanted = wanted(cards, EVERYTHING).into_iter();
+        let wanted = wanted(cards, EVERYTHING, None).into_iter();
         wanted.map(|wanted| wanted.address.to_string()).collect()
     }
 
@@ -233,10 +277,10 @@ mod tests {
             "2001:db8::9",
         ];
         assert_eq!(names(&home), expected);
-        let all = wanted(&home, EVERYTHING);
+        let all = wanted(&home, EVERYTHING, None);
         assert!(!all[4].is_stable && all[3].is_stable);
         // Without IPv6.
-        let v4 = wanted(&home, Ipv4Addr::UNSPECIFIED.into());
+        let v4 = wanted(&home, Ipv4Addr::UNSPECIFIED.into(), None);
         assert!(v4.len() == 2 && v4.iter().all(|wanted| wanted.address.is_ipv4()));
         // The stable ones stay if there are too many.
         let texts: Vec<_> = (0..99).map(|at| format!("2001:db8::{at:x}")).collect();
@@ -245,9 +289,21 @@ mod tests {
             .enumerate()
             .map(|(at, text)| (text.as_str(), at < 90, false))
             .collect();
-        let many = wanted(&cards(&[card(true, &many)]), EVERYTHING);
+        let many = wanted(&cards(&[card(true, &many)]), EVERYTHING, None);
         assert_eq!(many.len(), MOST);
         assert_eq!(many.iter().filter(|wanted| wanted.is_stable).count(), 11);
+        // The one that new devices have is served, wherever it stands.
+        let texts: Vec<_> = (0..99).map(|at| format!("10.0.0.{at}")).collect();
+        let many: Vec<_> = texts
+            .iter()
+            .map(|text| (text.as_str(), false, false))
+            .collect();
+        let many = cards(&[card(true, &many)]);
+        let last: IpAddr = [10, 0, 0, 98].into();
+        assert_eq!(own(&many, EVERYTHING, Some(last)), Some(last));
+        let served = wanted(&many, EVERYTHING, Some(last));
+        assert_eq!(served.len(), MOST);
+        assert!(served.iter().any(|wanted| wanted.address == last));
     }
 
     #[test]
@@ -287,48 +343,89 @@ mod tests {
     }
 
     #[test]
-    fn says_when_nobody_can_tell_who_is_at_home() {
-        let unclear_card = || Card {
-            seen: Seen::Unclear,
-            ..card(false, &[("192.168.1.20", false, false)])
+    fn says_why_no_new_device_can_be_paired() {
+        use NoHome::{Elsewhere, NotConnected, Unknown};
+        let one = |seen, addresses: &[(&str, bool, bool)]| Card {
+            seen,
+            ..card(false, addresses)
         };
-        let at_home = card(true, &[("192.168.1.21", false, false)]);
-        let tunnel = card(false, &[("10.8.0.1", false, false)]);
-        assert!(is_home_unknown(&None));
-        assert!(is_home_unknown(&cards(&[unclear_card()])));
-        assert!(is_home_unknown(&cards(&[tunnel.clone(), unclear_card()])));
-        assert!(!is_home_unknown(&cards(&[unclear_card(), at_home])));
-        assert!(!is_home_unknown(&cards(std::slice::from_ref(&tunnel))));
-        assert!(!is_home_unknown(&cards(&[])));
-        // Known, and no home.
-        let of = |addresses: &[(&str, bool, bool)]| cards(&[card(true, addresses), tunnel.clone()]);
-        assert!(has_no_home(&cards(&[])) && has_no_home(&cards(std::slice::from_ref(&tunnel))));
-        assert!(has_no_home(&of(&[("203.0.113.9", false, false)])));
-        assert!(has_no_home(&of(&[
-            ("2001:db8::9", false, false),
-            ("fe80::1", false, false)
-        ])));
-        for home in ["192.168.1.21", "169.254.7.7", "fd00::7"] {
-            assert!(!has_no_home(&of(&[(home, false, false)])), "{home}");
+        let public = [("203.0.113.9", false, false), ("fe80::1", false, false)];
+        let homes = [
+            ("none", None),
+            ("no address", Some(one(Seen::Home, &[]))),
+            ("fe80", Some(one(Seen::Home, &[("fe80::1", false, false)]))),
+            (
+                "169.254",
+                Some(one(Seen::Home, &[("169.254.7.7", false, false)])),
+            ),
+            (
+                "private",
+                Some(one(Seen::Home, &[("192.168.1.21", false, false)])),
+            ),
+            (
+                "temporary",
+                Some(one(Seen::Home, &[("fd00::7", true, false)])),
+            ),
+            ("public", Some(one(Seen::Home, &public))),
+        ];
+        let unclear_ones = [
+            None,
+            Some(one(Seen::Unclear, &[("fe80::2", false, false)])),
+            Some(one(Seen::Unclear, &[("192.168.9.9", false, false)])),
+        ];
+        // The home card downwards, the unclear one across: none, without an address, private.
+        let expected = [
+            [Some(Elsewhere), Some(Unknown), Some(Unknown)],
+            [Some(NotConnected), Some(NotConnected), Some(Unknown)],
+            [Some(NotConnected), Some(NotConnected), Some(Unknown)],
+            [Some(NotConnected), Some(NotConnected), Some(Unknown)],
+            [None, None, None],
+            [Some(NotConnected), Some(NotConnected), Some(Unknown)],
+            [Some(Elsewhere), Some(Elsewhere), Some(Unknown)],
+        ];
+        let tunnel = one(Seen::Tunnel, &[("10.8.0.1", false, false)]);
+        for ((name, home), row) in homes.iter().zip(expected) {
+            for (unclear, expected) in unclear_ones.iter().zip(row) {
+                let both = home.iter().chain(unclear).cloned();
+                let list: Vec<_> = both.chain([tunnel.clone()]).collect();
+                let list = cards(&list);
+                let found = no_home(&list, EVERYTHING);
+                assert_eq!(found, expected, "{name}, {unclear:?}");
+                // Exactly if nothing is said, there is an address for the codes.
+                assert_eq!(found.is_none(), own(&list, EVERYTHING, None).is_some());
+            }
         }
+        assert_eq!(no_home(&None, EVERYTHING), Some(Unknown));
+        assert_eq!(no_home(&cards(&[]), EVERYTHING), Some(Elsewhere));
+        // Only IPv4 is served, and the home has none.
+        let v6 = cards(&[one(Seen::Home, &[("fd00::7", false, false)])]);
         assert_eq!(
-            saw(&of(&[("203.0.113.9", false, false)])),
-            ["public_address", "tunnel"]
+            no_home(&v6, Ipv4Addr::UNSPECIFIED.into()),
+            Some(NotConnected)
         );
-        assert_eq!(saw(&of(&[])), ["tunnel"]);
+        assert_eq!(no_home(&v6, EVERYTHING), None);
+
+        let rented = cards(&[tunnel, one(Seen::Home, &public)]);
+        assert_eq!(saw(&rented), ["public_address", "tunnel"]);
         assert!(saw(&None).is_empty());
-        // Not known is something else.
-        assert!(!has_no_home(&None) && !has_no_home(&cards(&[unclear_card()])));
-        assert_eq!(
-            unclear(&cards(&[card(true, &[]), unclear_card()])),
-            ["eth0"]
-        );
+
+        let unclear_card = || one(Seen::Unclear, &[("192.168.1.20", false, false)]);
+        let both = cards(&[card(true, &[]), unclear_card()]);
+        assert_eq!(unclear(&both), ["eth0"]);
         assert!(unclear(&None).is_empty());
         let odd = Card {
             name: "e\u{1b}[2J\u{202e}0".into(),
             ..unclear_card()
         };
         assert_eq!(unclear(&cards(&[odd])), ["e?[2J?0"]);
+        let bridge = Card {
+            name: "br0".into(),
+            closed_by: Some("vx\u{202e}0".into()),
+            ..unclear_card()
+        };
+        let both = cards(&[bridge, unclear_card()]);
+        assert_eq!(unclear(&both), ["br0", "eth0"]);
+        assert_eq!(closed(&both), [("br0".to_owned(), "vx?0".to_owned())]);
     }
 
     #[test]

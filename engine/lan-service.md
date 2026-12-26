@@ -86,9 +86,17 @@ still needs its pairing.
 - Everybody else is disconnected without an answer. If the cards cannot be read, only this
   computer gets in, also if the owner added networks. `status` says so, and the engine tries
   again by itself. A card whose kind cannot be told is not at home: only this computer gets in over
-  it, and a neighbour on another card in the same network can be shut out too. `status` names it
-  (`network_card_unclear`), or says `home_network_unknown` if no other card
-  is at home. If all cards are known and none is at home, it says `no_home_network`.
+  it. A bridge, bond or team with such a part, or with a tunnel or a modem beside the home, stays
+  closed as a whole, because all behind it are in one network. Virtual machines and containers in
+  it are fine. **A VPN of the "tap" kind there, such as OpenVPN with tap or ZeroTier, counts as
+  home,** because the system does not tell it from a virtual machine; its members still need a
+  pairing. With a card that is not at home for such a reason, a neighbour on another card in the same
+  network can be shut out too. `status` names it (`network_card_unclear`), or says
+  `home_network_unknown` if no other card is at home. If all cards are known and none is at
+  home, it says `no_home_network`. If a card of the home has no private address that stays, for
+  example without its cable, it says `no_private_address`: then no new device can be paired. A home
+  whose router gives only public IPv6 for a while also reads `no_home_network`; that passes with
+  the first private address.
 - New connections are judged by the present network. An open one ends once its sender has
   not been at home for 30 seconds, so a short loss of the network ends nothing.
 - The owner can add only private networks: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or

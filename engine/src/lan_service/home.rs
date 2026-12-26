@@ -272,6 +272,7 @@ pub(super) mod tests {
                     addresses: Vec::new(),
                     networks: Vec::new(),
                     elsewhere: Vec::new(),
+                    closed_by: None,
                     seen: if local {
                         cards::Seen::Home
                     } else {

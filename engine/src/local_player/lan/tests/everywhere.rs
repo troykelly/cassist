@@ -23,6 +23,7 @@ fn cards(addresses: &[(&str, bool)]) -> Cards {
             length: 24,
         }],
         elsewhere: Vec::new(),
+        closed_by: None,
         seen: Seen::Home,
     };
     Some([card].into())
@@ -34,6 +35,15 @@ fn everywhere(home: &Home, first: Cards) -> (Arc<Lan>, watch::Sender<Cards>) {
     let (tell, cards) = watch::channel(first);
     assert!(lan.cards.set(cards).is_ok());
     (lan, tell)
+}
+
+/// Some tests are about IPv6 addresses, and there are systems without it.
+fn has_ipv6() -> bool {
+    let has = Socket::new(Domain::IPV6, Type::STREAM, None).is_ok();
+    if !has {
+        eprintln!("not tested: this computer has no IPv6");
+    }
+    has
 }
 
 fn home() -> Arc<Home> {
@@ -121,6 +131,9 @@ const WRONG_HOST: u16 = 400;
 
 #[test]
 fn every_address_has_its_own_certificate_and_follows_the_network() {
+    if !has_ipv6() {
+        return;
+    }
     let home = home();
     let port = home.address().port();
     block_on(async {
@@ -226,6 +239,9 @@ fn every_address_has_its_own_certificate_and_follows_the_network() {
 
 #[test]
 fn a_restart_shows_the_same_certificates_and_forgets_temporary_ones() {
+    if !has_ipv6() {
+        return;
+    }
     let home = home();
     block_on(async {
         let mut shown = Vec::new();
@@ -334,6 +350,9 @@ fn this_computer_gets_in_by_what_the_kernel_says() {
 /// Whenever an address is in the list, the service answers there.
 #[test]
 fn an_address_is_announced_only_while_it_answers() {
+    if !has_ipv6() {
+        return;
+    }
     let home = home();
     block_on(async {
         let (lan, tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
@@ -496,6 +515,40 @@ fn a_renewal_that_could_not_be_saved_is_saved_later() {
     });
 }
 
+/// The address stays the same, and only its kind changes.
+#[test]
+fn an_address_that_stops_being_temporary_is_stored_and_the_other_way_round() {
+    if !has_ipv6() {
+        return;
+    }
+    let home = home();
+    let path = home.path("identity/addresses.der");
+    block_on(async {
+        let both = |temporary| cards(&[("192.168.1.20", false), ("2001:db8::9", temporary)]);
+        let (lan, tell) = everywhere(&home, both(true));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            until("the first save", || !*lan.unsaved.borrow()).await;
+            let own: IpAddr = "2001:db8::9".parse().unwrap();
+            let shown = service(&lan).shown();
+            let leaf = shown.into_iter().find(|(at, _)| *at == own).unwrap().1;
+            let is_stored = || {
+                let stored = fs::read(&path).unwrap();
+                stored.windows(leaf.len()).any(|part| part == leaf.as_ref())
+            };
+            assert!(!is_stored());
+            tell.send_replace(both(false));
+            until("it is stored", is_stored).await;
+            // The same certificate, so nobody is asked again whether to trust it.
+            assert!(service(&lan).shown().contains(&(own, leaf.clone())));
+            tell.send_replace(both(true));
+            until("it is no longer stored", || !is_stored()).await;
+            assert!(service(&lan).shown().contains(&(own, leaf.clone())));
+        })
+        .await;
+    });
+}
+
 /// The pauses between two tries get longer, but a new address does not wait for that.
 #[test]
 fn a_change_of_the_network_ends_the_long_pauses_after_a_failure() {
@@ -581,6 +634,16 @@ fn status_says_that_the_network_is_unknown_until_it_is_known_again() {
             assert_eq!(reason(&lan).as_deref(), Some("network_card_unclear"));
             assert_eq!(lan.report().unwrap().cards, ["eth1"]);
             assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
+            let bridge = Card {
+                closed_by: Some("vxlan0".into()),
+                ..unclear.clone()
+            };
+            tell.send_replace(Some([bridge].into()));
+            let closed = lan.report().unwrap().closed;
+            assert_eq!(
+                serde_json::to_value(closed).unwrap(),
+                json!([["eth1", "vxlan0"]])
+            );
             tell.send_replace(Some([unclear].into()));
             assert_eq!(lan.report().unwrap().cards, ["eth1"]);
             assert_eq!(reason(&lan).as_deref(), Some("home_network_unknown"));
@@ -588,6 +651,10 @@ fn status_says_that_the_network_is_unknown_until_it_is_known_again() {
                 seen(&lan.pair(Permission::Control)),
                 json!({"error": "home_network_unknown"})
             );
+            // The cable is out.
+            tell.send_replace(cards(&[]));
+            assert_eq!(reason(&lan).as_deref(), Some("no_private_address"));
+            assert_eq!(lan.access().unwrap_err(), AccessTrouble::Network);
             // Everything is known, and nothing is a home.
             tell.send_replace(Some(Vec::new().into()));
             assert_eq!(reason(&lan).as_deref(), Some("no_home_network"));

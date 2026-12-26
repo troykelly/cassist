@@ -12,6 +12,7 @@ use super::{
 use crate::lan::{last_used, GrantId, Permission};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     ffi::OsString,
     fmt::Write as _,
     io::{self, Write as _},
@@ -859,6 +860,11 @@ The player cannot read the network of this computer, so it does not know which
 devices are at home. It tries again by itself, at least once a minute.
 If this stays, look at the player's own messages.";
 
+const NOT_CONNECTED: &str = "\
+Network control of this player is on, but no new device can be paired now: this
+computer has no private address in your home network that stays. Check its cable or
+Wi-Fi, and your router. The player goes on by itself once it has one.";
+
 /// What the player found instead of a home network, in words.
 fn no_home(saw: &[String]) -> String {
     let mut text = "\
@@ -891,6 +897,9 @@ pub(super) fn lan_status(lan: &LanReport) -> String {
             HOME_UNKNOWN.to_owned()
         }
         "running" if lan.reason.as_deref() == Some("no_home_network") => no_home(&lan.saw),
+        "running" if lan.reason.as_deref() == Some("no_private_address") => {
+            NOT_CONNECTED.to_owned()
+        }
         "running" => "Network control of this player is on.".into(),
         "starting" => "\
 Network control of this player is still starting.
@@ -903,13 +912,26 @@ Wait a few seconds. Then run this again."
             unknown(other)
         ),
     };
-    // One line for each. The system chose the name.
+    // The system chose the names. Nothing is said twice: a port stands with its bridge.
+    let mut told = HashSet::new();
+    for (bridge, port) in &lan.closed {
+        if is_plain(bridge) && is_plain(port) {
+            told.extend([bridge, port]);
+            let _ = write!(
+                text,
+                "\nCassist does not know whether everybody behind {port} is at home. So the whole\n\
+                 bridge {bridge} stays closed: no other device gets in over it."
+            );
+        }
+    }
     for card in lan.cards.iter().filter(|name| is_plain(name)) {
-        let _ = write!(
-            text,
-            "\nCassist cannot tell what kind of network card this is, so no other device gets in\n\
-             over it: {card}."
-        );
+        if !told.contains(card) {
+            let _ = write!(
+                text,
+                "\nCassist cannot tell whether everybody on this network card is at home, so no\n\
+                 other device gets in over it: {card}."
+            );
+        }
     }
     if lan.reason.as_deref() == Some("network_card_unclear") {
         text.push_str(

@@ -7,7 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    addresses::{self, Reachable},
+    addresses::{self, NoHome, Reachable},
     announce::{self, Announced},
     audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
     backup::{spool, Archive},
@@ -411,6 +411,9 @@ pub(super) struct Lan {
     networks: Arc<Mutex<Option<Networks>>>,
     /// One change at a time, until it is on the disk.
     changing: tokio::sync::Mutex<()>,
+    /// The addresses whose certificates were to be stored when that worked last. One can
+    /// become temporary, or stop being so, while it stays the same address.
+    stored_for: Mutex<Vec<IpAddr>>,
     /// Whether a certificate in use could not be saved. `follow_cards` tries it again.
     unsaved: watch::Sender<bool>,
     /// The address that new devices got last, also while it is away.
@@ -603,6 +606,9 @@ pub(crate) enum AccessTrouble {
     Pairings,
     /// No place for another device.
     Full,
+    /// No new device could reach this computer now: it is not connected, has no network of a
+    /// home, or does not know its networks.
+    Network,
 }
 
 impl From<Refusal> for AccessTrouble {
@@ -611,6 +617,7 @@ impl From<Refusal> for AccessTrouble {
             "lan_starting" => Self::Starting,
             "clock_not_set" | "clock_behind" | "certificate_renewing" => Self::Clock,
             "pairing_no_place" => Self::Full,
+            HOME_UNKNOWN | NO_HOME | NO_PRIVATE_ADDRESS => Self::Network,
             _ => Self::Pairings,
         }
     }
@@ -667,6 +674,7 @@ impl Off {
             fingerprint: None,
             last_backup: None,
             cards: Vec::new(),
+            closed: Vec::new(),
             saw: Vec::new(),
         })
     }
@@ -733,6 +741,7 @@ impl Lan {
             reachable: watch::Sender::default(),
             networks: Arc::default(),
             changing: tokio::sync::Mutex::default(),
+            stored_for: Mutex::default(),
             unsaved: watch::Sender::default(),
             last_own: Arc::default(),
             cards: OnceLock::new(),
@@ -1411,9 +1420,10 @@ impl Lan {
     ) -> Result<(usize, Option<IpAddr>), &'static str> {
         let cards = self.cards().borrow().clone();
         let listens = service.local_addr().ip();
-        let wanted = addresses::wanted(&cards, listens);
+        let before = *lock(&self.last_own);
+        let wanted = addresses::wanted(&cards, listens, before);
         leaves.retain(|(address, _)| wanted.iter().any(|wanted| wanted.address == *address));
-        let own = addresses::own(&cards, listens, *lock(&self.last_own));
+        let own = addresses::own(&cards, listens, before);
         let own = own.filter(|own| leaves.iter().any(|(address, _)| address == own));
         // What goes is no longer announced before its certificate goes. What comes is
         // announced only once its certificate is in use.
@@ -1435,13 +1445,19 @@ impl Lan {
         let _one_at_a_time = self.certifying.lock().await;
         let mut cards = self.cards().clone();
         let listens = service.local_addr().ip();
-        let wanted = addresses::wanted(&cards.borrow_and_update(), listens);
         let before = *lock(&self.last_own);
+        let wanted = addresses::wanted(&cards.borrow_and_update(), listens, before);
         let shown = service.shown();
         // What is gone goes at once, whatever the disk does.
         let (count, own) = self.show_present(service, shown.clone())?;
         let is_same = count == wanted.len() && shown.len() == wanted.len();
-        let is_saved = !*self.unsaved.borrow();
+        let mut stable: Vec<_> = wanted
+            .iter()
+            .filter(|own| own.is_stable)
+            .map(|own| own.address)
+            .collect();
+        stable.sort_unstable();
+        let is_saved = !*self.unsaved.borrow() && *lock(&self.stored_for) == stable;
         // `own` is in use already, as all addresses have their certificates.
         if is_same && is_saved && when == When::Change {
             if own.is_some() {
@@ -1469,6 +1485,9 @@ impl Lan {
         let (leaves, failed) = made
             .map_err(NoAnswer::category)?
             .map_err(identity::Error::category)?;
+        if failed.is_none() {
+            *lock(&self.stored_for) = stable;
+        }
         self.unsaved.send_replace(failed.is_some());
         let (_, own) = self.show_present(service, leaves)?;
         if own.is_some() {
@@ -1559,21 +1578,19 @@ impl Lan {
         latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether only this computer gets in, because nobody knows who is at home. The reader of
-    /// the cards goes on trying, so this ends without a restart.
-    fn is_home_unknown(&self, running: &Running) -> bool {
-        running.service.local_addr().ip().is_unspecified()
-            && self
-                .cards
-                .get()
-                .is_none_or(|cards| addresses::is_home_unknown(&cards.borrow()))
-    }
-
-    /// Whether only this computer gets in, because none of its networks is a home.
-    fn has_no_home(&self, running: &Running) -> bool {
-        let is_everywhere = running.service.local_addr().ip().is_unspecified();
-        let mut cards = self.cards.get().filter(|_| is_everywhere).into_iter();
-        cards.any(|cards| addresses::has_no_home(&cards.borrow()))
+    /// Why no new device can be paired now, if it listens on all addresses. The reader of the
+    /// cards goes on, so this ends without a restart.
+    fn no_home(&self, running: &Running) -> Option<&'static str> {
+        let listens = running.service.local_addr().ip();
+        if !listens.is_unspecified() {
+            return None;
+        }
+        let known = self.cards.get().map(|cards| cards.borrow().clone());
+        addresses::no_home(&known.flatten(), listens).map(|why| match why {
+            NoHome::Unknown => HOME_UNKNOWN,
+            NoHome::Elsewhere => NO_HOME,
+            NoHome::NotConnected => NO_PRIVATE_ADDRESS,
+        })
     }
 
     /// `None` once the player shuts down.
@@ -1587,6 +1604,7 @@ impl Lan {
             .filter(|address| !address.ip().is_unspecified())
             .map(|address| format!("https://{address}"));
         let (mut fingerprint, mut cards, mut saw) = (None, Vec::new(), Vec::new());
+        let mut closed = Vec::new();
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some(self.explain(category).to_owned())),
@@ -1597,18 +1615,14 @@ impl Lan {
                     address = running.service.handoff_origin();
                     if let Some(known) = self.cards.get() {
                         cards = addresses::unclear(&known.borrow());
+                        closed = addresses::closed(&known.borrow());
                     }
-                    let reason = if self.is_home_unknown(running) {
-                        Some(HOME_UNKNOWN)
-                    } else if self.has_no_home(running) {
-                        if let Some(known) = self.cards.get() {
-                            let words = addresses::saw(&known.borrow());
-                            saw = words.into_iter().map(str::to_owned).collect();
-                        }
-                        Some(NO_HOME)
-                    } else {
-                        (!cards.is_empty()).then_some(CARD_UNCLEAR)
-                    };
+                    let why = self.no_home(running);
+                    if let (Some(NO_HOME), Some(known)) = (why, self.cards.get()) {
+                        let words = addresses::saw(&known.borrow());
+                        saw = words.into_iter().map(str::to_owned).collect();
+                    }
+                    let reason = why.or((!cards.is_empty()).then_some(CARD_UNCLEAR));
                     ("running", reason.map(str::to_owned))
                 }
             },
@@ -1624,6 +1638,7 @@ impl Lan {
             fingerprint,
             last_backup: None,
             cards,
+            closed,
             saw,
         })
     }
@@ -1800,11 +1815,8 @@ impl Lan {
         if service.pairing_health().map_err(refusal)?.clock_behind {
             return Err("clock_behind".into());
         }
-        if self.is_home_unknown(running) {
-            return Err(HOME_UNKNOWN.into());
-        }
-        if self.has_no_home(running) {
-            return Err(NO_HOME.into());
+        if let Some(why) = self.no_home(running) {
+            return Err(why.into());
         }
         if service.handoff_origin().is_none() {
             return Err(NO_PRIVATE_ADDRESS.into());
@@ -2213,7 +2225,7 @@ fn open(
             listener,
         ),
         Some((cards, own, added, listens)) => {
-            let wanted = addresses::wanted(&cards.borrow(), listens);
+            let wanted = addresses::wanted(&cards.borrow(), listens, own);
             // The network can change at any moment, also between two looks at it.
             let own = own.filter(|own| wanted.iter().any(|wanted| wanted.address == *own));
             let (leaves, failed) = folder

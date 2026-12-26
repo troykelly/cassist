@@ -994,11 +994,22 @@ Cassist's guide says what to do: look for no_home_network in local-player.md.
 ",
         ),
         (
-            json!({"state": "running", "reason": "network_card_unclear", "cards": ["eth1"]}),
+            json!({"state": "running", "reason": "no_private_address"}),
+            "\
+Network control of this player is on, but no new device can be paired now: this
+computer has no private address in your home network that stays. Check its cable or
+Wi-Fi, and your router. The player goes on by itself once it has one.
+",
+        ),
+        (
+            json!({"state": "running", "reason": "network_card_unclear",
+                   "cards": ["br0", "vxlan0", "eth1"], "closed": [["br0", "vxlan0"]]}),
             "\
 Network control of this player is on.
-Cassist cannot tell what kind of network card this is, so no other device gets in
-over it: eth1.
+Cassist does not know whether everybody behind vxlan0 is at home. So the whole
+bridge br0 stays closed: no other device gets in over it.
+Cassist cannot tell whether everybody on this network card is at home, so no
+other device gets in over it: eth1.
 Devices on another card in the same network can be shut out too, for example if
 this computer uses a cable and Wi-Fi at once.
 ",
