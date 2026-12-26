@@ -58,9 +58,12 @@ class Engine:
             entry.update(self.random.choice(({'mute': True}, {'mute': False}, {'gain': self.random.randrange(-900, 121)}, {'fade': None}, {'fade': {'to': None, 'leftMs': 5, 'curve': 'linear'}})), revision=f'r{self.random.random()}')
         elif kind == 'inputs':
             part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None}}, {'tags': None},
-                                       {'tags': {'title': 'y', 'artist': None, 'album': None}}, {'queue': {'position': 1, 'length': 2, 'truncated': False}}, {'preparing': {'id': 'b', 'title': 'z', 'state': 'copying', 'percent': None, 'error': None}}))
+                                       {'tags': {'title': 'y', 'artist': None, 'album': None}}, {'queue': {'position': 1, 'length': 2, 'truncated': False}}, {'preparing': {'id': 'b', 'title': 'z', 'state': 'copying', 'percent': None, 'error': None, 'heldBy': None}},
+                                       {'preparing': {'id': 'b', 'title': 'z', 'state': 'failed', 'percent': None, 'error': 'source_no_space', 'heldBy': [{'input': 'i1', 'title': 'x'}]}}))
             entry['player'] = {**entry['player'], **part}
-            state = self.random.choice(('playing', 'paused', 'waiting'))
+            state = self.random.choice(('playing', 'paused', 'waiting', 'starting'))
+            waits, soon = self.random.choice(((None, 700), (['o1'], None), (['o1', 'o2'], None))) if state == 'starting' else (None, None)
+            entry.update(waitsFor=waits, startsInMs=soon)
             entry.update(state=state, forMs=self.random.choice((None, 7)) if state != entry['state'] else entry['forMs'], can=self.random.choice(([], ['play'])))
         else:
             entry.update(name=f'Synthetic {self.random.randrange(9)}', revision=f'r{self.random.random()}')
@@ -81,7 +84,7 @@ class Engine:
                     change = {name: value for name, value in entry.items() if old[name] != value}
                     if change.get('player') is not None:
                         change['player'] = {name: value for name, value in entry['player'].items() if old['player'][name] != value}
-                    for age, names in (('forMs', ('state', 'reason')), ('syncInSeconds', ('sync',))):
+                    for age, names in (('forMs', ('state', 'reason')), ('waitsFor', ('state',)), ('startsInMs', ('state',)), ('syncInSeconds', ('sync',))):
                         if age in entry and entry[age] is not None and set(names) & set(change):
                             change[age] = entry[age]
                         elif change.get(age, 0) is None and set(names) & set(change):
