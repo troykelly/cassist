@@ -90,7 +90,7 @@ def main():
             if name == "/line":
                 line = folder / "line.json"
                 return self.give(line.read_bytes() if line.exists() else b"{}")
-            files = {"/": "page.html", "/worklet.js": "worklet.js", "/decoder.js": "decoder.js"}
+            files = {"/": "page.html", "/worklet.js": "worklet.js", "/decoder.js": "decoder.js", "/player.mjs": "player.mjs"}
             if name in files:
                 kind = "text/html" if name == "/" else "text/javascript"
                 return self.give((HERE / files[name]).read_bytes(), kind)

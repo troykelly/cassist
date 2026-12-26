@@ -59,6 +59,7 @@ function listen(context, sides, way) {
   player.port.onmessage = ({data}) => {
     if (data.chirp) kept.chirps.push(data.chirp);
     if (data.state) kept.state = data.state;
+    if ('behind' in data) tell(`${way} sync`, data.behind ? `cannot play in sync, ${Math.round(data.behind)} ms late` : 'in sync');
   };
   const peer = new RTCPeerConnection();
   let worker;

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-'use strict';
-const SIZE = 1 << 17;   // 2.7 seconds
+import {Player as Playing} from './player.mjs';
 const CHIRP = 960;
 const shape = Float32Array.from({length: CHIRP}, (_, i) => {
   const t = i / 48000;
@@ -11,46 +10,22 @@ class Player extends AudioWorkletProcessor {
   constructor({processorOptions}) {
     super();
     Object.assign(this, processorOptions);
-    this.ring = [new Float32Array(SIZE), new Float32Array(SIZE)];
-    this.numbers = new Float64Array(SIZE).fill(-1);
-    this.position = null; this.speed = 1;
-    this.jumps = 0; this.missing = 0; this.worst = 0;
+    this.playing = new Playing(); this.told = 0;
     this.heard = new Float32Array(48000 + CHIRP); this.filled = 0; this.heardFrom = 0;
     this.port.onmessage = ({data}) => {
-      if (data.port) data.port.onmessage = ({data}) => this.store(data);
-      if ('at' in data) this.aim = data;
-      if (data.done) this.port.postMessage({state: {jumps: this.jumps, missing: this.missing, worst: this.worst, speed: this.speed}});
+      if (data.port) data.port.onmessage = ({data}) => this.playing.store(data);
+      if ('at' in data) this.playing.aim = data;
+      const {jumps, missing, worst, speed, behindMs} = this.playing;
+      if (data.done) this.port.postMessage({state: {jumps, missing, worst, speed, behindMs}});
     };
-  }
-  store({frame, planes}) {
-    for (let i = 0; i < planes[0].length; i++) {
-      const at = (frame + i) % SIZE;
-      this.ring[0][at] = planes[0][i]; this.ring[1][at] = planes[1][i]; this.numbers[at] = frame + i;
-    }
-  }
-  // Which frame of the stream the next one of the context should be, and how fast to get there.
-  steer(length) {
-    if (!this.aim) return;
-    const wanted = this.aim.frame + (currentFrame - this.aim.at);
-    if (this.position === null) this.position = wanted;
-    const error = wanted - this.position;
-    this.worst = Math.max(this.worst, Math.abs(error));
-    if (Math.abs(error) > 240) { this.position = wanted; this.jumps++; }
-    // Half of an error is gone after about 1.4 s, and never faster than 0.1 %.
-    else this.speed = 1 + Math.max(-0.001, Math.min(0.001, error * length / 96000 / length));
   }
   process(inputs, [output]) {
     const [left, right = left] = output;
     if (this.way === 'own') {
-      this.steer(left.length);
-      if (this.position !== null) for (let i = 0; i < left.length; i++) {
-        const whole = Math.floor(this.position), part = this.position - whole;
-        const a = ((whole % SIZE) + SIZE) % SIZE, b = (a + 1) % SIZE;
-        if (this.numbers[a] === whole && this.numbers[b] === whole + 1) {
-          left[i] = this.ring[0][a] * (1 - part) + this.ring[0][b] * part;
-          right[i] = this.ring[1][a] * (1 - part) + this.ring[1][b] * part;
-        } else this.missing++;
-        this.position += this.speed;
+      this.playing.play(currentFrame, left, right);
+      if (this.playing.delay !== this.told) {
+        this.told = this.playing.delay;
+        this.port.postMessage({behind: this.playing.behindMs});
       }
     } else if (inputs[0].length) {
       left.set(inputs[0][0]); right.set(inputs[0][1] ?? inputs[0][0]);
@@ -71,7 +46,7 @@ class Player extends AudioWorkletProcessor {
     let peak = 0, about = 0;
     for (let i = 0; i < 48000; i++) { const v = Math.abs(this.heard[i]); if (v > peak) { peak = v; about = i; } }
     for (let at = Math.max(0, about - 1000); at < Math.min(48000, about + 200); at++) { const m = match(at); if (m > best[0]) best = [m, at]; }
-    if (best[0] > 10) this.port.postMessage({chirp: [this.heardFrom + best[1], best[0], (this.position ?? 0) - (currentFrame + sound.length - this.heardFrom - best[1])]});
+    if (best[0] > 10) this.port.postMessage({chirp: [this.heardFrom + best[1], best[0], (this.playing.position ?? 0) - (currentFrame + sound.length - this.heardFrom - best[1])]});
     this.heard.copyWithin(0, 48000); this.filled = CHIRP; this.heardFrom += 48000;
   }
 }
