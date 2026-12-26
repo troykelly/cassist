@@ -515,7 +515,7 @@ pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
     // Longer than the service itself takes for that.
     let limit = matches!(request, Request::Check {}).then_some(CHECK_LIMIT * 2);
     match exchange(request, limit)? {
-        Answer::Text(text) => Ok(text),
+        Answer::Text(text) => Ok(lines(&text)),
         answer => Err(problem(answer)),
     }
 }
@@ -530,13 +530,16 @@ pub(super) fn copy(item: String, episode: Option<String>) -> Result<Copy, Cow<'s
 
 fn problem(answer: Answer) -> Cow<'static, str> {
     match answer {
-        // Its lines are kept, and nothing else that could control a terminal.
-        Answer::Problem(problem) => {
-            let lines: Vec<_> = problem.lines().map(plain).collect();
-            lines.join("\n").into()
-        }
+        Answer::Problem(problem) => lines(problem.trim_end()).into(),
         _ => ENDED.into(),
     }
+}
+
+/// The service can be another user, and shows what a server says. Its lines are kept, and nothing
+/// else that could control a terminal.
+fn lines(text: &str) -> String {
+    let all: Vec<_> = text.split('\n').map(plain).collect();
+    all.join("\n")
 }
 
 /// One folder of the server, for a paired device. Blocks, but not for long.

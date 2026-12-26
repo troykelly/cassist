@@ -6,7 +6,7 @@
 //! folder, and nothing here removes a folder without the exclusive one.
 
 pub(in crate::local_player) use super::fetch::LABEL;
-use super::{fetch, removal, service::UNREACHABLE, shelf, Problem};
+use super::{fetch, place::lock_in, removal, service::UNREACHABLE, shelf, Problem};
 use crate::{
     audiobookshelf::{Id, Originals, Target, Track},
     local_player::{audio::Origin, library::MAX_NAME},
@@ -40,6 +40,9 @@ with a larger --limit, or stop the copy that plays now and wait a minute.";
 const CHANGING: Problem = "This copy is just being removed. Run this again.";
 /// Longer than the player takes to answer.
 const RECENT: Duration = Duration::from_secs(30);
+/// So many of these at a time, since each keeps a file open. Far more than anybody can begin
+/// within that time. One more is refused: those that were named are protected until it is over.
+const MAX_RECENT: usize = 256;
 /// More than 4,096 files with the longest IDs and titles need.
 const MAX_LABEL: u64 = 8 * 1024 * 1024;
 /// Half of a SHA-256, in hexadecimal digits.
@@ -48,9 +51,9 @@ const NAME: usize = 32;
 pub(super) struct Cache {
     folder: PathBuf,
     limit: u64,
-    /// The copy that was handed out last, with the lock that the player takes too. So
-    /// it is still there when the player gets to it.
-    recent: Mutex<Option<(File, Instant)>>,
+    /// The copies that were handed out just now, each with the lock that the player takes too. So
+    /// they are still there when a player gets to them.
+    recent: Mutex<Vec<Named>>,
     /// Locked for as long as this exists.
     _lock: File,
 }
@@ -100,6 +103,18 @@ impl Label {
     }
 }
 
+/// How many files the label names.
+pub(super) fn files_in(label: File) -> Option<usize> {
+    #[derive(Deserialize)]
+    struct Named {
+        files: Vec<IgnoredAny>,
+    }
+    let mut bytes = Vec::new();
+    label.take(MAX_LABEL).read_to_end(&mut bytes).ok()?;
+    let named: Named = serde_json::from_slice(&bytes).ok()?;
+    Some(named.files.len())
+}
+
 /// What the label says of one file of the copy. Read by the player, which has none of the
 /// rest here.
 pub(in crate::local_player) fn origin(label: File, file: &str) -> Option<Origin> {
@@ -120,6 +135,13 @@ pub(in crate::local_player) fn origin(label: File, file: &str) -> Option<Origin>
     })
 }
 
+/// A copy that was handed out, with the lock that a player takes too.
+struct Named {
+    path: PathBuf,
+    at: Instant,
+    _lock: File,
+}
+
 struct Copy {
     path: PathBuf,
     bytes: u64,
@@ -132,7 +154,7 @@ impl Cache {
         if !folder.is_dir() {
             return Err(UNUSABLE);
         }
-        let lock = File::open(&folder).map_err(|_| UNUSABLE)?;
+        let lock = lock_in(&folder).map_err(|_| UNUSABLE)?;
         lock.try_lock().map_err(|_| IN_USE)?;
         // Copies come and go, so this must not be a folder in which somebody keeps music. Hidden
         // files, and what a disk has of its own, are no reason.
@@ -242,7 +264,8 @@ impl Cache {
         done: &Cell<u64>,
     ) -> Result<(), Problem> {
         let path = self.folder.join(name);
-        self.lock_recent().take_if(|(_, at)| at.elapsed() >= RECENT);
+        self.lock_recent()
+            .retain(|named| named.at.elapsed() < RECENT);
         if !path.exists() {
             let mut room = Room::new(self)?;
             if originals.bytes().is_some_and(|bytes| bytes > room.most) {
@@ -258,7 +281,7 @@ impl Cache {
         self.hand_out(&path)
     }
 
-    fn lock_recent(&self) -> MutexGuard<'_, Option<(File, Instant)>> {
+    fn lock_recent(&self) -> MutexGuard<'_, Vec<Named>> {
         self.recent.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -275,7 +298,17 @@ impl Cache {
         }
         // Only the order of removal depends on this.
         let _ = copy.set_modified(SystemTime::now());
-        *self.lock_recent() = Some((copy, Instant::now()));
+        let mut recent = self.lock_recent();
+        // Each once.
+        recent.retain(|named| named.path != path && named.at.elapsed() < RECENT);
+        if recent.len() >= MAX_RECENT {
+            return Err(CHANGING);
+        }
+        recent.push(Named {
+            path: path.to_owned(),
+            at: Instant::now(),
+            _lock: copy,
+        });
         Ok(())
     }
 
@@ -397,7 +430,16 @@ fn remove(path: &Path, folder: &Path) -> bool {
         return false;
     };
     let gone = format!("{}{name}", fetch::INCOMPLETE);
-    std::fs::rename(path, folder.join(&gone)).is_ok() && removal::remove(folder, &gone)
+    let hidden = folder.join(&gone);
+    if std::fs::rename(path, &hidden).is_err() {
+        return false;
+    }
+    let is_removed = removal::remove(folder, &gone);
+    if !is_removed {
+        // Something came just now. It is a copy again, so that it is counted and found.
+        let _ = std::fs::rename(&hidden, path);
+    }
+    is_removed
 }
 
 #[cfg(test)]
@@ -419,6 +461,24 @@ mod tests {
         drop(playing);
         assert!(remove(&copy, &scratch.0));
         assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    }
+
+    /// After a failed update, an older player reads the copies of a newer service. So neither
+    /// may ever lock something else than the folder of the copy, or in another way.
+    #[test]
+    fn the_lock_of_a_copy_is_an_flock_of_its_folder() {
+        use nix::fcntl::{Flock, FlockArg};
+        let scratch = Scratch::new();
+        let copy = scratch.0.join("a".repeat(NAME));
+        fs::create_dir(&copy).unwrap();
+        let folder = || File::open(&copy).unwrap();
+        let playing = Flock::lock(folder(), FlockArg::LockSharedNonblock).unwrap();
+        assert!(!remove(&copy, &scratch.0));
+        drop(playing);
+        let removing = lock(&copy).unwrap();
+        assert!(Flock::lock(folder(), FlockArg::LockSharedNonblock).is_err());
+        drop(removing);
+        assert!(remove(&copy, &scratch.0));
     }
 
     #[test]
@@ -489,7 +549,7 @@ mod tests {
 
     /// The player gets to it a moment later, and takes its own lock then.
     #[test]
-    fn the_copy_handed_out_last_stays() {
+    fn a_copy_that_was_handed_out_stays() {
         let scratch = Scratch::new();
         let path = scratch.0.join("a".repeat(NAME));
         fs::create_dir(&path).unwrap();
@@ -498,13 +558,42 @@ mod tests {
         cache.hand_out(&path).unwrap();
         assert_eq!(Room::new(&cache).unwrap().most, 0);
         assert!(!remove(&path, &scratch.0));
-        *cache.lock_recent() = None;
+        cache.lock_recent().clear();
         assert_eq!(Room::new(&cache).unwrap().most, 10);
         let removing = lock(&path).unwrap();
         assert_eq!(cache.hand_out(&path), Err(CHANGING));
         drop(removing);
         assert!(remove(&path, &scratch.0));
         assert_eq!(cache.hand_out(&path), Err(CHANGING));
+    }
+
+    /// Several can begin to play at nearly the same time.
+    #[test]
+    fn each_copy_that_was_handed_out_stays_for_its_time() {
+        let scratch = Scratch::new();
+        let paths: Vec<_> = (0..=MAX_RECENT)
+            .map(|number| scratch.0.join(format!("{number:0NAME$x}")))
+            .collect();
+        for path in &paths {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("1.flac"), [0; 10]).unwrap();
+        }
+        let cache = Cache::open(&scratch.0, 10_000).unwrap();
+        let is_kept = |path: &PathBuf| lock(path).is_none();
+        for path in &paths[..MAX_RECENT] {
+            cache.hand_out(path).unwrap();
+        }
+        assert!(paths[..MAX_RECENT].iter().all(is_kept));
+        // The same one again takes no other place. One more is refused, and none is given up.
+        cache.hand_out(&paths[0]).unwrap();
+        assert_eq!(cache.hand_out(&paths[MAX_RECENT]), Err(CHANGING));
+        assert!(paths[..MAX_RECENT].iter().all(is_kept));
+        assert!(!is_kept(&paths[MAX_RECENT]));
+        // The time of one is over.
+        let ended = cache.lock_recent()[0].path.clone();
+        cache.lock_recent()[0].at = Instant::now().checked_sub(RECENT).unwrap();
+        cache.hand_out(&paths[MAX_RECENT]).unwrap();
+        assert!(!is_kept(&ended) && is_kept(&paths[MAX_RECENT]));
     }
 
     #[test]

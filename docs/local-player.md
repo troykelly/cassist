@@ -70,6 +70,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 | `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
+| `source` | `source_user_refused`, only if `CASSIST_SOURCE_USER` or `CASSIST_SOURCE_SOCKET` makes no sense. The [service for books](#source-service) is not asked then. Music plays all the same |
 | `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
 
 All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
@@ -836,7 +837,7 @@ from version to version, and the codes stay:
 **Give `--cache` a new folder of its own.** The service removes old copies there by itself. So it refuses a folder
 with anything else in it, such as music; only hidden files and `lost+found` may be there. It removes only files that it has made: if
 you put something into a copy, or a disk is mounted in it, all of that copy stays, and the service writes
-`source_copy_left` with its name.
+`source_copy_left` with its name. Keep nothing of your own there all the same.
 
 If an older version used such a folder until now, the service does not start after the update and says what to do.
 Nothing in the folder is changed, and the player goes on playing your own music, but no books. To have them again:
@@ -853,8 +854,13 @@ the books play, you can delete these by hand.
 options, `--socket PATH` and `--engine-user NAME`, the user of the player. The folder of the socket must belong to the
 user of the service, and nobody else may write there. Both users need its group, and the group must be able to read the
 copies. The player and all commands then need two variables, both or none: `CASSIST_SOURCE_SOCKET` with the same path,
-and `CASSIST_SOURCE_USER` with the user of the service. If they make no sense, the player does not start and says
-`source_user_refused`. Each side asks the system who is at the other end and talks to nobody else, not even to root.
+and `CASSIST_SOURCE_USER` with the user of the service. If they make no sense, the player starts all the same and plays
+your music, but no books, not even those that are copied already: it cannot know whose files they are. Nothing is
+deleted. It writes `source_user_refused` once, and `status` shows it as `source`. Correct them
+and start the player again, and the copies play as before. Home Assistant and other paired devices only show that the books cannot be reached, without this reason. Each side asks the system who is at the other end and talks to nobody else, not even to root.
+
+**Without a user of its own, the service and the player are the same user.** Then a fault in the service could also reach the
+key with which devices are paired.
 
 A service of systemd can have `Type=notify`: `serve` says that it is ready once it has read the key. From
 then on a player can be started.

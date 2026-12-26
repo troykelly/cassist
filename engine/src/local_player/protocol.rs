@@ -275,6 +275,9 @@ pub(super) struct StatusReport {
     /// Present, and `unavailable`, if the folder after `--source-cache` cannot be used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source_cache: Option<String>,
+    /// Only if the service for books is not asked, and why: `source_user_refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<String>,
     /// Present only if the player was started with network control, because an
     /// older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

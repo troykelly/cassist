@@ -13,6 +13,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
+    source::place,
     volume::Memory,
     ServeOptions,
 };
@@ -300,7 +301,10 @@ pub(super) fn run(
 ) -> Result<(), &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
-        super::source::place::check_environment()?;
+        if let Some(problem) = place::problem() {
+            // Music does not depend on it either.
+            let _ = writeln!(io::stderr(), "{problem}");
+        }
         library = library.with_copies(&options.library, copies);
         if library.copies_are_missing() {
             // Music does not depend on it.
@@ -752,6 +756,10 @@ async fn execute(
                         .library
                         .copies_are_missing()
                         .then(|| "unavailable".to_owned()),
+                    // Asked anew, as for each copy and each question to the service: the variables
+                    // cannot change while this runs, but the list of users can.
+                    source: (shared.library.has_copies().then(place::problem).flatten())
+                        .map(str::to_owned),
                     ..report(player.as_ref().ok_or("shutting_down")?)
                 }),
                 ..Response::default()
@@ -914,6 +922,7 @@ fn report(player: &Player) -> StatusReport {
         }),
         lan: None,
         source_cache: None,
+        source: None,
     }
 }
 

@@ -12,15 +12,19 @@ use crate::local_player::{
     protocol::{current_user, socket_directory},
     server::Socket,
 };
+use nix::fcntl::OFlag;
 use std::{
     ffi::OsString,
     fs::{File, Permissions},
-    os::unix::fs::{chown, MetadataExt, PermissionsExt},
+    io::ErrorKind,
+    os::unix::fs::{chown, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
-/// Beside the player's own socket, but in a folder that only a service locks.
+/// Beside the player's own socket.
 const FOLDER: &str = "source";
+/// Beside the socket of the service, for it alone: whoever can open a file can also lock it.
+const LOCK: &str = ".lock";
 const SOCKET: &str = "source.sock";
 /// For the player and for all commands that talk to the service.
 const SOCKET_VARIABLE: &str = "CASSIST_SOURCE_SOCKET";
@@ -28,7 +32,7 @@ const USER_VARIABLE: &str = "CASSIST_SOURCE_USER";
 
 const RUNNING: Problem = "A source service is running already.";
 const NO_USER: Problem = "\
-The other user of the source service is not in /etc/passwd, or is root. Check the
+The other user of the source service is not in /etc/passwd, or is root or nobody. Check the
 name after --engine-user, or in CASSIST_SOURCE_USER.";
 const NOT_BOTH: Problem = "\
 CASSIST_SOURCE_SOCKET and CASSIST_SOURCE_USER belong together, and the first is a path
@@ -77,24 +81,27 @@ impl Meeting {
     }
 }
 
-/// Whether what the environment says makes sense. The player asks before it starts, because
-/// later nobody would see why there are no books.
-pub(in crate::local_player) fn check_environment() -> Result<(), &'static str> {
+/// What the player says if the environment makes no sense. Then the service is never asked, and
+/// nobody else is asked in its place.
+pub(in crate::local_player) fn problem() -> Option<&'static str> {
     let named = Meeting::named(
         std::env::var_os(SOCKET_VARIABLE),
         std::env::var_os(USER_VARIABLE),
     );
-    named.map_or(Err("source_user_refused"), |_| Ok(()))
+    named.is_err().then_some("source_user_refused")
 }
 
+/// What the kernel says for every user that it cannot name, for example of a container.
+const ANYBODY: u32 = 65_534;
+
 /// The number of a user, by a name in `/etc/passwd` or by itself. Never root, who can do all
-/// that this is meant to prevent.
+/// that this is meant to prevent, and never the one that stands for many.
 fn user_named(name: &str) -> Option<u32> {
     let number = match name.bytes().all(|byte| byte.is_ascii_digit()) {
         true => name.parse().ok(),
         false => number_in(&std::fs::read_to_string("/etc/passwd").ok()?, name),
     };
-    number.filter(|number| *number != 0)
+    number.filter(|number| ![0, ANYBODY, u32::MAX].contains(number))
 }
 
 fn number_in(table: &str, name: &str) -> Option<u32> {
@@ -104,6 +111,20 @@ fn number_in(table: &str, name: &str) -> Option<u32> {
         is_it.then(|| fields.nth(1)?.parse().ok()).flatten()
     });
     found.next()
+}
+
+/// A file for the lock of one service, which nobody else can open. It stays, and holds nothing.
+pub(super) fn lock_in(folder: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    options.mode(0o600).custom_flags(OFlag::O_NOFOLLOW.bits());
+    let lock = options.open(folder.join(LOCK))?;
+    // One that somebody else had put there would be his.
+    let found = lock.metadata()?;
+    let is_own = found.is_file() && found.mode() & 0o077 == 0;
+    is_own
+        .then_some(lock)
+        .ok_or(ErrorKind::PermissionDenied.into())
 }
 
 /// The one service at its place.
@@ -128,7 +149,7 @@ impl Place {
             }
             _ => {}
         }
-        let lock = File::open(folder).map_err(|_| NO_RUNTIME)?;
+        let lock = lock_in(folder).map_err(|_| NO_RUNTIME)?;
         lock.try_lock().map_err(|_| RUNNING)?;
         Ok(Self {
             socket,
@@ -142,13 +163,15 @@ impl Place {
     pub(super) fn take_for(player: &str, socket: &Path) -> Result<Self, Problem> {
         let user = user_named(player).ok_or(NO_USER)?;
         let folder = socket.parent().filter(|_| socket.is_absolute());
-        let lock = File::open(folder.ok_or(BAD_FOLDER)?).map_err(|_| BAD_FOLDER)?;
-        let found = lock.metadata().map_err(|_| BAD_FOLDER)?;
+        let folder = folder.ok_or(BAD_FOLDER)?;
+        let found = File::open(folder).and_then(|folder| folder.metadata());
+        let found = found.map_err(|_| BAD_FOLDER)?;
         let own = current_user().map_err(|_| INTERNAL)?;
         // Whoever can write there can put a socket of his own in this place.
         if !found.is_dir() || found.uid() != own || found.mode() & 0o022 != 0 {
             return Err(BAD_FOLDER);
         }
+        let lock = lock_in(folder).map_err(|_| BAD_FOLDER)?;
         lock.try_lock().map_err(|_| RUNNING)?;
         Ok(Self {
             socket: socket.to_owned(),
@@ -173,6 +196,11 @@ impl Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_player::{
+        library::Library,
+        source::{service, shelf::ROOT},
+        Scratch,
+    };
 
     #[test]
     fn a_user_is_found_by_the_whole_name() {
@@ -190,7 +218,16 @@ half:x:many:1::/:/bin/sh
         for name in ["cassist", "_cass", "broken", "half", "", "x"] {
             assert_eq!(number(name), None, "{name}");
         }
-        for name in ["0", "root", "", "nobody-has-this-name", "99999999999", "-1"] {
+        for name in [
+            "0",
+            "root",
+            "nobody",
+            "65534",
+            "",
+            "nobody-has-this-name",
+            "4294967295",
+            "-1",
+        ] {
             assert_eq!(user_named(name), None, "{name}");
         }
         assert_eq!(user_named("992"), Some(992));
@@ -211,5 +248,82 @@ half:x:many:1::/:/bin/sh
         ] {
             assert_eq!(named(socket, user), Err(problem));
         }
+    }
+
+    /// Every way from the player to a book, with names that make no sense: nobody is asked, also
+    /// not the service at the usual place, and no copy is opened. The variables belong to a whole
+    /// process, so this runs in one of its own.
+    #[test]
+    fn without_a_good_name_nobody_else_is_asked() {
+        use std::process::Command;
+        for names in [
+            &[
+                (SOCKET_VARIABLE, "/run/x"),
+                (USER_VARIABLE, "nobody-has-this-name"),
+            ][..],
+            &[(SOCKET_VARIABLE, "/run/x"), (USER_VARIABLE, "65534")],
+            &[(SOCKET_VARIABLE, "/run/x"), (USER_VARIABLE, "0")],
+            &[(SOCKET_VARIABLE, "run/x"), (USER_VARIABLE, "7")],
+            &[(SOCKET_VARIABLE, "/run/x")],
+            &[(USER_VARIABLE, "7")],
+        ] {
+            let scratch = Scratch::new();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "--ignored", "--nocapture"]);
+            command.arg("local_player::source::place::tests::with_a_bad_name");
+            command.env("XDG_RUNTIME_DIR", &scratch.0);
+            command.envs(names.iter().copied());
+            let output = command.output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{names:?} {said}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "only within the test before this one"]
+    fn with_a_bad_name() {
+        const BOOK: &str = "0123456789abcdef0123456789abcdef";
+        assert_eq!(problem(), Some("source_user_refused"));
+        // Somebody listens at the usual place.
+        let usual = Meeting::usual().unwrap();
+        std::fs::create_dir(usual.socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&usual.socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(Meeting::service().is_err());
+        // The root, a library, a podcast, and "Already copied" with one of its copies.
+        for path in ["", "/b-1", "/p-1", "/p-1/i-2", "/c-copies"] {
+            assert!(service::browse(&format!("{ROOT}{path}")).is_err(), "{path}");
+        }
+        let copy = format!("/c-copies/x-{BOOK}");
+        for path in ["/b-1/i-2", "/p-1/i-2/e-3", &copy, &format!("{copy}/t-11")] {
+            let path = format!("{ROOT}{path}");
+            for begin in [false, true] {
+                assert!(service::ready(&path, begin).is_err(), "{path}");
+            }
+            let (_open, ended) = tokio::sync::oneshot::channel();
+            let followed = service::follow(&path, ended, |_| ());
+            assert!(matches!(followed, Some(Err(_))), "{path}");
+        }
+        let nobody = listener.accept().unwrap_err();
+        assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
+        // A copy that is there stays, and is not opened.
+        let scratch = Scratch::new();
+        let (music, copies) = (scratch.0.join("music"), scratch.0.join("copies"));
+        for folder in [&music, &copies.join(BOOK)] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("1 one.flac"), "").unwrap();
+        }
+        let library = Library::open(&music).unwrap().with_copies(&music, &copies);
+        assert!(library.select("1 one.flac").is_ok());
+        for path in [
+            format!("/source/{BOOK}"),
+            format!("/source/{BOOK}/1 one.flac"),
+        ] {
+            assert_eq!(library.select(&path).err(), Some("not_found"));
+        }
+        assert!(copies.join(BOOK).join("1 one.flac").exists());
     }
 }
