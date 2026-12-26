@@ -134,7 +134,7 @@ measurable timing guarantee is not a verified synchronised endpoint.
 Apply the [broadcast MVP gates](broadcast-mvp.md) in both directions. AES67,
 RAVENNA and ST 2110-30/-31 need profile-specific RTP, session control and
 PTP timing. AVB/TSN and Milan need Ethernet AVTP, gPTP and admission control,
-not UDP encapsulation. Google Cast, WebRTC, VBAN and JACK each bring their own clock
+not UDP encapsulation. Google Cast, WebRTC, VBAN, JACK and Sendspin each bring their own clock
 or none: measure it, adapt the rate within bounds, and call an output synchronised
 only with evidence of its presentation time. NMOS and OSC carry control, not media,
 and pass the same local authority as every other control route.
