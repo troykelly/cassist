@@ -3,6 +3,7 @@
 //! See `engine/sendspin.md`, which also names the edition of the specification.
 //!
 //! Numbers such as §10.7 are the sections of that edition. **Nothing in the engine uses this
-//! yet:** so far there are only the messages.
+//! yet:** so far there are the messages and the clock of a client.
 
+pub mod clock;
 pub mod wire;

@@ -2,8 +2,9 @@
 
 [Sendspin](https://github.com/Sendspin/spec) is an open protocol of the Open Home Foundation for music in several
 rooms. Cassist is to speak it in both directions, as server and as client
-([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are only its messages, in
-[`engine/src/sendspin/wire`](src/sendspin/wire.rs). Nothing in the engine uses them,** and nothing was tried with another
+([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages, in
+[`engine/src/sendspin/wire`](src/sendspin/wire.rs), and the clock of a client, in
+[`engine/src/sendspin/clock`](src/sendspin/clock.rs). Nothing in the engine uses them,** and nothing was tried with another
 program yet.
 
 **Edition:** the specification at commit `ab78a8fbfb7d55c72010c25ccbffebe814371fed`, 24 December 2026. That is
@@ -28,3 +29,17 @@ program yet.
 
 Not checked here, because it needs what came before: whether a message may come now, whether an activation is allowed,
 whether a format is in the list of the player, and the order of the parts of a picture.
+
+## The clock of a client
+
+A client asks its server for the time and works out the difference of the two clocks and their speeds, with the time
+filter that the specification prescribes (its section 9.1), on `RawTime`.
+
+- **Questions come in bursts of 8,** each after the answer to the one before. Only the quickest answer of a complete
+  burst counts. The first five bursts begin one second apart, and later ones 9 seconds; 10 are allowed.
+- **An answer that takes longer than 2 seconds** ends its burst without a result. A burst also ends before the next one
+  would be late.
+- **It cannot see a way that is always slower in one direction.** Such an error stays, at most half of the way there and
+  back.
+- **Tests:** the numbers of an independent implementation, aiosendspin 14.0.1, for the same measurements; made-up networks
+  with a clock that is 60 millionths off; and numbers that no clock has. That says nothing about a real network.
