@@ -2350,7 +2350,13 @@ fn a_device_can_be_removed_when_every_place_is_taken() {
             let removal = lan.remove_device(first.id, "ab12").await;
             assert_eq!(removal, Ok(AccessRemoval::NotSaved));
             assert_eq!(asked(&home, &token).await, 401);
-            assert!(devices().iter().any(|d| d.id == first.id && d.removed));
+            // The oldest one, so it stays the last: the list is in one order, newest first.
+            let shown = devices();
+            assert_eq!(shown.len(), MAX_PAIRINGS);
+            assert!(shown.last().is_some_and(|d| d.id == first.id && d.removed));
+            assert!(shown[..MAX_PAIRINGS - 1]
+                .iter()
+                .all(|device| !device.removed));
             fs::remove_dir(&obstacle).unwrap();
             for expected in [AccessRemoval::Saved, AccessRemoval::Gone] {
                 let removal = lan.remove_device(first.id, "ab12").await;

@@ -1365,9 +1365,15 @@ impl Lan {
         };
         let lists = self.with_service(|running| running.service.all_controllers().map_err(refusal));
         let (removed, paired) = lists.map_err(AccessTrouble::from)?;
-        let removed = removed.iter().map(|entry| device(entry, true));
-        Ok(removed
-            .chain(paired.iter().map(|entry| device(entry, false)))
+        let removed = removed.iter().map(|entry| (entry, true));
+        let mut all: Vec<_> = removed
+            .chain(paired.iter().map(|entry| (entry, false)))
+            .collect();
+        // Each list is sorted already, but both together are not.
+        all.sort_by_key(|(entry, _)| std::cmp::Reverse(entry.number));
+        Ok(all
+            .iter()
+            .map(|(entry, gone)| device(entry, *gone))
             .collect())
     }
 
