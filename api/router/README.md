@@ -345,9 +345,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     for each member, and the other way round; for live sound, a bus and an announcement, `stop` in
     one member then ends the route to the group, so all its rooms are silent, with the warning
     `whole_group`, and a client says so. If they are not known, and such a group plays now, but is
-    not itself the `output`: the warning `may_still_play`. An answer has one warning;
-    `may_still_play` goes before the others, then `still_silent_after_crash`, then `not_guarded_yet`
-    or `not_saved_yet`, and `age_missing` comes last.
+    not itself the `output`: the warning `may_still_play`. There is one warning in an answer of
+    `transport`, and one in each result of `apply`. If there could be more, the first of these
+    counts: `may_still_play`, `whole_group`, `still_silent_after_crash`, `members_unknown`,
+    `live_goes_on`, `not_guarded_yet`, `not_saved_yet`, `age_missing`.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
@@ -481,15 +482,16 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     its outputs. More presses of a button meanwhile are added up and go as one step after the
     answer, with the `ageMs` of the last press; of a slider only the newest position goes. As long
     as the finger is on it, that is a wish of now, without `requestId` and `ageMs`; the last
-    position after the finger has left has both, with the time since then: 0 if it did not have to
-    wait. Turning down, mute, `pause` and `stop` never wait. An absolute value waits for no answer
-    to a step up either; only in a page one that raises waits as said under `requestId` for what
-    makes sound. All of these drop the steps up that still wait. After `stale`, or without an answer
-    in time, those are dropped too, and the client begins again from `current` or `state`: the
-    person sees the volume of now and presses again. **The same holds if the answer to a step down
-    says that the loudest of these outputs is quieter than was asked, by more than 2:** then
-    somebody else has turned it down. A finger that is still on the slider goes on from the volume
-    of now, by the way that it moves from there; its place on the slider does not count any more.
+    position after the finger has left has both, with the time since then, which is next to nothing
+    if it did not have to wait. Turning down, mute, `pause` and `stop` never wait. An absolute value
+    waits for no answer to a step up either; only in a page one that raises waits as said under
+    `requestId` for what makes sound. All of these drop the steps up that still wait. After `stale`,
+    or without an answer in time, those are dropped too, and the client begins again from `current`
+    or `state`: the person sees the volume of now and presses again. **The same holds if the answer
+    to a step down says that the loudest of these outputs is quieter than was asked, by more than
+    2:** then somebody else has turned it down. A finger that is still on the slider goes on from
+    the volume of now, by the way that it moves from there; its place on the slider does not count
+    any more.
   - **A client that gets only an absolute value,** such as an automation or a slider of Home
     Assistant, sends it as it is, without `from`, `expect` and `onlyDown`: a new wish. Said openly:
     it can make a room louder that somebody has just turned down. The same is the way for a group so
@@ -630,15 +632,15 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     same paired client and on the same way: never first at home and then through the cloud. Music
     that begins minutes later would surprise people. **No answer after 2 seconds: it asks,** and
     after `still_working` again, a second later.
-  - **`ageMs`, the time since the wish, goes with every `requestId`:** 0 at the first try, and the
-    time that has passed with every repeat, every `ask`, and a wish that did not leave at once,
-    because it waited for a connection or behind another request. Only a `check` has none, also
-    where it has a `requestId`, and nothing of this holds for it. **If it is missing, only what
-    makes it quieter is done,** by the last row of the table, with the warning `age_missing`, in
-    `apply` at the first result; anything else is `invalid_request` with `field: "ageMs"`, nothing
-    is done and the id is not kept, so the same request may come again with it. An `ask` without it
-    is always `invalid_request`. The warning is for whoever writes the program: a client shows it to
-    nobody.
+  - **`ageMs`, the time since the wish, goes with every `requestId`:** at the first try what the
+    client itself needed, mostly 0 to a few, and the time that has passed with every repeat, every
+    `ask`, and a wish that did not leave at once, because it waited for a connection or behind
+    another request. Only a `check` has none, also where it has a `requestId`, and nothing of this
+    holds for it. **If it is missing, only what makes it quieter is done,** by the last row of the
+    table, with the warning `age_missing`, in `apply` at the first result; anything else is
+    `invalid_request` with `field: "ageMs"`, nothing is done and the id is not kept, so the same
+    request may come again with it. An `ask` without it is always `invalid_request`. The warning is
+    for whoever writes the program: a client shows it to nobody.
   - The engine looks for the id first: if it knows it, that answer counts, also without `ageMs`. If
     it does not know it, and something newer was wished for the same thing, nothing is done:
     `newer_command`. **A client always says so to the person,** for example: "Not played: somebody
@@ -658,9 +660,12 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       One without `ageMs` counts as 0 old. **If two times are the same, the one from the last row
       counts as the newer one,** except over one WebSocket, where the later one in the order of
       arrival is newer. **In the first row, a wish of another client from up to 5 seconds before
-      counts too,** because it may have been on its way: in doubt it is silent. **A command with
-      `ageMs` 0 and without a delay is a wish of now: nothing that came before it over another
-      connection or stream is newer,** so a Play right after somebody's Stop plays.
+      counts too,** because it may have been on its way: in doubt it is silent. **A command with an
+      `ageMs` of less than 100 and without a delay is a wish of now: nothing that came before it
+      over another connection or stream is newer,** so a Play right after somebody's Stop plays.
+      **That allowance is the engine's alone: a client always sends the real age, also 1 or 40, and
+      never rounds it to 0.** Otherwise the older of two wishes can look newer than the other one
+      within its own connection, and the wish that counts is refused.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
     - Greater and smaller: than the present value when it arrives, for a group, than the volume of
@@ -741,27 +746,27 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
   arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
   volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut,
-  what was not saved yet can be lost. After a power cut live sound can then come back by itself, as
-  loud as before; after a crash it stays silent (section 5), and is as loud as before for whoever
-  turns it on. A `mute: false` from before a `stop` begins nothing: in a stopped room it changes
-  only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop` is
-  carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that is
-  saved; after that it is a success with the warning `not_saved_yet`. **If the engine could not note
-  in memory either that something is not saved,** section 5 cannot help after a crash, and the word
-  is `not_guarded_yet` in place of `not_saved_yet`. **An `apply` waits in the same way** if it makes
-  live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller
-  `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for the whole list:
-  done, but not on the disk yet. After a crash or a power cut the change itself can be lost. After a
-  crash live sound stays silent all the same (section 5), unless the note in memory failed too;
-  whoever then turns it on hears it as it was before the change. If something in the list is
-  `not_on_disk`, `saved` says that. **If the note in memory failed, an `apply` has the warning
-  `not_guarded_yet` too, whatever `saved` says:** at the first result that made live sound quieter
-  and has no warning that goes before it. If each of them has one, it is missing: a known gap.
-  `not_saved_yet` never comes in an `apply`; `saved` says that. **`still_saving`, `not_saved_yet`
-  and `not_guarded_yet` speak of the moment of the answer.** No news says that it is saved now, and
-  a client does not ask for it: it shows the sentence only together with its message about this
-  change, and both go together. If saving does not work at all, `settingsKept` comes, and that is
-  news.
+  what was not saved yet can be lost. After a power cut live sound can then come back by itself, at
+  the level that was last saved. After a crash too, if the note in memory failed; otherwise it stays
+  silent (section 5) until somebody turns it on, and then has that level. A `mute: false` from
+  before a `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply`
+  does the same when the list takes effect. **A `stop` is carried out at once, also if the disk is
+  slow.** Its answer waits at most 2 seconds until that is saved; after that it is a success with
+  the warning `not_saved_yet`. **If the engine could not note in memory either that something is not
+  saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
+  `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
+  `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
+  time, it has `saved: "still_saving"` for the whole list: done, but not on the disk yet. After a
+  crash or a power cut the change itself can be lost. After a crash live sound stays silent all the
+  same (section 5), unless the note in memory failed too; whoever then turns it on hears it as it
+  was last saved. If something in the list is `not_on_disk`, `saved` says that. **If the note in
+  memory failed, an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:** at the
+  first result that made live sound quieter and has no warning that goes before it. If each of them
+  has one, it is missing: a known gap. `not_saved_yet` never comes in an `apply`; `saved` says that.
+  **`still_saving`, `not_saved_yet` and `not_guarded_yet` speak of the moment of the answer.** No
+  news says that it is saved now, and a client does not ask for it: it shows the sentence only
+  together with its message about this change, and both go together. If saving does not work at all,
+  `settingsKept` comes, and that is news.
 
 ## 4. The aim for outputs
 
