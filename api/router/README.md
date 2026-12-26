@@ -1505,8 +1505,12 @@ here.
   back changes nothing, and what the engine picks can still follow a new name or a new description.
   A client shows a missing key as "Automatic" or with its default, and below it what is in force; it
   sends only what the person changed.
-- **Any older `revision` is refused** with `stale` and the whole line in `current`. A client shows
-  it, keeps what the person has typed, and asks. It never sends the change again by itself.
+- **Any older `revision` is refused** with `stale` and the whole line in `current`. A client keeps
+  what the person has typed, marks what somebody else changed ("Changed meanwhile: name"), and one
+  press saves the rest, never by itself. It then sends only the fields that this person changed,
+  with the `revision` from `current`; otherwise it would undo the other change. If both changed the
+  same field, it shows the other value beside it before the press. A secret that the person had
+  typed goes along again.
 - **Switched off** (`enabled: false`): its sockets are closed; settings, name and routes stay. In
   `state` it is `available: false`, or for an input `waiting`, with `switched_off`. **That is no
   fault,** and no client says "Check power and Wi-Fi". Switched on again, it goes on as after a
