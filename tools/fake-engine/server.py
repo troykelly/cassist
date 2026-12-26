@@ -426,11 +426,11 @@ class Handler(BaseHTTPRequestHandler):
         """A code works once. The page never sees the session: scripts cannot read this cookie."""
         with self.engine.lock:
             now, server = time.monotonic(), self.server
-            if self.too_many('codes', CODE_TRIES):
-                return self.error('rate_limited')
             typed = ''.join(body['code'].split()).upper().replace('-', '')
             session, until = server.repeats.get((typed, body['retryNonce']), (None, 0))
             if session not in server.sessions or now > until:
+                if self.too_many('codes', CODE_TRIES):  # Only now: whose answer was lost gets it also without a try left.
+                    return self.error('rate_limited')
                 code, end = server.code or ('', 0)
                 if now > end or not secrets.compare_digest(typed.encode(errors='replace'), code.encode()):
                     return self.error('code_not_valid')

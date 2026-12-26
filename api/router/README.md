@@ -478,7 +478,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - The engine keeps at least 256 answers for each client. If there are more, it drops the oldest
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
     `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
-    `stop` is taken even then.
+    `stop` is taken even then. **A `stop` whose id the engine can no longer judge, because old ids
+    had to go, is carried out** and never gets `outcome_unknown`: in doubt it is silent, and a
+    repeated old one can stop once more. This is only for `stop`, never with another
+    `engineInstance`, and `ask` does nothing here either.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
@@ -494,7 +497,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   heard can follow later. For this the engine compares, within one connection or one stream of a
   browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
   wishes decide. **What makes it quieter is still always done,** also a `stop` that was sent before
-  a `play` and overtaken by it: in doubt it is silent. A `stop` in an `apply` does the same when the
+  a `play` and overtaken by it: in doubt it is silent. A `mute: false` from before a `stop` begins
+  nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the same when the
   list takes effect.
 
 ## 4. The aim for outputs
@@ -690,14 +694,16 @@ the others:
    the tries of the owner's known devices. Of these, one address has at most 4 a second. Tests hold
    both. **Said openly: somebody at home with many addresses can keep out a new device while he
    guesses, and after a restart also a known one.** A browser on the computer Cassist runs on has
-   its own tries. One more gets `rate_limited`, also with the right code; the engine does not look
-   at the code, and the page tries again by itself. **Every 429 means that the code was not used;**
-   after a 503 it may have been, and the same code and nonce find out. The rights
-   belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner asks
-   for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if the
-   engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
-   `--after-restore` does the same, only while nobody has `setup`. Wrong, used and ended get the
-   same answer. It is never in an address, a log or an error.
+   its own tries. One more gets `rate_limited`, also with the right code: the engine does not check
+   whether it is right, and the page tries again by itself. **The same code and nonce are looked for
+   before the tries are counted:** a browser whose answer was lost gets it within the 60 seconds of
+   point 3, also if no try is left. **So a 429 says only that this try did nothing;** an earlier one
+   with the same nonce may have worked. After a 429 or a 503 a page keeps code and nonce, and asks
+   again with both. The rights belong to the code: `control`, or `view` with `--view-only`, or
+   `setup` only if the owner asks for it with `--setup`. The very first set-up uses `--first-setup`:
+   also `setup`, but only if the engine has never had a pairing, otherwise `not_first_setup` and no
+   code. After a restore, `--after-restore` does the same, only while nobody has `setup`. Wrong,
+   used and ended get the same answer. It is never in an address, a log or an error.
 3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
    session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
    nothing; for that time the engine keeps the value in memory, and never gives it out again once
@@ -1038,15 +1044,17 @@ keeps others out, and is checked before anything is read from the cookie or coun
   apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
   without both. **A `stop` that names no stream ends every stream of this browser, before it is
   carried out,** with `resync_required`: so an older `play` that is still under way there counts as
-  too old, and starts nothing after it. Each tab then begins its stream anew. **A page sends a
-  `requestId` with every `apply`, `transport` and `output`,** because a browser may send a `POST` a
-  second time by itself if a kept connection breaks. Only the steps of a slider go without: they are
-  always absolute values, never "5 more", so a repeated one does no harm. **The limits are those of
-  WebSocket, counted for each paired browser, all its tabs together:** 4 open requests and one more
-  place for a `stop`, 16 `browse` and 24 requests in any second; a `stop` is free of the last. More
-  gets `rate_limited`. The engine works on one for at most 5 seconds, then it answers
-  `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most one
-  step on its way. A connection for requests rests at least 60 seconds before the engine closes it.
+  too old, and starts nothing after it. The same for an `apply` with such a `stop`. Only a Stop that
+  the engine sees for the first time does this, never a repeated one or one with `ask`. Each tab
+  then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport` and
+  `output`,** because a browser may send a `POST` a second time by itself if a kept connection
+  breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
+  a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
+  all its tabs together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24
+  requests in any second; a `stop` is free of the last. More gets `rate_limited`. The engine works
+  on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says
+  that nothing came. A slider has at most one step on its way. A connection for requests rests at
+  least 60 seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
