@@ -472,7 +472,13 @@ class Router(unittest.TestCase):
     def test_an_agent_turns_on_nothing_that_nobody_asked_for(self):
         """It reads the description of the change, so it must stand there and not only in the text."""
         route, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'route']
-        self.assertIn('only if the person asked for this sound', route['description'])
+        fade, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'crossfade']
+        for one in (route, fade):
+            self.assertIn('only if the person asked for this sound', one['description'])
+        # Some clients shorten a schema or load it late, so it stands at the operations too.
+        self.assertIn('turn it on only if the person asked for that sound in this conversation. Never do it to repair the silence.', DOC['operations']['apply']['description'])
+        self.assertIn('ask the person whether they want this sound', DOC['operations']['state']['description'])
+        self.assertTrue(DOC['operations']['apply']['agents'] and DOC['operations']['state']['agents'])
         text = ' '.join((ROOT / 'README.md').read_text().split())
         self.assertIn('**No client sends a `route` by itself,** neither after a reconnect nor after a new `engineInstance`', text)
         rule = text[text.index('Only a new command that sends exactly this line there ends it'):text.index('and no further restart')]
