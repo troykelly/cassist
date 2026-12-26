@@ -100,11 +100,20 @@ fn card_of(address: IpAddr) -> Result<Network, Refused> {
     }
     let card = network_of(address).ok_or(Refused::CardUnknown)?;
     let v4 = std::fs::read_to_string("/proc/net/fib_trie").map_err(|_| Refused::CardUnknown)?;
-    // Not there if the computer has no IPv6.
-    let v6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    let v6 = v6_table(std::fs::read_to_string("/proc/net/if_inet6"))?;
     let same_card = |other| on_one_card(address, InterfaceIndexOrAddress::Address(other));
     only_address(address, &card.name, &v4, &v6, same_card)?;
     Ok(card)
+}
+
+/// The table is not there if the computer has no IPv6. If it cannot be read for another
+/// reason, nobody knows which addresses the card has.
+fn v6_table(read: io::Result<String>) -> Result<String, Refused> {
+    match read {
+        Ok(table) => Ok(table),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err(Refused::CardUnknown),
+    }
 }
 
 /// Whether `address` is the only one on its card. `same_card` says whether another address
@@ -188,6 +197,22 @@ mod tests {
         assert_eq!(ask(&two, lo, broken), Err(Refused::CardUnknown));
         assert_eq!(ask(&["10.0.0.1"], lo, never), Err(Refused::CardUnknown));
         assert_eq!(ask(&[], "", never), Err(Refused::CardUnknown));
+    }
+
+    /// Only a missing table says that there is no IPv6. Any other failure says nothing.
+    #[test]
+    fn an_ipv6_table_that_cannot_be_read_is_no_proof() {
+        let failed = |kind: io::ErrorKind| v6_table(Err(kind.into()));
+        assert_eq!(v6_table(Ok("lines".into())), Ok("lines".into()));
+        assert_eq!(failed(io::ErrorKind::NotFound), Ok(String::new()));
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::Other,
+        ] {
+            assert_eq!(failed(kind), Err(Refused::CardUnknown), "{kind}");
+        }
     }
 
     #[test]

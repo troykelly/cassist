@@ -672,6 +672,11 @@ impl Core {
     }
 
     pub fn release(&mut self, id: u64) {
+        let was_connected = |need: &Need| need.id == id && need.address.is_some();
+        if self.needs.iter().any(was_connected) {
+            // The list can show another server or address first now.
+            self.settle_at = Some(0);
+        }
         self.needs.retain(|n| n.id != id);
         self.cache.release(id);
     }
