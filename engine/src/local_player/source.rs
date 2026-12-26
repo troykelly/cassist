@@ -22,6 +22,8 @@ use tokio::signal::unix::{signal, SignalKind};
 mod account;
 pub(super) mod cache;
 mod fetch;
+pub(super) mod place;
+mod removal;
 pub(super) mod service;
 pub(super) mod shelf;
 
@@ -168,7 +170,13 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Cow<'st
         "add" => &["--account", "--url", "--address", "--ca", PLAIN_HTTP],
         "list" | "episodes" => &["--account"],
         "fetch" => &["--account", "--into"],
-        "serve" => &["--account", "--cache", "--limit"],
+        "serve" => &[
+            "--account",
+            "--cache",
+            "--limit",
+            "--socket",
+            "--engine-user",
+        ],
         "play" => &[FROM_START],
         "check" => &[],
         _ => return Err(USAGE.into()),
@@ -197,8 +205,14 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
             let limit = limit.map_or(Some(DEFAULT_LIMIT), |limit| limit.parse().ok());
             let limit = limit.filter(|limit| (1..=MAX_LIMIT).contains(limit));
             let folder = args.path("--cache").ok_or(USAGE)?;
-            let cache = cache::Cache::open(&folder, limit.ok_or(USAGE)? << 30)?;
-            service = Some((cache, service::Place::take()?));
+            let limit = limit.ok_or(USAGE)? << 30;
+            // First of all, for whom this is.
+            let place = match (args.path("--socket"), args.options.get("--engine-user")) {
+                (None, None) => place::Place::take()?,
+                (Some(socket), Some(user)) => place::Place::take_for(user, &socket)?,
+                _ => return Err(USAGE),
+            };
+            service = Some((cache::Cache::open(&folder, limit)?, place));
             // Read once, before a player with network control starts.
             Account::open(file)?
         }

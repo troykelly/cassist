@@ -4,7 +4,10 @@
 use super::{
     audio::{Folder, Format, Origin, Track, MAX_POSITION_MS},
     remote::title_of_track,
-    source::cache::{self, LABEL},
+    source::{
+        cache::{self, LABEL},
+        place,
+    },
 };
 use nix::{
     errno::Errno,
@@ -49,6 +52,10 @@ struct Copies {
 
 impl Copies {
     fn open(&self) -> Option<File> {
+        // Then nobody knows whose files these are. They stay where they are.
+        if place::problem().is_some() {
+            return None;
+        }
         let folder = self.folder.canonicalize().ok();
         let apart = folder
             .zip(self.root.as_ref())
@@ -531,6 +538,9 @@ mod tests {
         let removes = || File::open(copies.join("book")).unwrap();
         let playing = library.select("/source/book");
         assert!(removes().try_lock().is_err());
+        // Also a service of another version sees it: this kind and place never change.
+        let only = nix::fcntl::FlockArg::LockExclusiveNonblock;
+        assert!(nix::fcntl::Flock::lock(removes(), only).is_err());
         drop(playing);
         let removing = removes();
         removing.try_lock().unwrap();
