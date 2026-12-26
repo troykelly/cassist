@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The fake engine keeps the rules of api/router/README.md, over WebSocket and HTTP."""
 import base64
+import copy
 import http.client
 import json
 import os
@@ -1994,6 +1995,18 @@ class Wire(unittest.TestCase):
         for other in ({'lists': ['outputs']}, {'engineInstance': 'engine-1'}):  # Then everything comes, never a part.
             again.request('watch', {'at': view.at, 'engineInstance': self.server.engine.instance, **other})
             self.assertNotIn('resumed', again.until(lambda one: one['type'] == 'result')['body'])
+
+    def test_somebody_else_by_a_switch(self):
+        self.begin()
+        engine = self.server.engine
+        self.http('POST', '/fake/meanwhile', {'changes': [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}]})
+        seen = {'out-kitchen': engine.data['outputs']['out-kitchen']['revision']}
+        good, answer = call(engine, 'apply', {'changes': [play()], 'expect': seen})
+        self.assertEqual((good, answer['code']), (False, 'stale'))
+        self.assertTrue(call(engine, 'apply', {'changes': [play(ifBusy='replace')]})[0], 'only once')
+        before = copy.deepcopy(engine.meanwhile)
+        self.http('POST', '/fake/meanwhile', {'changes': [{'kind': 'nonsense'}]})
+        self.assertEqual(engine.meanwhile, before)
 
     def test_a_client_learns_what_it_may_do(self):
         self.begin()
