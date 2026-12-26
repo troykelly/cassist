@@ -693,12 +693,14 @@ longer *lead*). The design:
   route as muted by somebody. It says: "Cassist ended unexpectedly, and turning something off may
   not have been saved. So this is silent until you turn it on.", with one button that sends an
   ordinary `route` for this pair.
-  - **Only a new `route` for exactly this pair ends it, for this route alone,** whoever sends it: a
-    person or an automation. It must have been wished after this start of the engine, and one with
-    `mute: true` does not count. Nothing else ends it: no `setRoute`, also not with `mute: false`,
-    no `setRoutes`, no volume, no command for another line or room, and no further restart. After
-    it, a route that somebody had muted is still muted, and a client says so. If the line goes into
-    a bus, the pair is line and bus, and it comes back in every room of that bus.
+  - **Only a new command that sends exactly this line there ends it,** whoever sends it, a person or
+    an automation: a `route` for this pair, a `route` of the line to a group with this room, for
+    each room of the group, or a `crossfade` with the line as `in`, at its `to`. It must have been
+    wished after this start of the engine, and a `route` with `mute: true` does not count. Nothing
+    else ends it: no `setRoute`, also not with `mute: false`, no `setRoutes`, no `setGroup`, no
+    volume, no command for another line or room, and no further restart. After it, a route that
+    somebody had muted is still muted, and a client says so. If the line goes into a bus, the pair
+    is line and bus, and it comes back in every room of that bus.
   - **No client sends a `route` by itself,** neither after a reconnect nor after a new
     `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
     wish of a person. An AI agent sends it only if the person asked for that sound in the

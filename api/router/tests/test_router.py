@@ -475,6 +475,9 @@ class Router(unittest.TestCase):
         self.assertIn('only if the person asked for this sound', route['description'])
         text = ' '.join((ROOT / 'README.md').read_text().split())
         self.assertIn('**No client sends a `route` by itself,** neither after a reconnect nor after a new `engineInstance`', text)
+        rule = text[text.index('Only a new command that sends exactly this line there ends it'):text.index('and no further restart')]
+        for word in ('a `route` for this pair', 'to a group with this room', 'a `crossfade` with the line as `in`', 'no `setRoute`', 'no `setRoutes`', 'no `setGroup`'):
+            self.assertIn(word, rule)
         silent = [route for case in EXAMPLES['state']['answer']['valid'] for route in case['body'].get('routes', []) if route.get('reason') == 'silent_after_crash']
         self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)])
 
