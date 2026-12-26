@@ -120,7 +120,7 @@ public final class FollowTest {
     /** api/app-wire/follow-address.examples.json, shared with all clients. */
     @Test public void everySharedExample() throws Exception {
         var examples = WatchJson.list(WatchJson.parse(new String(Files.readAllBytes(Paths.get("../../api/app-wire/follow-address.examples.json")), StandardCharsets.UTF_8)).get("examples"), 50);
-        assertEquals(4, examples.size());
+        assertEquals(5, examples.size());
         for (Object each : examples) for (int seed = 0; seed < 20; seed++) {
             var example = WatchJson.obj(each);
             String name = (String) example.get("name");
@@ -133,6 +133,8 @@ public final class FollowTest {
             for (Object any : WatchJson.list(example.get("network"), 10)) {
                 var one = WatchJson.obj(any);
                 var place = origin(one.get("address"));
+                // PlayerLinkTest proves with real certificates that their dates do not count. Here it only must be a word that is known.
+                assertTrue(name, one.get("certificateDates") == null || List.of("ended", "future").contains(one.get("certificateDates")));
                 if (Boolean.TRUE.equals(one.get("announced"))) announce.put(place.host(), offer("provisioned".equals(one.get("key")) ? ID : OTHER, place.host()));
                 Object answers = one.get("answers");
                 boolean always = Boolean.TRUE.equals(one.get("always"));

@@ -15,9 +15,6 @@ MOST_CONNECTIONS = 8
 MOST_AT_ONCE = 4
 NO_ANSWER = "this Cassist did not answer"
 NOT_ALLOWED = "Cassist could not be reached at an address that this device may try"
-CLOCK = (
-    "the date and time of this device or of the computer with Cassist may be wrong"
-)
 OTHER = "this code belongs to another Cassist"
 
 
@@ -55,6 +52,12 @@ class FoundAddress(unittest.TestCase):
             with self.subTest(example["name"]):
                 self.check(example)
 
+    def test_dates_alone_change_nothing(self):
+        examples = json.loads(FILE.read_text())["examples"]
+        wrong = [s for e in examples for s in e["network"] if s.get("datesFit") is False]
+        # The right key and address, another key, and another address.
+        self.assertEqual(len(wrong), 3)
+
     def test_lists(self):
         data = json.loads(FILE.read_text())
         for example in data["lists"]:
@@ -79,12 +82,12 @@ class FoundAddress(unittest.TestCase):
         (key,) = {told["id"] for told in example["announcements"]}
         tried = candidates(example)
         servers = {server["address"]: server for server in example["network"]}
-        fits = [
+        # `datesFit` never counts.
+        good = [
             at
             for at, address in tried.items()
             if at in servers and key_fits(servers[at], address, key)
         ]
-        good = [at for at in fits if servers[at].get("datesFit", True)]
         # With more than one, the first to answer counts, and an example cannot tell which.
         self.assertLessEqual(len(good), 1)
         wanted = {
@@ -96,8 +99,7 @@ class FoundAddress(unittest.TestCase):
             wanted["link"] = key in example.get("pairedKeys", [])
             wanted["warning"] = not wanted["link"]
         else:
-            silent = NO_ANSWER if tried else NOT_ALLOWED
-            wanted["says"] = CLOCK if fits else silent
+            wanted["says"] = NO_ANSWER if tried else NOT_ALLOWED
         if handoff := example.get("handoff"):
             same = handoff["key"] == key
             to = handoff["origin"].removeprefix("https://") if same else None
