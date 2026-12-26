@@ -1074,7 +1074,7 @@ the others:
      12. A client with a token gets the form of the [v1
      API](../v1/README.md#errors-limits-and-cost), without `error`. **`session` never deletes a
      cookie, also not with `paired: false`,** and a page sends `leave` only after a tap. A pairing
-     can come back: a removal that was never saved is undone when the engine restarts. So a page
+     can come back: a removal that was never saved may be undone when the engine restarts. So a page
      that is not paired asks `session` again when it is opened or seen, at most once a minute. The
      page calls it when it is loaded, once a day while it stays open and has a stream, right after
      `arrive`, and after a `not_paired` or a stream that ended without a reason. So a page that
@@ -1520,8 +1520,10 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   one. A client says "Ends in about 71 days if it is not used." It computes no date from it, and for
   a device that is used it stays near 90.
 - `pairedAt` and `lastUsed` are dates only to show, as far as known: they are wrong if the clock of
-  that computer was wrong then, and null if it was never set, or for `lastUsed` if the device has
-  not been used yet. Nothing is decided by them.
+  that computer was wrong then, and null if it was not set. `lastUsed` is the last use for which the
+  engine trusted the clock, so it can be older than the real one, and null or left out also for a
+  device that was used. A client never says by it that a device is not used. Nothing is decided by
+  them.
 - `claims` is what the device said it is when it paired: `app`, `home_assistant`, `browser`,
   `agent`, `script`, `other`. A display says "says it is ...". `POST /v1/pairing` takes `claims` and
   a `name` of at most 128 bytes, both optional. **Everybody with `view` sees that name,** in the
