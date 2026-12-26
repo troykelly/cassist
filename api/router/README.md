@@ -443,7 +443,32 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   this output, or the group and each of its outputs, every bus that leads to one of them, also an
   empty one, and the inputs that were shown there. So nobody makes a sound louder that he has not
   seen. It is compared only if the step would make a room louder. `setVolume` in `apply` has
-  `onlyDown` too. Outside `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
+  `onlyDown` and `from` too. Outside `correctionRange` it is `invalid_request`; if that is null,
+  `unsupported`.
+- **A step up never jumps.** A volume changes no `revision`, so `expect` does not notice that
+  somebody has turned a room down meanwhile. So a step up also has `from: {OUTPUT: PERCENT}`, one
+  value for each output, also for a single one; for a group every output of it whose volume is
+  known, never the number of the group.
+  - **The value is what Cassist last told this client for that output,** by the answer to its own
+    step or by news, whichever is newer, never the number that it asked for. News counts only once
+    the client shows it to the person: while a finger holds a slider, which then does not follow the
+    news, it stays the value at finger down, or what the answer to the own last step said.
+  - If one of them is quieter now by more than 2, nothing is set: `stale`, `id` names the output,
+    and `current` has its `volume` too. A louder room is no reason. The 2 is for rounding; a
+    measurement may change it. One that is missing, although its volume is known: `invalid_request`.
+  - `volumes: {OUTPUT: PERCENT}` in the answer names what each output was set to, for all of them
+    whose volume is known, also in a repeated answer. A device with a volume of its own can report
+    something else later; then that counts. Until it has reported, the engine compares `from` with
+    what was set, and a client shows that and does not jump back. A device that could not be reached
+    is not named.
+  - **A client has at most one step up under way for each output,** and a group counts for all of
+    its outputs. More presses meanwhile are added up and go as one step after the answer. Turning
+    down, an absolute value, mute, `pause` and `stop` never wait, and they drop the steps up that
+    still wait. After `stale`, or without an answer in time, those are dropped too, and the client
+    begins again from `current` or `state`: the person sees the volume of now and presses again.
+  - **A client that gets only an absolute value,** such as an automation or a slider of Home
+    Assistant, sends it as it is, without `from`, `expect` and `onlyDown`: a new wish. Said openly:
+    it can make a room louder that somebody has just turned down.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
   turning down and up again. Each output has one remembered value, for all its groups and without
