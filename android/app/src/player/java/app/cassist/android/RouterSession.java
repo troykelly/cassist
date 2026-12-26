@@ -54,7 +54,7 @@ final class RouterSession {
     private final RouterReader reader = new RouterReader();
     private final List<Wish> wishes = new ArrayList<>();
     private Access access = Access.CONNECTING;
-    private String right;
+    private String right, noAccess;
     private boolean started, watched;
     /** The person was told why, and it tries on by itself all the same. */
     private boolean goesOn;
@@ -107,6 +107,8 @@ final class RouterSession {
     Access access() { return access; }
     /** What this phone may do: view, control or setup; null while nobody has said it. */
     String right() { return right; }
+    /** The engine answers and knows this phone, but it has no access for now: the word for the reason. Else null. */
+    String noAccess() { return noAccess; }
     /** The lists. With any other access than LIVE they are what was seen last. */
     RouterReader seen() { return reader; }
 
@@ -257,6 +259,7 @@ final class RouterSession {
 
     private void live(Map<String, Object> answer) {
         access = Access.LIVE;
+        noAccess = null;
         goesOn = false;
         if (refusedSince != 0) observer.refused(refusedSince = 0);
         right = answer.get("right") instanceof String text ? text : null;
@@ -272,6 +275,7 @@ final class RouterSession {
     }
 
     private void failed(Throwable error) {
+        noAccess = error instanceof Player.NotConnected said ? said.noAccess : null;
         boolean other = !(error instanceof Player.NotConnected known) || known.refusal != Player.Refusal.UNAUTHORIZED;
         if (refused() && !goesOn && other) { // Nothing but success changes what the person was told.
             if (error instanceof Player.NotConnected busy) askedToWait(busy.retryAfterMs);
@@ -280,7 +284,7 @@ final class RouterSession {
         }
         if (error instanceof Player.NotConnected refused) switch (refused.refusal) {
             case UNAUTHORIZED:
-                if (refusedSince == 0) observer.refused(refusedSince = Math.max(1, around.wallMillis().getAsLong() / 1000));
+                if (afterRefusal && refusedSince == 0) observer.refused(refusedSince = Math.max(1, around.wallMillis().getAsLong() / 1000));
                 end(Access.UNKNOWN_PHONE, refused.goesOn);
                 if (!goesOn && afterRefusal) tryAfterAnHour();
                 return;

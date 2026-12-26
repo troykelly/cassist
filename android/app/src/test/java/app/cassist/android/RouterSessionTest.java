@@ -103,7 +103,12 @@ public final class RouterSessionTest {
 
     @Test public void untilTheEngineIsProvenARefusedPhoneTriesNothing() {
         off();
-        refused();
+        live();
+        link.lose(false);
+        advance(2000);
+        refuse(Refusal.UNAUTHORIZED, 0);
+        assertEquals(Access.UNKNOWN_PHONE, session.access());
+        assertFalse("nothing is stored for a time that has not come", told.contains("refused"));
         int before = openings.size();
         advance(DAY);
         session.stop();
@@ -217,7 +222,7 @@ public final class RouterSessionTest {
 
     @Test public void aPairingThatNeverWorkedDoesNotLookOn() {
         session(false);
-        openings.get(0).completeExceptionally(new NotConnected(Refusal.UNAUTHORIZED, 0, true));
+        openings.get(0).completeExceptionally(new NotConnected(Refusal.UNAUTHORIZED, 0, true, null));
         assertEquals(Access.UNKNOWN_PHONE, session.access());
         assertTrue(timers.isEmpty());
     }
@@ -227,7 +232,7 @@ public final class RouterSessionTest {
         live();
         link.lose(false);
         advance(2000);
-        openings.get(openings.size() - 1).completeExceptionally(new NotConnected(Refusal.UNAUTHORIZED, 0, true));
+        openings.get(openings.size() - 1).completeExceptionally(new NotConnected(Refusal.UNAUTHORIZED, 0, true, null));
         assertEquals(Access.UNKNOWN_PHONE, session.access());
         int before = openings.size();
         advance(4000);
@@ -339,6 +344,28 @@ public final class RouterSessionTest {
         link.lose(false);
         advance(8000); // The third pause, without the wish of the engine.
         assertEquals(4, openings.size());
+    }
+
+    @Test public void noAccessForNowIsNoLostConnection() {
+        live();
+        assertNull(session.noAccess());
+        link.lose(false);
+        advance(2000);
+        openings.get(openings.size() - 1).completeExceptionally(new NotConnected(Refusal.UNAVAILABLE, 60_000, false, "limit_unknown"));
+        assertEquals("the pairing stays", Access.WAITING, session.access());
+        assertEquals("limit_unknown", session.noAccess());
+        int before = openings.size();
+        advance(59_999);
+        assertEquals(before, openings.size());
+        advance(1);
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertNull("now nobody answers", session.noAccess());
+        advance(HOUR);
+        openings.get(openings.size() - 1).completeExceptionally(new NotConnected(Refusal.UNAVAILABLE, 60_000, false, "a word of tomorrow"));
+        assertEquals("a word of tomorrow", session.noAccess());
+        advance(60_000);
+        connect("engine-1").live();
+        assertNull(session.noAccess());
     }
 
     @Test public void onlyTheseEndIt() {

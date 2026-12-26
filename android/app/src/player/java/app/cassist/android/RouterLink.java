@@ -107,7 +107,7 @@ final class RouterLink implements RouterConnection {
                 return;
             } catch (WatchSocket.Refused refused) {
                 failure = new Player.NotConnected(refused.status == 401 ? Player.Refusal.UNAUTHORIZED
-                        : Player.Refusal.UNAVAILABLE, refused.retryAfterMs);
+                        : Player.Refusal.UNAVAILABLE, refused.retryAfterMs, false, refused.noAccess);
             } catch (WatchSocket.Unproven unproven) {
                 failure = new Player.NotConnected(Player.Refusal.NOT_CONFIRMED, 0);
             } catch (ProtocolException broken) {

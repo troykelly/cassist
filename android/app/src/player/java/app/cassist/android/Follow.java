@@ -22,6 +22,9 @@ import java.util.function.Supplier;
  * Finds the paired Cassist again at another address: "Following a new address" in api/v1/README.md. An announcement is
  * only a hint. Each connection proves key and address before the token leaves, and only one that works is stored.
  *
+ * <p>That what answers is not this Cassist is said only of the stored address at which it was proven last: another device
+ * can have the old address for good, and anybody at home can announce one.
+ *
  * <p>One attempt of {@link RouterSession} is one round here: the address of the pairing, then the followed one, then at
  * most one new one, one after the other. Everything runs on the lane. Keep this object as long as the pairing: a reload
  * must not begin the count anew.
@@ -49,6 +52,11 @@ final class Follow implements RouterConnection.Connector {
     private final Random random;
     private final Consumer<LocalOrigin> save;
     private LocalOrigin followed;
+    /** The key was proven last at the followed address, not at the one of the pairing. */
+    private boolean moved;
+    /** It has no access for now, and until when that needs no new answer. */
+    private String noAccess;
+    private long noAccessUntil;
     private final Map<String, Offer> offers = new HashMap<>();
     private final Map<LocalOrigin, Tried> tried = new HashMap<>();
     private final ArrayDeque<Long> counted = new ArrayDeque<>();
@@ -56,6 +64,8 @@ final class Follow implements RouterConnection.Connector {
     private final Map<LocalOrigin, Long> asked = new HashMap<>();
     private Object listening;
     private boolean busy;
+    /** Somewhere the right key asked to wait until then, so it is there. */
+    private Long provenUntil;
     private Long quietUntil, person;
     private Round round;
 
@@ -63,13 +73,15 @@ final class Follow implements RouterConnection.Connector {
      * @param lines one attempt at one address, through the given network
      * @param home the network that leads to the address of the pairing
      * @param id the key of the paired Cassist
-     * @param save is told a new address once it has worked
+     * @param moved whether <code>save</code> was told the followed address last, not the one of the pairing
+     * @param save is told where it works, when that is another place than the last time: a new address, or one of the two known
      */
-    Follow(BiFunction<LocalOrigin, Supplier<DirectLocalSession.Binding>, RouterConnection.Connector> lines, LocalOrigin trusted, LocalOrigin followed,
+    Follow(BiFunction<LocalOrigin, Supplier<DirectLocalSession.Binding>, RouterConnection.Connector> lines, LocalOrigin trusted, LocalOrigin followed, boolean moved,
            Supplier<DirectLocalSession.Binding> home, String id, Nearby.Ears ears, LongSupplier nanos, Random random, Consumer<LocalOrigin> save) {
         this.lines = lines;
         this.trusted = trusted;
         this.followed = followed;
+        this.moved = moved && followed != null;
         this.home = home;
         this.id = id;
         this.ears = ears;
@@ -81,6 +93,7 @@ final class Follow implements RouterConnection.Connector {
     LocalOrigin followed() { return followed; }
 
     @Override public RouterLink.Opening open(RouterReader reader, RouterLink.Events events) {
+        if (round != null && !round.over) round.cancel(); // A late answer to it saves nothing.
         round = new Round(reader, events);
         if (followed != null) listen(); // The way there is known only while it hears.
         round.next();
@@ -159,6 +172,8 @@ final class Follow implements RouterConnection.Connector {
         final RouterLink.Events events;
         final CompletableFuture<RouterConnection> result = new CompletableFuture<>();
         private final boolean quiet = quietUntil != null && now() - quietUntil < 0;
+        /** Who has only begun to listen says nothing bad yet. */
+        private final boolean deaf = listening == null;
         private boolean firstBusy;
         private int step;
         private boolean over;
@@ -235,16 +250,26 @@ final class Follow implements RouterConnection.Connector {
             busy = false;
             quietUntil = null;
             asked.clear();
-            if (where == Where.NEW) {
-                followed = place;
-                save.accept(place);
-            }
+            noAccess = null;
+            provenUntil = null;
+            if (where == Where.NEW) followed = place;
+            boolean now = where != Where.TRUSTED;
+            if (where == Where.NEW || now != moved) save.accept(place);
+            moved = now;
             rest();
             result.complete(link);
         }
 
         private void failed(Where where, Consumer<NotConnected> then, NotConnected refused) {
             if (refused.refusal != Refusal.UNAVAILABLE) said.put(where, refused.refusal);
+            if (busy(refused)) {
+                long until = now() + waits(refused);
+                if (provenUntil == null || until - provenUntil > 0) provenUntil = until;
+            }
+            if (refused.noAccess != null) {
+                noAccess = refused.noAccess;
+                noAccessUntil = now() + waits(refused);
+            }
             then.accept(refused);
             // Without a followed address, only the address of the pairing has a say, and these two are final there.
             if (where == Where.TRUSTED && followed == null && (refused.refusal == Refusal.UNAUTHORIZED || refused.refusal == Refusal.UPDATE_NEEDED)) {
@@ -257,9 +282,12 @@ final class Follow implements RouterConnection.Connector {
         private void end() {
             over = true;
             boolean gone = said.get(Where.TRUSTED) == Refusal.UNAUTHORIZED && said.get(Where.FOLLOWED) == Refusal.UNAUTHORIZED;
-            var why = said.containsValue(Refusal.UNAUTHORIZED) ? Refusal.UNAUTHORIZED
-                    : said.getOrDefault(Where.TRUSTED, Refusal.UNAVAILABLE); // What another device says of itself is no news for the person.
-            result.completeExceptionally(new NotConnected(why, 0, !gone));
+            boolean wrong = said.get(moved ? Where.FOLLOWED : Where.TRUSTED) == Refusal.NOT_CONFIRMED && (provenUntil == null || now() - provenUntil >= 0) && !(deaf && listening != null);
+            // What any other device says of itself is no news for the person.
+            var why = said.containsValue(Refusal.UNAUTHORIZED) ? Refusal.UNAUTHORIZED : said.containsValue(Refusal.UPDATE_NEEDED) ? Refusal.UPDATE_NEEDED
+                    : wrong ? Refusal.NOT_CONFIRMED : Refusal.UNAVAILABLE;
+            boolean known = why == Refusal.UNAVAILABLE && noAccess != null && now() - noAccessUntil < 0;
+            result.completeExceptionally(new NotConnected(why, 0, !gone, known ? noAccess : null));
         }
     }
 }

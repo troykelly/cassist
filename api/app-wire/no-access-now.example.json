@@ -1,0 +1,4 @@
+{
+  "about": "The answer to an upgrade with the right credential of a device that has no access for now. Synthetic. Every client keeps its credential.",
+  "response": "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: application/problem+json\r\nContent-Length: 98\r\nRetry-After: 60\r\n\r\n{\"type\":\"/problems/no_access_now\",\"title\":\"No access now\",\"status\":503,\"noAccess\":\"limit_unknown\"}"
+}

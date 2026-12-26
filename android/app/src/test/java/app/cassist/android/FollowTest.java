@@ -75,8 +75,10 @@ public final class FollowTest {
 
     private Follow follow(LocalOrigin followed) { return follow(HOME, followed); }
 
-    private Follow follow(LocalOrigin trusted, LocalOrigin followed) {
-        return new Follow(this::line, trusted, followed, () -> null, ID, ears, () -> now, new Random(7), saved::add);
+    private Follow follow(LocalOrigin trusted, LocalOrigin followed) { return follow(trusted, followed, followed != null); }
+
+    private Follow follow(LocalOrigin trusted, LocalOrigin followed, boolean moved) {
+        return new Follow(this::line, trusted, followed, moved, () -> null, ID, ears, () -> now, new Random(7), saved::add);
     }
 
     private RouterConnection.Connector line(LocalOrigin place, Supplier<DirectLocalSession.Binding> way) {
@@ -144,7 +146,7 @@ public final class FollowTest {
                 });
             }
             var chance = new Random(seed);
-            follow = new Follow(this::line, trusted, null, () -> null, ID, ears, () -> now, chance, saved::add);
+            follow = new Follow(this::line, trusted, null, false, () -> null, ID, ears, () -> now, chance, saved::add);
             assertTrue(name, connects(300));
             assertNull("connected, so nobody listens", ears.heard);
             var to = origin(expected.get("connectedTo"));
@@ -319,5 +321,72 @@ public final class FollowTest {
         network.put(place("192.168.77.40"), () -> null);
         assertNull(round());
         assertTrue("it is stored already", saved.isEmpty());
+    }
+
+    @Test public void aNewRoundEndsTheOldOne() {
+        lateAt = HOME;
+        var first = late = new CompletableFuture<>();
+        var one = follow.open(new RouterReader(), null);
+        late = null;
+        network.put(HOME, () -> null);
+        assertNull(round());
+        assertEquals("the old attempt was told to end", 1, cancelled);
+        var link = new Link();
+        first.complete(link);
+        assertSame("who asked closes it", link, one.link().join());
+        assertEquals(2, order.size());
+        assertTrue(saved.isEmpty());
+    }
+
+    @Test public void onlyWhereItWasProvenLastAWrongKeyIsSaid() throws Exception {
+        var next = place("192.168.77.40");
+        for (boolean moved : new boolean[]{false, true}) for (boolean atNext : new boolean[]{false, true}) {
+            follow = follow(HOME, next, moved);
+            ears.heard = null;
+            network.clear();
+            network.put(atNext ? next : HOME, () -> says(Refusal.NOT_CONFIRMED));
+            assertEquals("it has only begun to listen", Refusal.UNAVAILABLE, round().refusal);
+            assertEquals(moved + " " + atNext, moved == atNext ? Refusal.NOT_CONFIRMED : Refusal.UNAVAILABLE, round().refusal);
+        }
+        follow = follow(null);
+        ears.heard = null;
+        network.clear();
+        announce.put("a", offer(ID, "192.168.77.30"));
+        network.put(place("192.168.77.30"), () -> says(Refusal.NOT_CONFIRMED));
+        for (int n = 0; n < 5; n++, now += 20_000_000_000L) assertEquals("anybody can announce one", Refusal.UNAVAILABLE, round().refusal);
+        assertEquals(1, tries("192.168.77.30").size());
+    }
+
+    @Test public void theRightKeyElsewhereMeansThatNothingIsWrong() {
+        var next = place("192.168.77.40");
+        follow = follow(HOME, next, false);
+        network.put(HOME, () -> says(Refusal.NOT_CONFIRMED));
+        network.put(next, () -> busy(30));
+        round();
+        for (int n = 0; n < 10; n++, now += 2_000_000_000L) assertEquals(Refusal.UNAVAILABLE, round().refusal);
+        network.put(next, () -> says(Refusal.UPDATE_NEEDED));
+        now += 20_000_000_000L;
+        assertEquals(Refusal.UPDATE_NEEDED, round().refusal);
+    }
+
+    @Test public void whereItWorkedLastIsStored() {
+        var next = place("192.168.77.40");
+        follow = follow(HOME, next, true);
+        network.put(HOME, () -> null);
+        assertNull(round());
+        assertNull(round());
+        network.clear();
+        network.put(next, () -> null);
+        assertNull(round());
+        assertNull(round());
+        assertEquals("only when it is another place", List.of(HOME.uri(), next.uri()), saved.stream().map(LocalOrigin::uri).toList());
+    }
+
+    @Test public void noAccessForNowIsSaidUntilItIsTimeToAskAgain() {
+        network.put(HOME, () -> new NotConnected(Refusal.UNAVAILABLE, 60_000, false, "limit_unknown"));
+        for (int n = 0; n < 30; n++, now += 2_000_000_000L) assertEquals("limit_unknown", round().noAccess);
+        assertEquals(1, order.size());
+        network.clear();
+        assertNull("now nobody answers", round().noAccess);
     }
 }

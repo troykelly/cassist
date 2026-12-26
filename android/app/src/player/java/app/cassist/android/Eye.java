@@ -81,7 +81,7 @@ final class Eye {
         if (closed) return;
         closed = true;
         view.setSurfaceTextureListener(null);
-        main.removeCallbacksAndMessages(null);
+        // What still comes on the main thread sees closed. It must come: a camera that is only now open must be closed.
         if (device != null) device.close();
         // On the lane, so that no picture is being read any more.
         lane.post(() -> {
@@ -163,7 +163,7 @@ final class Eye {
                     List.of(new OutputConfiguration(surface), new OutputConfiguration(frames.getSurface())), main::post,
                     new CameraCaptureSession.StateCallback() {
                         @Override public void onConfigured(CameraCaptureSession session) {
-                            if (closed) return;
+                            if (closed) { session.close(); return; }
                             try { session.setRepeatingRequest(request.build(), null, main); }
                             catch (CameraAccessException | RuntimeException lost) { fail(); }
                         }

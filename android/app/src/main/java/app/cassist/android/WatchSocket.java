@@ -78,10 +78,13 @@ final class WatchSocket implements AutoCloseable {
         private static final long serialVersionUID = 1L;
         final int status;
         final long retryAfterMs;
-        private Refused(int status, long retryAfterMs) {
+        /** Why this device has no access for now, in a word of the engine, or null if it did not say that. */
+        final String noAccess;
+        private Refused(int status, long retryAfterMs, String noAccess) {
             super("Player upgrade refused");
             this.status = status;
             this.retryAfterMs = retryAfterMs;
+            this.noAccess = noAccess;
         }
     }
 
@@ -315,13 +318,18 @@ final class WatchSocket implements AutoCloseable {
         byte[] body = new byte[Integer.parseInt(length)];
         fill(body, 0, body.length);
         var problem = WatchJson.parse(utf8(body, 0, body.length));
-        WatchJson.fields(problem, "type", "title", "status");
+        String noAccess = null;
+        if (code == 503 && "/problems/no_access_now".equals(problem.get("type"))) {
+            title = "No access now";
+            WatchJson.fields(problem, "type", "title", "status", "noAccess");
+            noAccess = WatchJson.string(problem.get("noAccess"), "(?s).+"); // An open word.
+        } else WatchJson.fields(problem, "type", "title", "status");
         WatchJson.number(problem.get("status"), code, code);
         if (!title.equals(problem.get("title"))
                 || !("/problems/" + title.toLowerCase(Locale.ROOT).replace(' ', '_')).equals(problem.get("type"))) throw protocol();
         long wait = code == 401 ? 0 : Long.parseLong(value);
         if (wait > 86_400) throw protocol();
-        throw new Refused(code, wait * 1000);
+        throw new Refused(code, wait * 1000, noAccess);
     }
 
     private static String acceptance(String key) throws GeneralSecurityException {
