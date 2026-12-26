@@ -31,7 +31,7 @@ row's rules and the shared gates that apply to it. A failure blocks Audio MVP.
 | [WebRTC](https://github.com/troykelly/cassist/issues/358) | WRTC-RX: an independent sender becomes a source | WRTC-TX: an independent receiver plays a programme |
 | [RTP / RTSP](https://github.com/troykelly/cassist/issues/17) | RTP-RX: play an independent RTP stream and an RTSP server's session | RTP-TX: send RTP and serve RTSP to an independent player |
 | [VBAN](https://github.com/troykelly/cassist/issues/359) | VBAN-RX: play an independent sender's stream | VBAN-TX: send to an independent receiver |
-| Sendspin | SEND-RX: as a server, take in an independent client's `source`; as a player, play what an independent server sends | SEND-TX: as a server, play to independent players in sync; as a `source`, be taken in by an independent server |
+| [Sendspin](https://github.com/troykelly/cassist/issues/383) | SEND-RX: as a server, take in an independent client's `source`; as a player, play what an independent server sends | SEND-TX: as a server, play to independent players in sync; as a `source`, be taken in by an independent server |
 | [OSC](https://github.com/troykelly/cassist/issues/360) | OSC-RX: an independent program controls the engine | OSC-TX: the engine reports to and controls an independent program |
 
 ## Discovery
