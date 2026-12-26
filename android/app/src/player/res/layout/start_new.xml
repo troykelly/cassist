@@ -78,7 +78,13 @@
                 android:text="@string/new_code" />
 
             <TextView
+                style="@style/Body"
+                android:layout_marginTop="10dp"
+                android:text="@string/new_code_home_assistant" />
+
+            <TextView
                 style="@style/Body.Small"
+                android:layout_marginTop="10dp"
                 android:text="@string/new_code_once" />
 
         </LinearLayout>

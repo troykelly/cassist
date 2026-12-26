@@ -42,6 +42,8 @@ final class StartScreen {
     /** Only while the page to scan is seen. */
     private Eye eye;
     private String seen;
+    /** The filled button is the one that helps now. */
+    private boolean scanFirst;
 
     StartScreen(Activity activity, Home home, boolean secret) {
         this.activity = activity;
@@ -85,6 +87,7 @@ final class StartScreen {
         seen = null;
         shown = start.page();
         rows = null;
+        scanFirst = true;
         content.removeAllViews();
         LayoutInflater.from(activity).inflate(switch (shown) {
             case SEARCH -> R.layout.start_search;
@@ -125,6 +128,7 @@ final class StartScreen {
                 click(R.id.type, () -> start.open(Start.Page.ADDRESS));
                 click(R.id.again, start::lookAgain);
                 click(R.id.wifi, this::wifi);
+                click(R.id.none_fresh, () -> start.open(Start.Page.NEW));
             }
             case NEW -> {
                 click(R.id.about, () -> home.go(Home.Page.ABOUT));
@@ -244,6 +248,16 @@ final class StartScreen {
         var state = nearby.state();
         visible(R.id.no_wifi, state == Nearby.State.NO_NETWORK);
         visible(R.id.none, state == Nearby.State.NONE);
+        visible(R.id.fresh, state != Nearby.State.NONE); // Then it stands in the box above.
+        boolean first = state != Nearby.State.NO_NETWORK;
+        if (first != scanFirst) {
+            scanFirst = first;
+            Button scan = activity.findViewById(R.id.scan);
+            scan.setBackgroundResource(first ? R.drawable.pill_primary : R.drawable.pill_outline);
+            scan.setTextColor(activity.getColorStateList(first ? R.color.pill_text : R.color.ink));
+            scan.setText(R.string.start_scan);
+            icon(R.id.scan, R.drawable.ic_scan);
+        }
         visible(R.id.looking, state == Nearby.State.LOOKING);
         TextView title = activity.findViewById(R.id.near_title);
         boolean titled = state == Nearby.State.LOOKING || state == Nearby.State.FOUND;
@@ -296,6 +310,7 @@ final class StartScreen {
             address(activity.findViewById(R.id.page_address), chosen.origin());
             // Anybody at home can announce an address, also one that leads to a false page.
             visible(R.id.steps_announced, claimed());
+            visible(R.id.steps_says, claimed());
             activity.<TextView>findViewById(R.id.steps_not_there).setText(claimed() ? R.string.steps_not_there : R.string.steps_not_there_known);
             activity.<TextView>findViewById(R.id.steps_if).setText(claimed() ? R.string.browser_if_new : R.string.browser_if);
         }

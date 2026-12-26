@@ -84,19 +84,26 @@
                     android:text="@string/steps_not_there" />
 
                 <TextView
+                    android:id="@+id/steps_announced"
+                    style="@style/Body.Strong"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/steps_announced"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/steps_says"
+                    style="@style/Body"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/steps_says"
+                    android:visibility="gone" />
+
+                <TextView
                     android:id="@+id/page_address"
                     style="@style/Body.Strong"
                     android:layout_marginTop="10dp"
                     android:background="@drawable/card_tint"
                     android:padding="12dp"
                     android:textDirection="ltr" />
-
-                <TextView
-                    android:id="@+id/steps_announced"
-                    style="@style/Body.Strong"
-                    android:layout_marginTop="10dp"
-                    android:text="@string/steps_announced"
-                    android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/steps_if"

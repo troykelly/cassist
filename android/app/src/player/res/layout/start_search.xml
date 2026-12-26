@@ -152,6 +152,11 @@
                 android:id="@+id/again"
                 style="@style/Pill"
                 android:text="@string/start_look_again" />
+
+            <Button
+                android:id="@+id/none_fresh"
+                style="@style/Pill.Quiet"
+                android:text="@string/start_new" />
         </LinearLayout>
     </LinearLayout>
 
