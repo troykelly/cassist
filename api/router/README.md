@@ -171,33 +171,39 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   For a book or an episode, `begin: "start"` plays it from the beginning; left out, it goes on where
   it was last heard.
 - **The list of a player** (`queue`): what plays now and later, in the order of playing, also with
-  shuffle. It has no past: the way back is `previous`.
+  shuffle. It begins with what plays now, and the way back is `previous`.
   - Each item has an `item` of its own, also the same track twice. **Places are said by neighbour,
     never by number,** so two people do not get into each other's way. To take out what is gone is
-    `changed: false`. To move it, or to put something after what is gone, is `not_found`. Only `all:
-    true` needs the `revision` that the person saw, otherwise `stale`; it leaves what is begun.
+    `changed: false`. To move it, or to put something after what is gone, is `not_found`. Behind an
+    item that something prepared already follows, it comes after that. Only `all: true` needs the
+    `revision` that the person saw, otherwise `stale`; it leaves what is begun.
   - **What already plays never stumbles.** `begun: true`: the sound of an item is prepared already.
     That is what plays, and some time before its end also the one after it. How long before depends
     on the slowest room and can change, so a client expects no fixed time. To move it or take it out
     is `already_begun`, although the one before it still plays. `at: "next"` and `after: null` mean
-    after the last one that is begun.
-  - **`at: "now"`** plays the new one at once, and the rest of the list stays behind it. If the list
-    is empty or has run out, whatever is added begins at once. A player that somebody has stopped or
-    paused with a list only takes `end` and `next`, and nothing sounds.
-  - A folder is added as its files, and a book as one item: shuffle moves it as a whole, and
-    `repeat` with `one` does nothing to it. While it plays, `position` and `length` count its files,
-    and `item` is the book.
-  - **With `output`:** the player that is heard there. If there is none, or something else plays,
-    the rules and the table of `playHere` count, with `ifBusy`. A player that plays on all of these
-    outputs is never busy for its own list.
-  - `play` with a `source` replaces the list. `stop` keeps it, and `play` then begins with the item
-    that was the last to play, or with the first one if the list had run out. What has been played
-    is not in the list any more, also if it repeats. After a restart of the engine it is gone, and
-    `queue` is null. At most 1,024 items; if one `enqueue` would be more, nothing of it is added:
-    `queue_full`.
-  - In `state`, `queue` has `item` and `revision`. **`revision` changes only when the list or its
-    order does,** also by shuffle, not with the next title. Only a client that shows the list reads
-    it again.
+    after the last one that is begun. **In a stopped player nothing is begun:** there they mean the
+    very first place.
+  - **`at: "now"`** plays the new one at once, and the rest of the list stays behind it. This ends a
+    book that plays; its place is kept. If the list is empty or has run out, whatever is added
+    begins at once. A player that somebody has stopped or paused with a list only takes `end` and
+    `next`, and nothing sounds.
+  - A folder is added as its files, and a book as one item: shuffle moves it as a whole. What is
+    begun stays in front, and everything else follows it in another order, also what was played
+    before. Turned off, the list goes on from there in its own order, and `repeat` with `one` does
+    nothing to it. While it plays, `position` and `length` count its files, and `item` is the book.
+  - **With `output`:** the player that is routed to all of these outputs, if nothing else is; a list
+    of its own never makes it busy. In every other case the rules and the table of `playHere` count,
+    with `ifBusy`.
+  - `play` with a `source` replaces the list. `stop` keeps it, and `play` then begins with its first
+    item: the one that was the last to play, unless something was put before it. What has been
+    played is not shown any more; `previous` brings it back, and so does a new round, or `play` once
+    the list has run out. After a restart of the engine it is gone, and `queue` is null. At most
+    1,024 items from the present one on; if one `enqueue` would be more, nothing of it is added:
+    `queue_full`. What was played longest ago is forgotten if the room is needed.
+  - In `state`, `queue` has `item` and `revision`. **`revision` changes when the list or its order
+    does,** also by shuffle, on the way back, with a new round and when it has run out. It does not
+    change when the next title begins: a client then takes off what stands before `item`. Only a
+    client that shows the list reads it again.
 - **Groups:** `route`, `unroute`, `setRoute`, `setRoutes`, `playHere`, `fade`, `crossfade` and
   `setVolume` take a group wherever they take an output. The engine turns that into ordinary routes
   to each of its outputs, **all of them or none.**
@@ -334,12 +340,12 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       is gone: `not_found`.
   - **`sleep`: the sleep timer.** It needs something that plays (`not_active`). `afterMs` counts
     from the wish; null ends the timer, and a new one replaces the old one. Then the engine fades
-    for 20 seconds and stops, also if the client is gone. **What somebody does wins over it:**
-    `stop`, `pause`, `play`, `resume`, `next`, `previous` and `seek` end the timer, and a fade that
-    runs. The fade is a level of its own, as with `duck`: volume and `gain` never change, so the
-    next `play` is as loud as before. A book keeps the place where the fade began. `player` has
-    `sleep: {leftMs}`; that it runs down is no news. **Only an engine that has it says `sleep` in
-    `can`;** without that no client shows it, and it is `unsupported`.
+    for 20 seconds and stops, also if the client is gone. **What somebody does wins over it,** also
+    over a timer that arrives late: `stop`, `pause`, `play`, `resume`, `next`, `previous` and `seek`
+    end the timer, and a fade that runs. The fade is a level of its own, as with `duck`: volume and
+    `gain` never change, so the next `play` is as loud as before. A book keeps the place where the
+    fade began. `player` has `sleep: {leftMs}`; that it runs down is no news. **Only an engine that
+    has it says `sleep` in `can`;** without that no client shows it, and it is `unsupported`.
   - **`seek` has `trackInstance` and one of these:**
 
     | Field | To |
@@ -441,7 +447,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     twice. `reading`: the names of the folders are being read for the first time. `failed`: with
     `error`, and with what is known here, such as finished copies.
   - **A new search of the same client ends its old one** (`cancelled`), also our request to the
-    server. A client waits 300 ms after the last key, and sends nothing for an empty field.
+    server. The same `text` with a `source` ends nothing. A text of only spaces is
+    `invalid_request`. A client waits 300 ms after the last key, and sends nothing for an empty
+    field.
   - `items` are those of `browse`, with the same ids. `in` is only to show.
   - **`match` gives one order for all sources:** `exact`, `begins`, `word` (a word in it begins so),
     `contains`, `related` (only the person, the series or the podcast fits). An open word; one that
@@ -521,7 +529,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     | Command | What counts as newer |
     | --- | --- |
     | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, `enqueue` that begins a sound, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
-    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle`, `sleep` | The same value of the same output, route or player; for a group, of one of its rooms |
+    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
+    | `sleep` | Another `sleep`, or `stop`, `pause`, `play`, `resume`, `next`, `previous` or `seek`, for the same player |
     | Any other `enqueue`, `moveQueued` | A `play` with a `source`, or a `dequeue` with `all`, for the same player |
     | **`stop`, `pause`, `cancel_preparing`, `dequeue`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
 
@@ -560,7 +569,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
   heard can follow later. For this the engine compares, within one connection or one stream of a
   browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
-  wishes decide. A `stop` in an `apply` does the same when the list takes effect.
+  wishes decide. **What makes it quieter is still always done,** also a `stop` that was sent before
+  a `play` and overtaken by it: in doubt it is silent. A `stop` in an `apply` does the same when the
+  list takes effect.
 
 ## 4. The aim for outputs
 
@@ -1103,15 +1114,18 @@ keeps others out, and is checked before anything is read from the cookie or coun
   `ageMs`. Requests that only read are answered as usual. In some browsers the running clock stands
   still while the computer sleeps. So a page that sees its running clock and the time of day drift
   apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
-  without both. **A page sends a `requestId` with every `apply`, `transport` and `output`,** because
-  a browser may send a `POST` a second time by itself if a kept connection breaks. Only the steps of
-  a slider go without: they are always absolute values, never "5 more", so a repeated one does no
-  harm. **The limits are those of WebSocket, counted for each paired browser, all its tabs
-  together:** 4 open requests, one more place for a `stop` and one for a `search`, 16 `browse` and
-  24 requests in any second; a `stop` is free of the last. More gets `rate_limited`. The engine
-  works on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it
-  says that nothing came. A slider has at most one step on its way. A connection for requests rests
-  at least 60 seconds before the engine closes it.
+  without both. **A `stop` that names no stream ends every stream of this browser, before it is
+  carried out,** with `resync_required`: so an older `play` that is still under way there counts as
+  too old, and starts nothing after it. Each tab then begins its stream anew. **A page sends a
+  `requestId` with every `apply`, `transport` and `output`,** because a browser may send a `POST` a
+  second time by itself if a kept connection breaks. Only the steps of a slider go without: they are
+  always absolute values, never "5 more", so a repeated one does no harm. **The limits are those of
+  WebSocket, counted for each paired browser, all its tabs together:** 4 open requests, one more
+  place for a `stop` and one for a `search`, 16 `browse` and 24 requests in any second; a `stop` is
+  free of the last. More gets `rate_limited`. The engine works on one for at most 5 seconds, then it
+  answers `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most
+  one step on its way. A connection for requests rests at least 60 seconds before the engine closes
+  it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
@@ -1369,8 +1383,9 @@ lines; `apply` makes those.
 
 **`check: true` is no promise.** It changes and opens nothing, and names the errors that can be
 known that way, and with `interrupts` what would fall silent. That a port is taken or a device is
-away shows only once the line is open, in its `problem`. With it, `in_use` is no error. A page may
-send it when somebody leaves a field, never at each key.
+away shows only once the line is open, in its `problem`. With it, `in_use` is no error; that
+settings or secrets cannot be kept now is one. A page may send it when somebody leaves a field,
+never at each key.
 
 **The kinds describe themselves,** so a new kind needs no new app. Each has a `direction`, a `group`
 (`home` or `studio`) and `fields`:
@@ -1404,8 +1419,10 @@ send it when somebody leaves a field, never at each key.
 - `line` is there if it is set up already. `sameAs` is the offer of the same device found in another
   way.
 - `add_line {offer}` takes address and format as they are now, and `settings` changes single fields.
-  An offer that is gone is `not_found`. **A device that goes and comes back keeps its line,** also
-  with another address, if its kind has an id of the device.
+  An offer that is gone is `not_found`. **If its address, port, path or protocol changes, it is a
+  new offer with a new id:** so a password that somebody has just typed for one address never goes
+  to another. **A device that goes and comes back keeps its line,** also with another address, if
+  its kind has an id of the device.
 - **Several speakers are several `add_line`, one after the other,** not all or none: one that fails
   holds up no other. A client adds only what stood on the screen as chosen at the tap, never what
   was found meanwhile.
@@ -1427,16 +1444,18 @@ here.
 - **While it sounds,** new settings, switching off and removing are `in_use` without `ifBusy:
   "replace"`. A new name is always possible.
 - An `id` that was removed never comes back for another thing.
-- **The same twice** (the same found device, or the same kind, direction and settings) is
-  `already_there` with its `id`, so an answer that was lost adds nothing twice. Secrets are not
-  compared, and nobody is told whether one was the same.
+- **The same twice** (the same found device, also if it was found in another way, or the same kind,
+  direction and settings) is `already_there` with its `id`, so an answer that was lost adds nothing
+  twice. Secrets are not compared. **Every secret that is sent counts as a change,** with a new
+  `revision` and `in_use` while it sounds, also if it is the one that is stored: so nobody learns
+  whether a guess was right.
 - **Accepted is not heard.** What is wrong comes afterwards as `problem`, and in `state`. The new
   settings stay; nothing goes back by itself. `waitingFor` is a fixed sentence while nothing is
   wrong and nothing sounds yet, such as "Waiting for sound from 192.0.2.20. Start it there now."
 - `managedBy` (`nmos`, `avdecc`): a controller sets it, and `locked` names the fields that nobody
   else changes meanwhile.
 - `startOn`: where an input begins when its sender begins. Null, which is the default: nothing
-  sounds by itself.
+  sounds by itself. At an output it is `invalid_request`.
 - `show` is what has to be typed into the other device. Never a secret.
 - An address at home is checked again at each connection, because a name can point somewhere else
   later.
@@ -1471,7 +1490,8 @@ confirm}]`.
   user name, protocol, encryption or its checking, network card. `name`, `enabled` and `startOn` are
   no settings and forget nothing.
 - With `make`, `null` means "make a new one". It comes back once, in `made`, only in this one
-  answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another.
+  answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another. Such
+  a secret can be replaced, and goes only with its line.
 - **At each login the engine compares again** what the secret was given for with what stands there
   now. If it differs, the secret is not sent, also not after a redirect, and `problem` says
   `secret_needed`.
