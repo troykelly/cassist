@@ -511,10 +511,15 @@ class FileTests(unittest.TestCase):
         self.assertFalse(words["root"] & words["_cassist"])
         # Else a program of the service's account would stand where root stands, perhaps beside the key.
         self.assertLess(text.index("\n    cd /\n"), text.index("setpriv --reuid=_cassist"))
-        for word, said in (("serve", "Use the web page"), ("backup", "no backup yet"), ("restore", "no backup yet")):
-            done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", word], capture_output=True, text=True)
-            self.assertEqual((done.returncode, done.stdout), (2, ""), word)
-            self.assertIn(said, done.stderr, word)
+        done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", "serve"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertIn("Use the web page", done.stderr)
+        for words in (["backup"], ["restore"], ["backup", "/tmp/x"], ["restore", "--with-pairings", "/tmp/x"]):
+            done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", *words], capture_output=True, text=True)
+            # The same words as those of the engine.
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (
+                2, "", "Cassist has no backup yet. If the disk dies, set Cassist up anew.\n"
+                "A backup file that you already have stays where it is. Nothing was changed.\n"), words)
         for path in (SOURCE / "root").rglob("*"):  # Nothing tells an owner to do what the first release cannot.
             if path.is_file():
                 self.assertNotRegex(path.read_text(), r"(?i)(restore|bring back|make) (a|your|the) backup", path.name)

@@ -264,7 +264,9 @@ cannot read the new list, and network control stays off there. Nothing is lost b
 **Before a backup of that folder, stop the player:**
 `systemctl --user stop cassist-player.socket cassist-player.service`. While it runs,
 and after a crash, the folder is closed even to you (mode 0400), so a backup would
-miss it. Whoever has a copy of the key can pretend to be this player.
+miss it. Whoever has a copy of the key can pretend to be this player. If you ever put such a copy
+back, look at the list of devices at once and remove what you do not know: a device that you
+removed since then can be back with all its rights.
 
 ## If something goes wrong
 
