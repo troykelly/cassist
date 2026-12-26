@@ -37,6 +37,7 @@ pub mod private_engine;
 pub mod processing;
 pub mod rate;
 pub mod rtp;
+pub mod sendspin;
 pub mod session;
 mod session_control;
 pub mod shared_time;

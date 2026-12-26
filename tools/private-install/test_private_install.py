@@ -2771,7 +2771,7 @@ os.{0} = broken
 
     def test_every_file_of_the_player_is_known(self):
         engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'
-        for folder, sources in (('identity', ('guard/identity.rs', 'acme/store.rs')),
+        for folder, sources in (('identity', ('guard/identity.rs', 'acme/store.rs', 'sendspin/store.rs')),
                                 ('pairings', ('guard/identity/restore.rs',))):
             found = {name for path in sources for name in
                      re.findall(r'(?m)^const \w+: &str = "([a-z][a-z.-]*)";', (engine / path).read_text())}

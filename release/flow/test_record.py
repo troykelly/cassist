@@ -142,12 +142,21 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(records.public_engines([]), b"")
         # The order is by version, not by text, and a store that an old engine did not have is 0.
         self.assertEqual(records.public_engines([entry("2026.12.24.10", FORMATS), entry("2026.12.24.9", {"pairings": 2}, "cd")]).decode(),
-                         f"{'c' * 64} amd64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
-                         f"{'d' * 64} arm64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
-                         f"{amd64} amd64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1\n"
-                         f"{arm64} arm64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1\n")
+                         f"{'c' * 64} amd64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0,sendspin=0\n"
+                         f"{'d' * 64} arm64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0,sendspin=0\n"
+                         f"{amd64} amd64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1,sendspin=1\n"
+                         f"{arm64} arm64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1,sendspin=1\n")
         with self.assertRaisesRegex(Invalid, "a store that this release does not know: other"):
             records.public_engines([entry(VERSION, {**FORMATS, "other": 1})])
+        # "a…a=1" with 198 letters is the longest that the package reads.
+        for letters, fits in ((198, True), (199, False)):
+            long = {"a" * letters: 1}
+            with self.subTest(letters=letters), patch.object(records, "STORES", long):
+                if fits:
+                    self.assertIn(b"a=1\n", records.public_engines([entry(VERSION, long)]))
+                else:
+                    with self.assertRaisesRegex(Invalid, "longer than the 200 signs"):
+                        records.public_engines([entry(VERSION, long)])
 
     def test_store_formats_of_this_repository(self):
         for name, path in records.STORES.items():
