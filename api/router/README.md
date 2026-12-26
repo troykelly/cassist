@@ -900,7 +900,7 @@ longer *lead*). The design:
     has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone.
     If both come from the same drive, both end so, a moment apart. Said openly: a drive in the
     network that just does not answer is noticed only after about 15 seconds. If the crossfade is
-    over before that, it has ended as usual: `out` is gone, `in` is paused, and the room is silent.
+    over before that, it has ended as usual: `out` is gone, `in` is paused, and neither side is heard.
     `stop` is no `changed: false` here: the player is `stopped`, the `reason` goes, and the list
     stays.
   - **The drive, or the way to it, is lost:** the player stops when the sound that was read already
