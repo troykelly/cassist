@@ -4,8 +4,9 @@ This repository-only, offline lab tool measures recorded impulse arrivals for
 [#20](https://github.com/troykelly/cassist/issues/20). It does not start playback,
 access a device, qualify a stereo route, or certify a protocol. It uses Python
 3.10+ standard library only; no dependencies, network calls or install step.
-Only [the test of two speaker programs](#two-speaker-programs-on-one-computer)
-starts playback and uses devices. It needs Python 3.13.
+[The test of two speaker programs](#two-speaker-programs-on-one-computer) starts playback and
+uses devices. It needs Python 3.13. [The test with a microphone](#two-real-speakers-and-one-microphone)
+listens.
 
 ```sh
 python3 -B tools/sync-lab/analyze.py /local/capture.wav /local/run.json
@@ -147,6 +148,106 @@ memory scale with the declared markers and pairs, and exact percentiles use
 sorting. No runtime or network overhead is added to cassist. Regression tests
 construct WAVs in memory, covering known signed offsets, misses, false candidates,
 clipping, discontinuities, drift and recovery. They provide no hardware evidence.
+
+## Two real speakers and one microphone
+
+`microphone.py` measures how far apart two real speakers play, for example a Cast speaker and one
+of ours. **It was never used with a real microphone, speaker or room.** Its tests use made-up
+recordings with noise, echoes and a recorder that runs fast.
+
+You need Python 3.11 or later, `arecord` (from `alsa-utils`), and one microphone. **No sound is
+stored:** `listen` keeps only times, and `read` deletes the recording once the result is safe,
+unless you say `--keep-sound`.
+
+1. **Make the track:** `python3 -B tools/sync-lab/microphone.py track chirps.wav`. It is 75 minutes
+   long. Put it where both speakers can play it.
+2. **Give the second speaker a correction of exactly +100 ms.** For our speaker program that is
+   `--later 100`. Its chirps then lie apart from those of the first one. The result takes the 100 ms
+   out again. Give no other correction, or name it in the report. A speaker that cannot take a
+   correction, as a Cast speaker may be, must be the first one. **Check it by ear:** with both playing,
+   you must hear two separate chirps each second. If you hear one, the correction is missing.
+3. **Place the microphone.** Point both speakers at it, with nothing in between, and keep it away
+   from tables and walls. Measure the distance to each one to 3 cm: 34 cm are 1 ms. Set the volume of
+   both. Then move and change nothing any more.
+4. **Find the name of the microphone:** `arecord -L` lists them. Take one that begins with
+   `plughw:`.
+5. **Play the track on the first speaker alone.** Try first, with music, that you can add the second
+   speaker while the first one plays, and take it away again. For our speaker program, that is
+   starting and ending it. For others, their app must be able to do it. Once you hear the chirps,
+   start this in a quiet room:
+
+```sh
+python3 -B tools/sync-lab/microphone.py listen --device plughw:CARD=mic \
+  --result new-result.json --distance-cm 150 148
+```
+
+6. **When it says so, let the second speaker join** the music that plays already. That is after
+   about 20 seconds, in which it learns the echo of the room. The second one must be heard within
+   five minutes. Then it measures for 62 minutes.
+7. **When it says so, stop the second speaker, and let the first one play on.** You have about five
+   minutes for that. **Really stop it: do not only turn it down,** and change no volume. Only this
+   proves that the measured chirps came from the second speaker: its chirps must vanish, nothing that
+   came before them may vanish too, and the first one must stay as it was. Otherwise the measured
+   chirps can be an echo, and nothing is `kept`.
+
+The first distance is that of the first speaker. The program says at the beginning which distance it
+takes for which speaker: check that. `--celsius` is the temperature, 20 if left out. If it ends with
+`no result`, it says why, and there is no result file: begin again with step 5. After `read`, the
+recording is then still there. It is sound from your room, so delete it once you do not need it.
+
+**On a slow computer,** `listen` may not keep up, and says so. It was never tried on a small one.
+Then record first, and look at the clock for steps 6 and 7: 25 seconds alone, then
+both for at least 64 minutes, then the first one alone for three minutes. End the recording with Ctrl+C.
+
+```sh
+arecord -D plughw:CARD=mic -f S16_LE -r 48000 -c 1 recording.wav
+python3 -B tools/sync-lab/microphone.py read recording.wav \
+  --result new-result.json --distance-cm 150 148
+```
+
+**A phone is a poor choice:** it often removes noise and changes the loudness. If you use one, turn
+that off, change the file with `ffmpeg -i recording.m4a -ac 1 -ar 48000 recording.wav`, and delete
+the other copies yourself.
+
+**The limits are in `limits.py`. They were fixed on 24 December 2026, before any run, and are never
+loosened after one:**
+
+| | Limit |
+| --- | --- |
+| Floor, needed to publish | At most 5 ms apart for 95 % of the chirps, and never above 15 ms, for one hour after joining |
+| No slow drift | The middle of each ten minutes is at most 1 ms from that of the first ten |
+| Goal | At most 1 ms apart for 95 % |
+
+- **`kept`** means kept, also with the uncertainty. **`broken`** means broken, also with it.
+  **`undecided`** is everything else, all before a whole hour, and all if the stop of the second speaker
+  proved nothing (`second_speaker_proved_by_its_stop`). Only if `may_be_published`
+  is `true`, the numbers may be published.
+- **Check yourself that the speakers are not swapped.** If the one with the correction plays first,
+  and the other is truly 200 ms late, that sounds exactly like a perfect run.
+- **What is checked during the whole hour:** nothing new may be heard before the second speaker, back to
+  600 ms before the first one. In each minute, and roughly in each chirp, the first one must sound as it
+  does alone. A chirp of the second one that is twice as loud or half as loud as just before its stop
+  counts as not heard.
+- **Wrong cases that can stay hidden:** something more than 600 ms before the first speaker; a missing
+  correction, if the second speaker is also less than about a third as loud as the first one, and has an
+  echo after just 100 ms; and a few single chirps at which the second one loses its correction, if its
+  echo after 100 ms is about as loud as itself. Listening as in step 2 shows a missing correction. Set
+  both to about the same volume.
+- **A good run can fail too,** and then it must be repeated: walk about as little as possible, switch off
+  fans, and after the stop let the first speaker play on until the result appears.
+- **A chirp that was not heard from both counts as failed,** and then `never` cannot be `kept`: nobody
+  knows how late it was. `p50` to `largest` are only from those that were heard from both.
+- **The uncertainty** is 0.5 ms for the chirp, which is an estimate, plus the error of both distances:
+  0.67 ms at 3 cm each. So the goal of 1 ms is `kept` only for differences up to 0.33 ms.
+- **A chirp counts as not heard if it is not sure which sound was the first,** for example if an echo is
+  more than six times louder than the direct sound. In a room with strong echoes that can be many, or
+  there is no result at all. Move the microphone closer to both speakers then.
+- `left_out_while_joining` says how many chirps came between the first one of the second speaker and
+  the beginning of the measurement.
+- It looks for each speaker 45 ms around its place. A speaker that is further off is not measured. If
+  one of its echoes lies there, the stop shows it, because the speaker itself vanishes too.
+- It says nothing about how it sounds, about other places in the room, or about the sound between
+  two chirps.
 
 ## Two speaker programs on one computer
 

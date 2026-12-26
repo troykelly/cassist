@@ -86,6 +86,8 @@ p() { ~/.local/bin/cassist-engine player "$@"; }
 `p list` shows your folders. Put the name of one, just as it is shown, in place of `FOLDER`.
 If the songs are directly in your music folder, use `p play .` instead.
 
+The player starts at half its volume. If that is too quiet, type `p volume 70`, or up to 100.
+
 Tick Yes only if everything in the row is true. A delay of up to one second is fine: tick Yes,
 and note it if you noticed it.
 

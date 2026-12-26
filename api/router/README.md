@@ -86,11 +86,12 @@ can still fail later, with a reason in the lists.
 
 **The changes are worked through in order. Each one sees the result of those before it,** and only
 the result of the whole list is heard. So `unroute` and then `route` finds the output free, and a
-`route` from something that was removed before it is `not_found`. If the same thing is set twice,
-the last one counts. **Commands are not settings: each one runs,** so two `next` skip two tracks, at
-most 4 for each input in a list. Nothing of a list takes effect before all of it can: if a `play` in
-it is dropped by a `stop`, the whole list is dropped with `cancelled`. `expect` is compared with the
-state before the list.
+player moved that way plays on: whether anybody hears it is looked at only after the whole list, and
+a `route` from something that was removed before it is `not_found`. If the same thing is set twice,
+the last one counts. **Commands are not settings: each one runs,** so two `next` without
+`trackInstance` skip two tracks, at most 4 for each input in a list. Nothing of a list takes effect
+before all of it can: if a `play` in it is dropped by a `stop`, the whole list is dropped with
+`cancelled`. `expect` is compared with the state before the list.
 
 | Change | Fields |
 | --- | --- |
@@ -162,6 +163,8 @@ state before the list.
   the group that shares the player hears the new music too. If one speaker of the group cannot be
   reached, all is refused, and `id` names it.
 - **`source`** is what to play: an entry from `browse` (`{"id": ...}`) or a URL (`{"url": ...}`).
+  For a book or an episode, `begin: "start"` plays it from the beginning; left out, it goes on where
+  it was last heard.
 - **Groups:** `route`, `unroute`, `setRoute`, `setRoutes`, `playHere`, `fade`, `crossfade` and
   `setVolume` take a group wherever they take an output. The engine turns that into ordinary routes
   to each of its outputs, **all of them or none.**
@@ -284,6 +287,57 @@ state before the list.
     An answer has one warning; `may_still_play` goes before the others.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
+  - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
+    `steps` from it (left out: 1). The engine makes only the steps that it has not made yet from
+    that track. So the same tap sent for two joined rooms skips once, `changed: false` for the
+    second; two quick taps are first `steps: 1`, then `steps: 2`. If the track has changed
+    otherwise, it is `stale_track`. Over the end is the end, unless it repeats. `previous` in the
+    first 3 seconds goes to the track before, later to the beginning of this one; only the first
+    step looks at that. A client waits for the news before it turns round. Without `trackInstance`,
+    each request is one step.
+  - **`seek` has `trackInstance` and one of these:**
+
+    | Field | To |
+    | --- | --- |
+    | `positionMs` | a place in this file; past its end is its end |
+    | `byMs` | from the wished place, not from what is still heard, so three quick taps of 30 seconds are 90. One tap is one request for each player, not for each room. At most one hour. In a book it goes on into the files before and after, and `trackInstance` may name any file of it that this player has played since the last `play`; otherwise it stays in the file. Before the beginning is the beginning |
+    | `placeMs` | a place in the whole book; `unsupported` if the lengths of its files are not known |
+    | `back: true` | the place before the last far jump, exactly; `not_active` if there is none |
+
+- **Books and episodes** from a library that says so; later also folders that the owner marks. Never
+  guessed from the length. These fields come in `track`, so always with the item:
+
+  | Field | Meaning | Left out |
+  | --- | --- | --- |
+  | `skip` | `track`: show Previous and Next. `time`: show Back and Forward by `skipSeconds`, which send `byMs`. A word that is not known: `track` | `track` |
+  | `skipSeconds` | always 30 for now | 30 |
+  | `keepsPlace` | the engine keeps its place, and can write it down | false |
+  | `canGoBack` | `seek` with `back` works | false |
+  | `placeBefore` | about where that is in the whole book, for "Back to 3:12:40"; null: "Back to where you were" | null |
+
+  - **One place for each book, for the whole home,** also after a restart. `play` begins there;
+    after a break of more than a minute, 5 seconds earlier; `resume` goes on exactly. It is the
+    place that was heard, not the one that was prepared, and moves only after 3 seconds at a new
+    place, or with a `stop` or `remove` after a jump; without a room the player stays paused there.
+    A crash loses at most about 30 seconds. A book heard to its last 30 seconds begins anew.
+  - If somebody listened on in another app of the library, that place counts. The library is told
+    nothing.
+  - **A far jump** leads more than 1 minute away from the last place where at least 1 minute was
+    heard; several small ones count together, and `next` and `previous` too. `canGoBack` ends after
+    5 minutes at the new place, after going back, and at the end.
+  - `placeMs` and `placeBefore` are "about", because the lengths come from the library. Places are
+    private: with `view`, never in `log`.
+- **`finding` in `preparing`:** the engine looks for a far place, and this player gives no sound
+  yet, whatever its `state` says. A client shows "Finding your place..." and Stop.
+
+  | | `state` meanwhile | `stop` | `cancel_preparing`, or a place that cannot be reached (`failed`) |
+  | --- | --- | --- | --- |
+  | A book begins there | `stopped`; it plays by itself when found | the wished place is kept | the kept place stays |
+  | A jump | `playing` or `paused`; `track` has the wished place, which stands still | the wished place is kept | `paused` at the last place that was heard |
+
+  It is shown only after 1 second; until then the old sound goes on. A new jump replaces the search.
+  A `failed` goes with the next `play`, `resume`, `seek`, `stop` or `cancel_preparing`. The silence
+  is no lost room: `whenUnheard` does nothing, and all rooms begin together.
 - `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
   `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
@@ -311,7 +365,9 @@ state before the list.
   its own `at`, are fine. **With `timeoutMs` 0 it answers at once,** with only `at` if there is no
   news. That is for a single look, not for asking again and again.
 - **`browse`:** the library in pages, with the rules of today: one root, entries `{id, kind, title,
-  lasting}`. `lasting` says whether the `id` may be stored.
+  lasting}`. `lasting` says whether the `id` may be stored. `kind` is `folder`, `track`, `book` or
+  `episode`. A book or an episode that was begun has `placeMs`: about where it goes on, in the whole
+  of it.
 - **The answer of `apply`:** `{changed, results: [{changed, id, warning}]}`, one result for each
   change, in order. In a result, `changed` is left out if it is true, and `id` and `warning` if they
   are null, so `{}` means: done. The `changed` of the whole answer, and that of every other command,
@@ -343,19 +399,50 @@ state before the list.
 - **`requestId`** (1 to 64 characters) in `apply`, `transport` and `output`; our apps always send
   one, a new one for each new action, with the `engineInstance` that they saw then. Both are kept
   together.
-  - The engine keeps the answer for 10 minutes. The same id and content from the same client gets it
-    again with `repeated: true`, and nothing happens twice. While the first is still running, the
-    second waits for the same answer. Other content: `request_id_reused`.
+  - The engine keeps the answer for 10 minutes. The same id and content (`ageMs` and `ask` do not
+    count) from the same client gets it again with `repeated: true`, and nothing happens twice.
+    While the first is still running, the second waits for the same answer, or gets `still_working`
+    when its time is up. Work that has begun is never refused because somebody asked or repeated.
+    Other content: `request_id_reused`.
   - **Once work has begun, the id stays, with its true outcome,** also if the client already got
     `deadline_exceeded` or `unavailable`. `cancelled` is always kept, so a repeat never starts what
     a stop has dropped. Not kept are only refusals from before the work: `rate_limited`, and
     `unavailable` or `deadline_exceeded` without any effect.
   - With an old `engineInstance`: `outcome_unknown`.
-  - **`ask: true`** only asks: the first answer, or `not_received`. Nothing is done.
+  - **`ask: true`** only asks, and nothing is done: the first answer, `still_working`, or
+    `not_received`, which means that it never arrived. After `not_received`, a repeat needs a
+    greater `ageMs` than the question; anything else was sent before it: `cancelled`, also a `stop`.
   - **A client repeats by itself only within 10 seconds of the person's action** (without a person,
     as in an automation: of the first try), with the same id, content and `engineInstance`, as the
     same paired client and on the same way: never first at home and then through the cloud. Music
-    that begins minutes later would surprise people.
+    that begins minutes later would surprise people. **No answer after 2 seconds: it asks,** and
+    after `still_working` again, a second later.
+  - **`ageMs`, the time since the wish, goes with every repeat and every `ask`,** and with a wish
+    that did not leave at once, because it waited for a connection or behind another request. The
+    engine looks for the id first. If it does not know it, and something newer was wished for the
+    same thing, nothing is done: `newer_command`. A client says so, for example: "Not played:
+    somebody has done something else there since."
+
+    | Command | What counts as newer |
+    | --- | --- |
+    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
+    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
+    | **`stop`, `pause`, `cancel_preparing`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
+
+    - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **In the
+      first row, a wish of another client from up to 5 seconds before counts too,** because it may
+      have been on its way: in doubt it is silent.
+    - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
+      group, and the known members of a Google speaker group and that group itself.
+    - Greater and smaller: than the present value when it arrives; for a group, than the volume of
+      the group. A list counts by its strictest row.
+    - Above 10,000 it only asks, except for the last row. That is no leave to repeat for longer: 10
+      seconds hold for a client in every row.
+    - A delay in the network is added to `ageMs`, if the client says when it sent the command:
+      `sentMs`, section 9. Without it, a command that was stuck is carried out when it arrives, also
+      after somebody's `stop`.
+  - After a later command of its own for the same room or player, a client only asks for the older
+    one, and drops one that has not left yet.
   - **After that it only asks,** and shows the truth. From 9 minutes on, or with `outcome_unknown`,
     it reads the state, says "not sure", and never repeats: close to 10 minutes, `not_received`
     could be untrue.
@@ -367,11 +454,17 @@ state before the list.
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
 - **One transport command at a time for each input,** and one volume for each output. The next ones
-  wait in order, at most 4, then `rate_limited`. **A `stop` is always taken: it also drops every
-  `play` for this input that still waits,** for example for slow storage, also one from an `apply`.
-  If that one has no answer yet, it gets `cancelled`. **Commands for one input are carried out in
-  the order in which the engine accepted them,** whoever sent them. A `stop` in an `apply` does the
-  same when the list takes effect.
+  wait in order, at most 4, then `rate_limited`. One that has waited 10 seconds is not begun:
+  `cancelled`. **A `stop` is always taken: it also drops every `play` for this input that still
+  waits,** for example for slow storage, also one from an `apply`. If that one has no answer yet, it
+  gets `cancelled`. **Commands for one input are carried out in the order in which the engine
+  accepted them,** whoever sent them. **Commands that come over one connection take effect on what
+  is wanted in the order in which they were sent,** also if the first has no answer yet: volumes,
+  play, stop and routes, also for a room that is reached through a group. So all rooms to 90 and
+  then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
+  heard can follow later. For this the engine compares, within one connection or one stream of a
+  browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
+  wishes decide. A `stop` in an `apply` does the same when the list takes effect.
 
 ## 4. The aim for outputs
 
@@ -559,14 +652,16 @@ the others:
    the tries of the owner's known devices. Of these, one address has at most 4 a second. Tests hold
    both. **Said openly: somebody at home with many addresses can keep out a new device while he
    guesses, and after a restart also a known one.** A browser on the computer Cassist runs on has
-   its own tries. One more gets `rate_limited`, also with the right code; the engine does not look
-   at the code, and the page tries again by itself. **Every 429 means that the code was not used;**
-   after a 503 it may have been, and the same code and nonce find out. The rights
-   belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner asks
-   for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if the
-   engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
-   `--after-restore` does the same, only while nobody has `setup`. Wrong, used and ended get the
-   same answer. It is never in an address, a log or an error.
+   its own tries. One more gets `rate_limited`, also with the right code: the engine does not check
+   whether it is right, and the page tries again by itself. **The same code and nonce are looked for
+   before the tries are counted:** a browser whose answer was lost gets it within the 60 seconds of
+   point 3, also if no try is left. **So a 429 says only that this try did nothing;** an earlier one
+   with the same nonce may have worked. After a 429 or a 503 a page keeps code and nonce, and asks
+   again with both. The rights belong to the code: `control`, or `view` with `--view-only`, or
+   `setup` only if the owner asks for it with `--setup`. The very first set-up uses `--first-setup`:
+   also `setup`, but only if the engine has never had a pairing, otherwise `not_first_setup` and no
+   code. After a restore, `--after-restore` does the same, only while nobody has `setup`. Wrong,
+   used and ended get the same answer. It is never in an address, a log or an error.
 3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
    session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
    nothing; for that time the engine keeps the value in memory, and never gives it out again once
@@ -592,8 +687,14 @@ the others:
      has a stream, right after `arrive`, and after a `not_paired` or a stream that ended without a
      reason. So a page that stays open for months does not lose the cookie, and a tab that is seen
      again costs no further request.
-   - **`POST /v1/browser/leave`** ends the own pairing, then answers as `leave` does, and always
-     deletes the cookie.
+   - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
+     `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
+     and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
+     again, and saves again. Meanwhile `session` answers `{paired: false, leaving: true}` and does
+     not delete it; so it does if somebody else removed this browser. Without a cookie, or with one
+     that the engine does not know: `changed: false`, `saved`, and any cookie is deleted. `pair`
+     replaces such a cookie, and `arrive` treats it as unknown. If the engine starts again before
+     the removal is saved, the browser is paired again, and `session` says so.
 4. **The cookie is accepted only under `/v1/browser/`.** Never at `/v1/app` or under `/v1/router/`.
    A request with both `Cookie` and `Authorization` is refused. **There is no WebSocket for
    browsers:** news comes as an answer that does not end, and everything else goes as ordinary
@@ -732,7 +833,9 @@ above. `messages` in operations.json has the form of each message, and the examp
   connection, and one connection for each paired client. The engine keeps places for apps and Home
   Assistant that browsers cannot take.
 - At most 4 requests are open at a time. One more place is only for `router.transport` with `action:
-  "stop"`, by input or by output. A stop inside `apply` is an ordinary change.
+  "stop"`, by input or by output. **An `ask` for a `requestId` that is still open on the same
+  connection takes none,** at most one at a time for each, otherwise `rate_limited`. A stop inside
+  `apply` is an ordinary change.
 - **Over WebSocket, a request has at most 8 KiB, all of it; a longer one closes the connection**
   with 1009, so a client counts first. Over HTTP it gets `too_large`. The older limit of 4 KiB for
   the body does not hold here. With ids of 22 characters, 80 routes fit, and a group of 200 outputs;
@@ -742,11 +845,34 @@ above. `messages` in operations.json has the form of each message, and the examp
 - **`browse`:** a client sends at most 16 in any second, one page after the other. Above 24, the
   engine answers `rate_limited`. Of all messages, a client sends at most 24 in any second, apart
   from a `stop`; more than 32 end the connection.
+- **`sentMs`: how a command that was stuck is noticed.** Each command and each `watchAck` says how
+  long after `hello` it was sent, by a clock of the client that only runs forward and also counts
+  sleep (`elapsedRealtime` on Android, `CLOCK_BOOTTIME` on Linux). The engine compares that with its
+  own time since it sent `hello`. No delay is the least difference seen on this connection,
+  beginning with 0; each one seen counts 0.02 % of its age more, because two clocks never run alike,
+  and none counts below 0 less that. What is up to 2 seconds above it is no delay either; what is
+  more counts whole and is added to `ageMs`. A command without a `requestId`, such as a step of a
+  slider, is then treated as if it had that `ageMs`. After `not_received` only the client's own
+  `ageMs` is compared, without the delay. After four hours without a message only a delay of more
+  than about 5 seconds is noticed, at worst 8; the next message that is not late makes it exact
+  again. If `hello` itself was stuck, everything on this connection looks old. So a client that gets
+  `not_received` or an unexpected `newer_command` for something that it has just sent opens its
+  connection anew. Programs over HTTP have no greeting and leave it out.
 - What this section does not name stays as in the app protocol: rising ids, `cancel`, text frames
   only, no compression, limits for the whole computer.
 
 **Small messages.** [reader.py](reader.py) is the reference for all of this, and `sequences` in the
-examples show messages in order and what a client then has. Every client runs them in its tests.
+examples show messages in order and what a client then has. `repeats` there show lost answers and
+repeated commands: `engine` what an engine answers and what then plays, `client` what a client sends
+and says. Every client and every engine runs its part in its tests. `begins` for `engine`: one
+player in the kitchen with an album of three tracks, `playing` or `paused` in the first, `playing`
+the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
+That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long, and one with
+`lateMs` was so much longer under way than usual. Steps with the same time come over one connection,
+in this order. What begins with `@` is filled in: the ids (`@other` is another room, free; `@all` a
+group of both), `@track` the `trackInstance` then, and `@album` the same album again. In `then`,
+`sameTrack` means the same `trackInstance`, and a place that did not go back; `rooms` are all rooms
+that the player is routed to, and `volume` is that of the kitchen.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
@@ -774,7 +900,10 @@ examples show messages in order and what a client then has. Every client runs th
   everything, an answer of `changes` without news, and `resync`. An answer with `resumed` has the
   `at` of the request. If a message does not fit, or its `sequence` is not the next one, or a change
   is for an unknown `id`, or a whole input or output has no `health.state`, the client begins again,
-  at most once in 5 seconds. Until then it takes nothing more and shows what it has as old.
+  at most once in 5 seconds. Until the new answer is whole it takes nothing more. For up to 5
+  seconds it may go on showing what it had, if it says after 1 second that it is checking; then it
+  shows it as old. With another `engineInstance` the old goes at once. Commands go on working with
+  the same `engineInstance`, because the engine decides.
 - **A split message:** all parts have the new `at`, and all but the last have `more`. So from the
   second part on, `from` is that same `at`.
 - **With `lists`, only these lists count:** `at` moves when something in them or the setup changes,
@@ -827,7 +956,8 @@ keeps others out, and is checked before anything is read from the cookie or coun
   ends that request too, or the browser keeps the connection.
 - **`change` puts answers and news in order,** as they come on two connections. Each line has the
   number up to which everything is in it, and the answer to a `request` that changed something has
-  the number of that change. A page holds its slider, or "now playing", until its stream has reached
+  the number of that change; one with `repeated: true` has the number of now, because the engine
+  does not keep the old one. A page holds its slider, or "now playing", until its stream has reached
   that number, and lets go at once if the answer has none. An entry that was changed and changed
   back is sent all the same, so the number is always reached. If a change brings no other news to a
   stream, the engine sends a line with only `change`, where `from` and `at` are the same. Without a
@@ -860,15 +990,24 @@ keeps others out, and is checked before anything is read from the cookie or coun
   the connection is never used again. **Right and pairing are checked again in the step that makes
   the change,** so a request that was under way does nothing after a removal.
 - **A request:** `{op, body}`, one operation, at most 8 KiB. `router.watch`, `router.changes` and
-  `router.leave` are not among them: the stream and `/v1/browser/leave` take their place. **A page
-  sends a `requestId` with every `apply`, `transport` and `output`,** because a browser may send a
-  `POST` a second time by itself if a kept connection breaks. Only the steps of a slider go without:
-  they are always absolute values, never "5 more", so a repeated one does no harm. **The limits are
-  those of WebSocket, counted for each paired browser, all its tabs together:** 4 open requests and
-  one more place for a `stop`, 16 `browse` and 24 requests in any second; a `stop` is free of the
-  last. More gets `rate_limited`. The engine works on one for at most 5 seconds, then it answers
-  `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most one
-  step on its way. A connection for requests rests at least 60 seconds before the engine closes it.
+  `router.leave` are not among them: the stream and `/v1/browser/leave` take their place. **It says
+  `stream` and `sentMs`,** as over WebSocket: `stream` stands in the first line of each stream, and
+  the time counts from that line. Without a living stream it leaves both out. **A command that names
+  a stream which has ended, which the engine does not know or which is another browser's counts as
+  older than 10 seconds:** what makes it quieter is done, anything else gets `not_received`. Then
+  the page begins its stream anew and may repeat once, within the 10 seconds, with a greater
+  `ageMs`. Requests that only read are answered as usual. In some browsers the running clock stands
+  still while the computer sleeps. So a page that sees its running clock and the time of day drift
+  apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
+  without both. **A page sends a `requestId` with every `apply`, `transport` and `output`,** because
+  a browser may send a `POST` a second time by itself if a kept connection breaks. Only the steps of
+  a slider go without: they are always absolute values, never "5 more", so a repeated one does no
+  harm. **The limits are those of WebSocket, counted for each paired browser, all its tabs
+  together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24 requests in any
+  second; a `stop` is free of the last. More gets `rate_limited`. The engine works on one for at
+  most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says that nothing
+  came. A slider has at most one step on its way. A connection for requests rests at least 60
+  seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
@@ -930,10 +1069,10 @@ Where they and this text differ, this text counts.
 | --- | --- |
 | Fields of `track`, `queue`, `skipped`; the position and how a client works it out; when `trackInstance` rises; what a jump is | [local-player.md](../app-wire/local-player.md), the state of the player and its events |
 | `modes`: order, repeat, the end of a folder | [player-modes.md](../app-wire/player-modes.md) |
-| `preparing`: `copying`, `held`, `ready`, `failed`, and when something starts by itself | [player-preparing.md](../app-wire/player-preparing.md) |
+| `preparing`: `copying`, `held`, `ready`, `failed`, and when something starts by itself (`finding`: section 3) | [player-preparing.md](../app-wire/player-preparing.md) |
 | `tags` | [player-tags.md](../app-wire/player-tags.md) |
 | `browse`: order, `truncated`, how long an `id` lives, how many requests | [Browse](../app-wire/local-player.md#browse) |
-| Where a folder or a book begins, and which file is refused with what; for `seek`, `not_active` is checked before `stale_track` | [Commands](../app-wire/local-player.md#commands) |
+| Where a folder begins, and which file is refused with what; for `seek`, `not_active` is checked before `stale_track` | [Commands](../app-wire/local-player.md#commands) |
 | Storage that is slow or hangs never holds up a `stop` | [Slow or hung storage](../app-wire/local-player.md#slow-or-hung-storage) |
 | Watch: always the newest state, a gap in the sequence, limits for a client (how it is confirmed: section 9) | local-player.md and [session-watch.md](../app-wire/session-watch.md) |
 | Keepalive; reconnecting, `401`, `429`, `503`, a new `engineInstance` | [Connections](../app-wire/local-player.md#connections-and-vanished-clients), [Reconnection](../app-wire/local-player.md#reconnection) |
@@ -1013,7 +1152,10 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   The port is the one for apps. With two networks at home, the new device may not reach it, so a
   page shows `address` too.
 
-**What the owner should know:** `notices`, `confirm_notice`.
+**What the owner should know:** `notices`, `confirm_notice`. **The first release has no backup and
+no restore, so `restored` and `--after-restore` do not occur in it.** `kind` is an open word: a
+client shows a notice that it does not know with a general text, and never fails on one, so that a
+later engine breaks no older app.
 
 - `restored`: Cassist was restored from a backup, so removed devices may have access again. Devices
   keep `view` and `control`, but nobody has `setup` until somebody uses a code made with

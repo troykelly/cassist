@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Announces this player in its network, so that Home Assistant and the app find it. Only
+//! with `--announce`, a first step for tests in a closed network: off by default, and not in
+//! the installer.
+//!
+//! The certificate and the check of `Host` know one address so far. All addresses of a card
+//! must be announced (RFC 6762, section 6.2), so a card with more than one is refused.
+
+use crate::{
+    dns_sd::{network_of, on_one_card, Card, DnsSd, Network, Pair},
+    visibility::{cassist, host_name, Visibility, CASSIST},
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use socket2::InterfaceIndexOrAddress;
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+
+pub(super) const FAILED: &str = "announce_failed";
+/// How long the goodbye may take at the end.
+const GOODBYE: Duration = Duration::from_millis(500);
+
+/// Why this player cannot be announced. Each is final: the owner has to change something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// Without network control there is nothing to find.
+    NeedsAddress,
+    Loopback,
+    /// Only IPv4 for now.
+    NotIpv4,
+    SeveralAddresses,
+    /// The system does not tell which addresses the card has.
+    CardUnknown,
+}
+
+impl Refused {
+    pub(super) fn category(self) -> &'static str {
+        match self {
+            Self::NeedsAddress => "announce_needs_lan_address",
+            Self::Loopback => "announce_not_on_loopback",
+            Self::NotIpv4 => "announce_needs_ipv4",
+            Self::SeveralAddresses => "announce_several_addresses",
+            Self::CardUnknown => "announce_card_unknown",
+        }
+    }
+}
+
+/// Announced until dropped. Then everybody is told that it is gone.
+pub(super) struct Announced {
+    all: Visibility,
+}
+
+impl Announced {
+    /// `pin` is the hash of the public key that TLS shows at `address`, as in a pairing code.
+    pub(super) fn start(address: SocketAddr, pin: &str) -> io::Result<Self> {
+        let refused = |why: Refused| io::Error::other(why.category());
+        let card = card_of(address.ip()).map_err(refused)?;
+        let key = URL_SAFE_NO_PAD.decode(pin).ok();
+        let key = key.and_then(|key| <[u8; 32]>::try_from(key).ok());
+        let key = key.ok_or(io::ErrorKind::InvalidInput)?;
+        let mut all = Visibility::new(DnsSd::start(&host_name(&key))?, true);
+        all.put(CASSIST, cassist(None, pin, address.port()), true, false)?;
+        let sockets = Pair::open(&card.name, card.index, address.ip())?;
+        let _ = all.set_cards(vec![Card {
+            index: card.index,
+            addresses: vec![(address.ip(), card.length)],
+            v4: Some(sockets),
+            v6: None,
+        }])?;
+        Ok(Self { all })
+    }
+
+    /// Blocks until the goodbye was sent, for a moment at most.
+    pub(super) fn end(mut self) {
+        self.all.set_everything(false);
+        // The answer comes after all that was asked before, so after the goodbye.
+        if let Ok(sent) = self.all.set_cards(Vec::new()) {
+            let _ = sent.recv_timeout(GOODBYE);
+        }
+    }
+}
+
+/// Before anything else is started: whether this address can be announced at all.
+pub(super) fn check(address: IpAddr) -> Result<(), Refused> {
+    match card_of(address) {
+        // Perhaps the card is not there yet. The player waits for the address itself.
+        Err(Refused::CardUnknown) | Ok(_) => Ok(()),
+        Err(refused) => Err(refused),
+    }
+}
+
+fn card_of(address: IpAddr) -> Result<Network, Refused> {
+    let IpAddr::V4(address) = address else {
+        return Err(Refused::NotIpv4);
+    };
+    if address.is_loopback() {
+        return Err(Refused::Loopback);
+    }
+    let card = network_of(address).ok_or(Refused::CardUnknown)?;
+    let v4 = std::fs::read_to_string("/proc/net/fib_trie").map_err(|_| Refused::CardUnknown)?;
+    let v6 = v6_table(std::fs::read_to_string("/proc/net/if_inet6"))?;
+    let same_card = |other| on_one_card(address, InterfaceIndexOrAddress::Address(other));
+    only_address(address, &card.name, &v4, &v6, same_card)?;
+    Ok(card)
+}
+
+/// The table is not there if the computer has no IPv6. If it cannot be read for another
+/// reason, nobody knows which addresses the card has.
+fn v6_table(read: io::Result<String>) -> Result<String, Refused> {
+    match read {
+        Ok(table) => Ok(table),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err(Refused::CardUnknown),
+    }
+}
+
+/// Whether `address` is the only one on its card. `same_card` says whether another address
+/// of this computer is on the same card.
+fn only_address(
+    address: Ipv4Addr,
+    card: &str,
+    v4: &str,
+    v6: &str,
+    same_card: impl Fn(Ipv4Addr) -> io::Result<bool>,
+) -> Result<(), Refused> {
+    let own = own_v4(v4);
+    if !own.contains(&address) {
+        return Err(Refused::CardUnknown);
+    }
+    // The last field of each line is the name of the card.
+    let mut v6 = v6.lines().map(|line| line.split_whitespace().last());
+    if v6.any(|name| name == Some(card)) {
+        return Err(Refused::SeveralAddresses);
+    }
+    for other in own.into_iter().filter(|other| *other != address) {
+        if same_card(other).map_err(|_| Refused::CardUnknown)? {
+            return Err(Refused::SeveralAddresses);
+        }
+    }
+    Ok(())
+}
+
+/// Without those of loopback. The table is described at `lists_v4` in `lan.rs`.
+fn own_v4(table: &str) -> Vec<Ipv4Addr> {
+    let (mut leaf, mut own) = (None, Vec::new());
+    for line in table.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("|-- ") {
+            leaf = name.parse::<Ipv4Addr>().ok();
+        } else if line == "/32 host LOCAL" {
+            own.extend(leaf.filter(|ip| !ip.is_loopback() && !own.contains(ip)));
+        }
+    }
+    own
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 20);
+
+    fn trie(own: &[&str]) -> String {
+        let leaf = |ip: &&str| format!("           |-- {ip}\n              /32 host LOCAL\n");
+        let network = "     |-- 192.168.77.0\n        /24 link UNICAST\n";
+        // The system shows all of them twice.
+        let once: String = own.iter().chain(&["127.0.0.1"]).map(leaf).collect();
+        format!("Main:\n{network}{once}Local:\n{network}{once}")
+    }
+
+    fn never(_: Ipv4Addr) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[test]
+    fn one_address_on_the_card_is_needed() {
+        let ask = |own: &[&str], v6: &str, same: fn(Ipv4Addr) -> io::Result<bool>| {
+            only_address(HOME, "eth0", &trie(own), v6, same)
+        };
+        let lo = "00000000000000000000000000000001 01 80 10 80       lo\n";
+        let other = "fe800000000000008c8799fffe8249c4 0b 40 20 80     eth1\n";
+        let ours = "fe800000000000008c8799fffe8249c5 0a 40 20 80     eth0\n";
+        assert_eq!(ask(&["192.168.77.20"], lo, never), Ok(()));
+        // Another card can have as many as it likes.
+        let two = ["192.168.77.20", "10.0.0.1"];
+        assert_eq!(ask(&two, &format!("{lo}{other}"), never), Ok(()));
+        assert_eq!(ask(&two, lo, |_| Ok(true)), Err(Refused::SeveralAddresses));
+        // Also a link-local IPv6 address, which most cards have by themselves.
+        let v6 = format!("{lo}{ours}");
+        assert_eq!(
+            ask(&["192.168.77.20"], &v6, never),
+            Err(Refused::SeveralAddresses)
+        );
+        // In doubt it is not announced.
+        let broken = |_| Err(io::ErrorKind::Other.into());
+        assert_eq!(ask(&two, lo, broken), Err(Refused::CardUnknown));
+        assert_eq!(ask(&["10.0.0.1"], lo, never), Err(Refused::CardUnknown));
+        assert_eq!(ask(&[], "", never), Err(Refused::CardUnknown));
+    }
+
+    /// Only a missing table says that there is no IPv6. Any other failure says nothing.
+    #[test]
+    fn an_ipv6_table_that_cannot_be_read_is_no_proof() {
+        let failed = |kind: io::ErrorKind| v6_table(Err(kind.into()));
+        assert_eq!(v6_table(Ok("lines".into())), Ok("lines".into()));
+        assert_eq!(failed(io::ErrorKind::NotFound), Ok(String::new()));
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::Other,
+        ] {
+            assert_eq!(failed(kind), Err(Refused::CardUnknown), "{kind}");
+        }
+    }
+
+    #[test]
+    fn only_a_real_ipv4_address() {
+        assert_eq!(check("127.0.0.1".parse().unwrap()), Err(Refused::Loopback));
+        assert_eq!(check("fd00::1".parse().unwrap()), Err(Refused::NotIpv4));
+        // Not ours: the player itself waits for it.
+        assert_eq!(check("192.0.2.1".parse().unwrap()), Ok(()));
+        let start = |address: &str, pin: &str| Announced::start(address.parse().unwrap(), pin);
+        assert!(start("192.0.2.1:8443", &"A".repeat(43)).is_err());
+        assert!(start("127.0.0.1:8443", &"A".repeat(43)).is_err());
+    }
+}

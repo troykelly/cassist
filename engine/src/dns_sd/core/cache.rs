@@ -106,13 +106,14 @@ struct Use {
 }
 
 /// The places under a name are shared: the sender with the most gives his last one, if the new
-/// one has fewer all the same afterwards. So one sender cannot keep out
-/// the others.
+/// one has fewer all the same afterwards. So one sender cannot keep out the others. Two are
+/// left to everybody, the server and the details, so that many senders with one each cannot
+/// push out an honest one.
 fn place_of_the_greediest(list: &[Cached], new: IpAddr) -> Option<usize> {
     let count = |of: IpAddr| list.iter().filter(|c| c.from == of).count();
     let last = (0..list.len()).rev();
     let goes = last.max_by_key(|at| (count(list[*at].from), *at))?;
-    (count(list[goes].from) > count(new) + 1).then_some(goes)
+    (count(list[goes].from) > (count(new) + 1).max(2)).then_some(goes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,10 +174,21 @@ impl Cache {
         self.in_use.retain(|(of, ..)| *of != id);
     }
 
-    /// The server of a service that is in use, whatever else is said under its name.
-    pub fn used_server(&self, card: u32, instance: &Name) -> Option<(u16, &Name)> {
-        let mut used = self.in_use.iter().filter(|(_, name, _)| name == instance);
-        used.find_map(|(.., address)| self.server_at(card, instance, *address))
+    /// The servers of a service that is in use, whatever else is said under its name, each
+    /// with the address that answered. Two streams can have it from two computers.
+    pub fn used_servers<'a, 'b>(
+        &'a self,
+        card: u32,
+        instance: &'b Name,
+    ) -> impl Iterator<Item = (u16, &'a Name, IpAddr)> + use<'a, 'b> {
+        let used = self
+            .in_use
+            .iter()
+            .filter(move |(_, name, _)| name == instance);
+        used.filter_map(move |(.., address)| {
+            let (port, host) = self.server_at(card, instance, *address)?;
+            Some((port, host, address.ip()))
+        })
     }
 
     /// The server that has this port, on a computer that has this address.
@@ -203,8 +215,8 @@ impl Cache {
     /// Whether this is the name of a service in use, or of the computer that it is on.
     pub fn is_in_use(&self, card: u32, name: &Name) -> bool {
         self.in_use.iter().any(|(_, instance, _)| {
-            let server = self.used_server(card, instance);
-            server.is_some_and(|(_, host)| instance == name || host == name)
+            let mut servers = self.used_servers(card, instance);
+            servers.any(|(_, host, _)| instance == name || host == name)
         })
     }
 
@@ -293,8 +305,10 @@ impl Cache {
             let Some(goes) = place_of_the_greediest(under_name, from) else {
                 return Learnt::Nothing;
             };
-            let gone = under_name[goes].record.clone();
-            self.remove(|of, c| of == card && c.record == gone);
+            if let Some(list) = self.names.get_mut(&key) {
+                let gone = list.remove(goes);
+                self.removed(vec![(card, gone)]);
+            }
         }
         let full = |all: Use| {
             all.records >= MAX_RECORDS
@@ -309,7 +323,7 @@ impl Cache {
             let cards: HashSet<_> = self.names.keys().map(|(card, _)| *card).collect();
             let used: HashSet<Key> = (self.in_use.iter())
                 .flat_map(|(_, name, _)| cards.iter().map(move |card| (*card, name)))
-                .filter(|(card, name)| self.used_server(*card, name).is_some())
+                .filter(|(card, name)| self.used_servers(*card, name).next().is_some())
                 .map(|(card, name)| (card, name.key()))
                 .collect();
             self.remove(|card, c| {
@@ -353,7 +367,16 @@ impl Cache {
             let old = list.extract_if(.., |c| gone(*card, c));
             removed.extend(old.map(|c| (*card, c)));
         }
-        let changed = !removed.is_empty();
+        if removed.is_empty() {
+            return false;
+        }
+        self.names.retain(|_, list| !list.is_empty());
+        self.removed(removed);
+        true
+    }
+
+    /// Counts these no more, and removes what nothing leads to without them.
+    fn removed(&mut self, mut removed: Vec<(u32, Cached)>) {
         while let Some((card, old)) = removed.pop() {
             let size = old.size();
             let service = usize::from(matches!(old.record.data, Data::Ptr(_)));
@@ -383,12 +406,11 @@ impl Cache {
                     !matches!(c.record.data, Data::Ptr(_)) && !left.lead_to(&c.record.data)
                 });
                 removed.extend(old.map(|c| (card, c)));
+                if list.is_empty() {
+                    self.names.remove(&key);
+                }
             }
         }
-        if changed {
-            self.names.retain(|_, list| !list.is_empty());
-        }
-        changed
     }
 
     /// Everything that was heard on this card.

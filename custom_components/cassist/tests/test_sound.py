@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from custom_components.cassist.tests.real_engine import SoundEngine
 
@@ -16,9 +17,9 @@ LENGTHS = {ONE: (7, 16), TWO: (7.7, 8.3), THREE: (5.7, 6.3), FOUR: (3.7, 4.3)}
 WINDOW = SoundEngine._WINDOW
 
 
-def tone(pitch, frames, start=0):
-    """Samples of one channel, as loud as the test files; 0 is silence."""
-    return [round(4096 * math.sin(2 * math.pi * pitch * at / 48000)) for at in range(start, start + frames)]
+def tone(pitch, frames, start=0, volume=SoundEngine.volume):
+    """Samples of one channel, as loud as the test files at this volume; 0 is silence."""
+    return [round(2896 * (volume / 100) ** 3 * math.sin(2 * math.pi * pitch * at / 48000)) for at in range(start, start + frames)]
 
 
 def read(samples):
@@ -43,6 +44,14 @@ class PitchTest(unittest.TestCase):
             for start in range(0, 48000, 161):
                 self.assertEqual(read(tone(pitch, WINDOW, start)), [pitch], (pitch, start))
         self.assertEqual(read([0] * WINDOW), [0])
+
+    def test_a_tone_that_does_not_fit_the_volume_is_none(self):
+        """The right pitch at the wrong level: too quiet to be heard, or as loud as nobody has set it."""
+        for expected in (100, 50, 35):
+            with patch.object(SoundEngine, "volume", expected):
+                for played in (100, 50, 35, 10):
+                    with self.subTest(expected=expected, played=played):
+                        self.assertEqual(read(tone(ONE, WINDOW, volume=played)), [ONE if played == expected else None])
 
     def test_a_piece_that_is_partly_silent_is_never_another_tone(self):
         for pitch in LENGTHS:
