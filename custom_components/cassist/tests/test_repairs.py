@@ -392,6 +392,15 @@ class RepairsTest(RuntimeCase):
         self.assertEqual(self.issues(), set())
 
     async def test_a_damaged_record_can_still_hold_the_token(self):
+        async def core_saves(*more):
+            """Write its file now, with these entries too, and not when its own timer comes."""
+            entries = self.hass.config_entries
+            with patch.object(entries, "_entries", type(entries._entries)(self.hass)):
+                for entry in more:
+                    entries._entries[entry.entry_id] = entry
+                entries._async_schedule_save()
+                await entries._store._async_handle_write_data()
+
         await self.live()
         await self.unload(self.entry)
         with (
@@ -409,6 +418,11 @@ class RepairsTest(RuntimeCase):
         self.assertIsNone(await self.pairings.pairing(handle))  # of no use, but there
         await issues.clear_deleted(self.hass)
         self.assertEqual(self.issues(), {"pairing_not_deleted"})
+        # As long as Core's file names the entry, which can be so for a second, the key stays.
+        await core_saves(self.entry)
+        await issues.tidy(self.hass)
+        self.assertTrue(await self.pairings.has(handle))
+        await core_saves()
         await issues.tidy(self.hass)
         self.assertFalse(await self.pairings.has(handle))
         self.assertEqual(self.issues(), set())
