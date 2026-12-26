@@ -339,7 +339,7 @@ final class StartScreen {
         }
         if (!known && chosen.answer() != null) {
             TextView words = activity.findViewById(R.id.steps_silent_text);
-            int text = chosen.answer() == Knock.Answer.DATES ? R.string.steps_dates : chosen.answer() == Knock.Answer.NOWHERE ? R.string.steps_nowhere : R.string.steps_silent;
+            int text = chosen.answer() == Knock.Answer.NOWHERE ? R.string.steps_nowhere : R.string.steps_silent;
             if (!activity.getString(text).contentEquals(words.getText())) words.setText(text);
             click(R.id.steps_again, start::askAgain);
             click(R.id.steps_type, () -> start.open(Start.Page.ADDRESS));

@@ -68,7 +68,7 @@ public final class PlayerLinkTest {
             + "\",\"connectionId\":\"" + ROOT + "\",\"binding\":\"direct_tls\",\"maxInFlight\":4}";
 
     @ClassRule public static final TemporaryFolder TEMPORARY = new TemporaryFolder();
-    private static Identity valid, expired, early, elsewhere;
+    private static Identity valid, expired, early, elsewhere, expiredElsewhere;
 
     private final List<Closeable> open = new ArrayList<>();
     private final List<Throwable> uncaught = Collections.synchronizedList(new ArrayList<>());
@@ -130,7 +130,8 @@ public final class PlayerLinkTest {
         expired = new Identity("expired", "127.0.0.1", "-10d", 1);
         early = new Identity("early", "127.0.0.1", "+10d", 1);
         elsewhere = new Identity("elsewhere", "127.0.0.2", "-1d", 30);
-        for (var one : List.of(valid, expired, early, elsewhere)) one.read();
+        expiredElsewhere = new Identity("expired-elsewhere", "127.0.0.2", "-10d", 1);
+        for (var one : List.of(valid, expired, early, elsewhere, expiredElsewhere)) one.read();
     }
 
     // The player
@@ -374,7 +375,7 @@ public final class PlayerLinkTest {
         PlayerRuntime runtime(boolean wasLive) throws Exception {
             var around = new PlayerRuntime.Around(() -> clock.getAsLong(), System::currentTimeMillis, () -> 0, (delay, work) -> () -> { });
             return on(() -> {
-                var runtime = new PlayerRuntime(opener(), around, () -> { }, Long.MAX_VALUE, wasLive);
+                var runtime = new PlayerRuntime(opener(), around, () -> { }, wasLive);
                 runtime.observe(views::add);
                 runtime.start();
                 return runtime;
@@ -651,18 +652,31 @@ public final class PlayerLinkTest {
     }
 
     @Test public void sendsNothingToAnUnprovenPeer() throws Exception {
-        for (var identity : List.of(valid, expired, early, elsewhere)) {
+        // Another key, whatever the dates are, and the right key for another address, whatever the dates are.
+        for (var identity : List.of(valid, expired, early, elsewhere, expiredElsewhere)) {
             var engine = new Engine(identity);
-            var client = new Client(engine.server.getLocalPort(), identity == valid ? elsewhere.pin : identity.pin, SocketFactory.getDefault());
+            boolean otherKey = identity != elsewhere && identity != expiredElsewhere;
+            var client = new Client(engine.server.getLocalPort(), otherKey ? elsewhere.pin : identity.pin, SocketFactory.getDefault());
             client.open();
             assertEquals(-1, firstByte(engine));
             client.refused(Refusal.NOT_CONFIRMED, 0);
         }
     }
 
+    /** For such a client the clocks do not matter: neither its own nor that of the engine. */
+    @Test public void theDatesOfTheCertificateDoNotCount() throws Exception {
+        for (String protocol : List.of("TLSv1.3", "TLSv1.2")) for (var identity : List.of(expired, early)) {
+            var engine = new Engine(identity);
+            engine.protocol = protocol;
+            var client = new Client(engine);
+            client.open();
+            assertEquals("the request comes", 'G', firstByte(engine));
+        }
+    }
+
     @Test public void sendsNothingToACopiedCertificate() throws Exception {
-        for (String protocol : List.of("TLSv1.3", "TLSv1.2")) {
-            var engine = new Engine(new Identity(valid, elsewhere));
+        for (String protocol : List.of("TLSv1.3", "TLSv1.2")) for (var copied : List.of(valid, expired, early)) {
+            var engine = new Engine(new Identity(copied, elsewhere));
             engine.protocol = protocol;
             var client = new Client(engine);
             client.open();

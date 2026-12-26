@@ -86,9 +86,11 @@ final class PairingPlayer implements Closeable {
                 + "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + secret(grant) + "\"}").getBytes(StandardCharsets.UTF_8));
     }
 
-    static String receipt() {
+    static String receipt() { return receipt(EXPIRES); }
+
+    static String receipt(long expires) {
         String body = "{\"controllerId\":\"c\",\"accessToken\":\"" + BEARER + "\",\"tokenType\":\"Bearer\",\"expiresAtUnixSeconds\":"
-                + EXPIRES + ",\"permission\":\"control\"}";
+                + expires + ",\"permission\":\"control\"}";
         return "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " + body.length() + "\r\n\r\n" + body;
     }
 

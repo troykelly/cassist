@@ -69,7 +69,6 @@ final class PlayerRuntime {
     private final Player.Opener opener;
     private final Around around;
     private final Memory memory;
-    private final long endsAtMillis;
     private final PlayerGuard guard;
     private final Alarm retry = new Alarm();
     private final Alarm live = new Alarm();
@@ -127,15 +126,12 @@ final class PlayerRuntime {
      * Starts blocked, because nobody knows whether an earlier run of the app left a command
      * without a reply. The first snapshot, which every command waits for anyway, is enough.
      *
-     * @param endsAtMillis the saved end of the pairing, since 1970
      * @param wasLive whether {@link Memory#wasLive} was ever called for this pairing
      */
-    PlayerRuntime(Player.Opener opener, Around around, Memory memory, long endsAtMillis,
-                  boolean wasLive) {
+    PlayerRuntime(Player.Opener opener, Around around, Memory memory, boolean wasLive) {
         this.opener = opener;
         this.around = around;
         this.memory = memory;
-        this.endsAtMillis = endsAtMillis;
         watched = wasLive;
         guard = new PlayerGuard(around.nanos(), true);
     }

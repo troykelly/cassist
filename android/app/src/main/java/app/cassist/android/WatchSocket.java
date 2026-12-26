@@ -94,21 +94,13 @@ final class WatchSocket implements AutoCloseable {
         private Unproven() { super("Engine identity not verified"); }
     }
 
-    /** It is the right engine at the right address, but the dates of its certificate do not fit: one of the two clocks is wrong. */
-    static final class WrongDates extends CertificateException {
-        private static final long serialVersionUID = 1L;
-        private WrongDates() { super("Engine certificate not valid now"); }
-    }
-
+    /**
+     * The key counts, and nothing else of the certificate but its address, which {@link #verifiedTls} checks. Its two dates
+     * do not: the engine renews it with the same key, so a date that does not fit only shows that a clock is wrong.
+     */
     static final class Pin implements X509TrustManager {
         private final byte[] bytes;
-        private final boolean datesLater;
-        /** With <code>datesLater</code>: the dates do not fit. The caller must refuse the connection. */
-        private volatile boolean wrongDates;
-        Pin(String pin) { this(pin, false); }
-        /** @param datesLater the handshake goes on, so that it is known first whether the peer holds the key */
-        private Pin(String pin, boolean datesLater) {
-            this.datesLater = datesLater;
+        Pin(String pin) {
             if (!pin.matches("[A-Za-z0-9_-]{43}")) throw new IllegalArgumentException("Invalid pin");
             bytes = Base64.getUrlDecoder().decode(pin);
             if (!Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).equals(pin))
@@ -126,11 +118,6 @@ final class WatchSocket implements AutoCloseable {
                 if (!MessageDigest.isEqual(bytes, MessageDigest.getInstance("SHA-256").digest(leaf.getPublicKey().getEncoded())))
                     throw new CertificateException("Engine fingerprint mismatch");
             } catch (GeneralSecurityException ex) { throw new CertificateException("Engine identity not verified", ex); }
-            try { leaf.checkValidity(); }
-            catch (CertificateException dates) {
-                if (!datesLater) throw dates;
-                wrongDates = true;
-            }
         }
     }
 
@@ -360,22 +347,11 @@ final class WatchSocket implements AutoCloseable {
         return false;
     }
 
+    /** The one check of a paired engine, for pairing, daily use, another address and the search. */
     static SSLSocket verifiedTls(Socket bound, String host, int port, String pin)
             throws IOException, GeneralSecurityException {
-        return verifiedTls(bound, host, port, new Pin(pin));
-    }
-
-    /** The same check, but the dates come last, as {@link WrongDates}: only for a search, which sends nothing and ends here. */
-    static void check(Socket bound, String host, int port, String pin) throws IOException, GeneralSecurityException {
-        var peer = new Pin(pin, true);
-        verifiedTls(bound, host, port, peer).close();
-        if (peer.wrongDates) throw new WrongDates();
-    }
-
-    private static SSLSocket verifiedTls(Socket bound, String host, int port, Pin peer)
-            throws IOException, GeneralSecurityException {
         SSLContext context = SSLContext.getInstance("TLS");
-        context.init(null, new X509TrustManager[]{peer}, RANDOM);
+        context.init(null, new X509TrustManager[]{new Pin(pin)}, RANDOM);
         SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(bound, host, port, true);
         try {
             SSLParameters params = tls.getSSLParameters();
@@ -390,7 +366,7 @@ final class WatchSocket implements AutoCloseable {
                     ciphers.add(cipher);
             params.setCipherSuites(ciphers.toArray(new String[0]));
             tls.setSSLParameters(params);
-            tls.startHandshake(); // Pin, SAN and certificate validity must pass before the bearer is written.
+            tls.startHandshake(); // The pin and possession of its key, then the address below, before the bearer is written.
             var leaf = (X509Certificate) tls.getSession().getPeerCertificates()[0];
             if (!names(leaf, host)) throw new javax.net.ssl.SSLPeerUnverifiedException("Engine SAN mismatch");
             return tls;

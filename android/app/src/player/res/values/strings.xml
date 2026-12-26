@@ -56,7 +56,7 @@
     <string name="not_confirmed_title">Cannot confirm your Cassist</string>
     <!-- One text with Home Assistant, read by ha-screens-ux and browser-pairing-review. The harmless ways come first, because a
          false device could otherwise get somebody to remove the true Cassist. -->
-    <string name="not_confirmed_text">What answers at the saved address did not prove that it is your Cassist. This app sent it nothing and stopped connecting. <b>Do not open that address in a browser until you know why.</b>\n\n1. Check the date and time on this phone and on the computer Cassist runs on. Then choose <b>Try again</b>.\n\n2. <b>If nobody set up Cassist anew, remove nothing.</b> Cassist may only have a new address. Get a new code at the computer Cassist runs on, or on Cassist’s page at another address that you already use. Do not take it from a page at the saved address. Then choose <b>Pair again</b>. Only the same Cassist as before is accepted.\n\n3. <b>Only if you, or somebody you asked, set up Cassist anew:</b> first get a new code at the computer Cassist runs on, or on Cassist’s page at the address shown after it was set up anew, and nowhere else. Only then open <b>Settings</b> below, choose <b>Remove Cassist from this phone</b>, and pair with the code within 5 minutes.\n\nIf you are not sure, remove nothing: ask the person who installed Cassist.</string>
+    <string name="not_confirmed_text">What answers at the saved address did not prove that it is your Cassist. This app sent it nothing and stopped connecting. <b>Do not open that address in a browser until you know why.</b>\n\n1. Choose <b>Try again</b>.\n\n2. <b>If nobody set up Cassist anew, remove nothing.</b> Cassist may only have a new address. Get a new code at the computer Cassist runs on, or on Cassist’s page at another address that you already use. Do not take it from a page at the saved address. Then choose <b>Pair again</b>. Only the same Cassist as before is accepted.\n\n3. <b>Only if you, or somebody you asked, set up Cassist anew:</b> first get a new code at the computer Cassist runs on, or on Cassist’s page at the address shown after it was set up anew, and nowhere else. Only then open <b>Settings</b> below, choose <b>Remove Cassist from this phone</b>, and pair with the code within 5 minutes.\n\nIf you are not sure, remove nothing: ask the person who installed Cassist.</string>
     <string name="update_title">Versions do not match</string>
     <string name="update_text">This app and the player do not understand each other. Update Cassist on the music computer, and this app.</string>
     <string name="no_answer_title">Cannot reach Cassist at home</string>
@@ -173,7 +173,6 @@
     <string name="steps_silent">This Cassist did not answer. You can scan its code all the same, or type its address.</string>
     <string name="steps_announced">Anybody in your network can announce a name and an address. Open the one below only if it is exactly the address that Cassist showed after the installation. If not, or if you do not know, do not open it: ask the person who installed Cassist.</string>
     <string name="steps_nowhere">Cassist could not be reached at an address that this phone may try. You can scan its code all the same, or type its address.</string>
-    <string name="steps_dates">The date and time of this phone or of the computer with Cassist may be wrong. Check both, then try again.</string>
     <string name="steps_add">Choose <b>Add a phone</b> there.</string>
     <string name="steps_scan">Scan the code with this phone.</string>
     <string name="browser_if">If your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly this one.</string>
@@ -223,7 +222,7 @@
     <string name="unreached_title">Cannot reach %1$s</string>
     <string name="unreached_text">Nothing answers at %1$s.\n\nIs that computer switched on, and is this phone on the same Wi‑Fi? A guest Wi‑Fi is often a separate network.\n\nIf that does not help, look in Cassist’s guide: %2$s</string>
     <string name="unproven_title">This is not the right Cassist</string>
-    <string name="unproven_text">What answers at %1$s could not prove that it is the Cassist of this code, so nothing was sent to it. Check the date and time on this phone and on the computer Cassist runs on.</string>
+    <string name="unproven_text">What answers at %1$s could not prove that it is the Cassist of this code, so nothing was sent to it. Check that the code and the address come from the same Cassist.</string>
     <string name="old_title">Update Cassist on the computer it runs on</string>
     <string name="old_text">This app needs a newer Cassist. The code was not used.\n\nInstall the updates on that computer. In Home Assistant: Settings, Updates. Or ask the person who set up Cassist.</string>
     <string name="store_title">This phone cannot save that now</string>

@@ -19,9 +19,7 @@ import java.util.function.Consumer;
  */
 final class Knock {
     enum Answer {
-        PASSED,
-        /** The right key at the right address, but the dates of the certificate do not fit. */
-        DATES, NONE,
+        PASSED, NONE,
         /** There is no address that this phone may try. */
         NOWHERE
     }
@@ -40,7 +38,6 @@ final class Knock {
     private Consumer<Ended> listener;
     private final ArrayDeque<Map.Entry<LocalOrigin, DirectLocalSession.Binding>> waiting = new ArrayDeque<>();
     private final Set<DirectLocalSession.Binding> open = new HashSet<>();
-    private boolean dates;
 
     /** <code>workers</code> may be asked for {@link #AT_ONCE} blocking tasks at the same time. */
     Knock(Handshake handshake, Executor workers, Executor lane, Random random) {
@@ -53,7 +50,6 @@ final class Knock {
     void start(String id, Collection<LocalOrigin> places, Nearby.Ways ways, Consumer<Ended> listener) {
         stop();
         this.listener = listener;
-        dates = false;
         var each = new ArrayList<>(ways.to(places).entrySet());
         if (each.isEmpty()) { end(new Ended(Answer.NOWHERE, null)); return; }
         Collections.shuffle(each, random); // Nobody who floods the network decides which ones are tried.
@@ -74,13 +70,12 @@ final class Knock {
             };
             try { workers.execute(work); } catch (RejectedExecutionException ending) { open.remove(way); }
         }
-        if (open.isEmpty()) end(new Ended(dates ? Answer.DATES : Answer.NONE, null));
+        if (open.isEmpty()) end(new Ended(Answer.NONE, null));
     }
 
     private void answered(String id, LocalOrigin place, DirectLocalSession.Binding way, Answer answer) {
         if (!open.remove(way)) return; // Of an earlier choice.
         way.invalidate();
-        dates |= answer == Answer.DATES;
         if (answer == Answer.PASSED) end(new Ended(answer, place)); else next(id);
     }
 

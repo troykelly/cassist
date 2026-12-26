@@ -177,8 +177,7 @@ final class Home {
                 var pairing = next.pairing();
                 start.nearby().own(pairing == null ? Map.of() : Map.of(pairing.pin(), ownName));
                 if (pairing != null) {
-                    runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing),
-                            pairing.expiresAtUnixSeconds() * 1000, pairing.wasLive());
+                    runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing), pairing.wasLive());
                     access = null;
                     goingBack = false;
                     above.clear();

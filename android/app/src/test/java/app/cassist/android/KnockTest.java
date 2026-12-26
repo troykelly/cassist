@@ -2,7 +2,6 @@ package app.cassist.android;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 import app.cassist.android.Knock.Answer;
@@ -19,7 +18,6 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -77,7 +75,7 @@ public final class KnockTest {
                 var host = WatchJson.obj(there);
                 String address = (String) host.get("address");
                 boolean right = "handshake".equals(host.get("answers")) && announced.equals(host.get("key")) && address.startsWith(host.get("certificateFor") + ":");
-                network.put(address, !right ? Answer.NONE : Boolean.FALSE.equals(host.get("datesFit")) ? Answer.DATES : Answer.PASSED);
+                network.put(address, right ? Answer.PASSED : Answer.NONE);
             }
             var subnets = new ArrayList<Subnet>();
             for (Object net : WatchJson.list(example.get("subnets"), 10)) {
@@ -103,7 +101,7 @@ public final class KnockTest {
             Object shown = expected.get("shown");
             assertEquals(what, shown, ended.get(0).place() == null ? null : ended.get(0).place().authority());
             String says = String.valueOf(expected.get("says"));
-            if (shown == null) assertEquals(what, says.contains("date") ? Answer.DATES : says.contains("may try") ? Answer.NOWHERE : Answer.NONE, ended.get(0).answer());
+            if (shown == null) assertEquals(what, says.contains("may try") ? Answer.NOWHERE : Answer.NONE, ended.get(0).answer());
             assertTrue(what, used.size() <= Knock.MOST && most <= Knock.AT_ONCE);
             if (expected.containsKey("connections")) assertEquals(what, expected.get("connections"), new WatchJson.Num("" + used.size()));
         }
@@ -191,11 +189,11 @@ public final class KnockTest {
         }
     }
 
-    @Test public void wrongDatesAreToldOnlyForTheRightKey() throws Exception {
+    @Test public void theDatesDoNotCountButTheKeyDoes() throws Exception {
         try (var server = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             var heard = serve(server, old);
-            assertEquals(Answer.DATES, at(server, old.pin));
-            assertNotEquals("nothing after the handshake", Boolean.TRUE, Optional.ofNullable(heard.get(PairingPlayer.PATIENCE_MS, TimeUnit.MILLISECONDS)).map(bytes -> bytes > 0).orElse(false));
+            assertEquals(Answer.PASSED, at(server, old.pin));
+            assertEquals("bytes after the handshake", Integer.valueOf(0), heard.get(PairingPlayer.PATIENCE_MS, TimeUnit.MILLISECONDS));
             serve(server, old);
             assertEquals(Answer.NONE, at(server, identity.pin));
         }
