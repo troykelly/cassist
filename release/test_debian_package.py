@@ -254,7 +254,11 @@ class FileTests(unittest.TestCase):
         self.assertEqual(len(service["ExecStart"]), 1)
         first, *words = service["ExecStart"][0].split()
         self.assertEqual(first, "/usr/lib/cassist/start")
-        may = re.findall(r'"path-beneath:\$change:(\S+)"', (SOURCE / f"root{first}").read_text())
+        # Not the question whether the kernel can do it, which starts only "true".
+        limits = re.search(r"(?s)\nlimited\(\) \{\n(.*?)\n\}\n", (SOURCE / f"root{first}").read_text())[1]
+        may = re.findall(r'"path-beneath:\$change:(\S+)"', limits)
+        self.assertEqual(limits.count("--landlock-rule"), len(may) + 1)
+        self.assertIn("--landlock-rule path-beneath:write-file:/dev ", limits)
         self.assertEqual(may, [f"/var/lib/{service['StateDirectory'][0]}", f"/var/cache/{service['CacheDirectory'][0]}",
                                service["BindPaths"][0], "/tmp", "/var/tmp"])
         self.assertEqual("/" + BUILT["cassist-engine"][0], words[0])
@@ -349,17 +353,40 @@ class FileTests(unittest.TestCase):
         self.assertEqual({seen["without"][name] for name in ("read", "new", "change", "cut", "folder", "link", "pipe",
                                                              "rename")}, {"yes"})
 
-    def test_a_kernel_without_landlock_starts_it_all_the_same_and_says_so(self):
-        said = "This computer's kernel cannot stop Cassist from writing on drives plugged in later."
-        with tempfile.TemporaryDirectory() as scratch:
-            Path(scratch, "setpriv").write_text("#!/bin/sh\necho 'setpriv: landlock: not supported' >&2\nexit 1\n")
-            Path(scratch, "setpriv").chmod(0o755)
-            done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start", "echo", "it runs", "a  b"],
-                                  capture_output=True, text=True, env={"PATH": f"{scratch}:/usr/bin:/bin"})
-        self.assertEqual((done.returncode, done.stdout), (0, "it runs a  b\n"))
-        self.assertTrue(done.stderr.startswith(said), done.stderr)
-        self.assertIn(done.stderr, (SOURCE / "root/usr/bin/cassist").read_text().replace(' >&2', "").replace(
-            '    echo "', "").replace('"\n', "\n"))
+    def test_a_kernel_without_all_of_landlock_starts_it_all_the_same_and_says_so(self):
+        said = ("This computer's kernel cannot stop Cassist from writing on drives plugged in later. "
+                "Mount them read-only.\n")
+        # The second is an older kernel, which has Landlock, but not each right that is asked for.
+        for refuse in ("*", "*truncate*"):
+            for words, out in ((["echo", "it runs", "a  b"], "it runs a  b\n"), ([], "")):
+                with self.subTest(refuse, words=words), tempfile.TemporaryDirectory() as scratch:
+                    Path(scratch, "setpriv").write_text(
+                        f"#!/bin/sh\ncase \"$*\" in {refuse}) echo 'setpriv: landlock' >&2; exit 1 ;; esac\n"
+                        'while [ "$1" != true ] && [ "$1" != echo ]; do shift; done\nexec "$@"\n')
+                    Path(scratch, "setpriv").chmod(0o755)
+                    done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start", *words], capture_output=True,
+                                          text=True, env={"PATH": f"{scratch}:/usr/bin:/bin"})
+                    self.assertEqual((done.returncode, done.stdout, done.stderr), (0, out, said))
+        self.assertIn('if [ "$word" = status ]; then /usr/lib/cassist/start; fi',
+                      (SOURCE / "root/usr/bin/cassist").read_text())
+
+    def test_a_missing_folder_is_not_called_a_weak_kernel(self):
+        probe = subprocess.run(["setpriv", "--landlock-access", "fs:truncate", "true"], capture_output=True)
+        if probe.returncode:
+            self.skipTest("needs Landlock")
+        self.assertFalse(Path("/var/lib/cassist/state").exists())
+        done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+
+    def test_systemd_waits_for_no_word_that_cannot_reach_it(self):
+        """The unit hides /run. Without that one socket, systemd would end a healthy engine, or never see it start."""
+        for path in (SOURCE / "root/usr/lib/systemd/system").glob("*.service"):
+            service = unit(path.name)
+            shown = " ".join(service.get("BindReadOnlyPaths", []) + service.get("BindPaths", [])).split()
+            self.assertFalse({"/run", "/run/systemd", "-/run/systemd/notify"} & set(shown), path.name)
+            if service["Type"] == ["notify"] or "WatchdogSec" in service:
+                self.assertIn("/run/systemd/notify", shown, path.name)
+                self.assertEqual(service["Type"], ["notify"], path.name)
 
     def test_there_is_no_sound_card(self):
         """Decided by the owner: Cassist does not play to local speakers."""
