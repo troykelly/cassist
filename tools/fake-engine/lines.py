@@ -41,6 +41,7 @@ OFFERS = {'of-1': {'kind': 'cast_device', 'direction': 'output', 'name': 'Synthe
           'of-2': {'kind': 'cast_device', 'direction': 'output', 'name': 'Synthetic attic', 'detail': 'Synthetic speaker, 192.0.2.42', 'settings': {}},
           'of-3': {'kind': 'aes67', 'direction': 'output', 'name': 'Synthetic hall', 'detail': '192.0.2.41', 'settings': {'address': '239.0.0.41'}, 'sameAs': 'of-1'},
           'of-4': {'kind': 'aes67', 'direction': 'output', 'name': 'Synthetic desk', 'settings': {'address': '239.0.0.44'}, '_nameless': True}}
+MOVED = {'kind': 'aes67', 'direction': 'output', 'name': 'Synthetic desk', 'settings': {'address': '239.0.0.99'}, '_nameless': True}  # `of-4` at another address: a new offer.
 LATER = {'kind': 'cast_device', 'direction': 'output', 'name': 'Synthetic cellar', 'detail': 'Synthetic speaker, 192.0.2.45', 'settings': {}}
 TREE = {'/srv': ['books', 'closed', 'many', 'music'], '/srv/music': ['Early tide', 'Night signals'], '/srv/music/Early tide': [], '/srv/music/Night signals': [], '/srv/books': [],
         '/srv/many': [f'Synthetic folder {n}' for n in range(1, 451)], '/media': ['drive'], '/mnt': []}
@@ -192,8 +193,9 @@ class Setup:
                 new[key] = made[key] = secrets.token_urlsafe(24)
             else:
                 new.pop(key, None)
-        if set(new.items()) - set(secret.items()) and not self.secrets_work:
-            self.refuse('secret_not_kept')
+        if made or any(given.get(key) is not None for key in keys):  # Never only if it is another one: that would tell whether a guess was right.
+            if not self.secrets_work:
+                self.refuse('secret_not_kept')
         return new, made
 
     def twin(self, form, settings, but=None):
@@ -207,7 +209,7 @@ class Setup:
         return any(route['state'] == 'playing' and id in (route['from'], route['to']) for route in self.data['routes'].values())
 
     def can_keep(self, body):
-        if self.kept and not body.get('check'):
+        if self.kept:
             self.refuse('settings_not_kept')
 
     def put(self, new):
@@ -216,7 +218,9 @@ class Setup:
         self._commit(new, self.data)
         self._new_setup()
 
-    def target(self, id):
+    def target(self, id, direction):
+        if id is not None and direction == 'output':
+            self.refuse('invalid_request', 'startOn')
         if id is not None and id not in self.data['outputs'] and id not in self.data['groups']:
             self.refuse('not_found', 'startOn', id)
 
@@ -237,22 +241,24 @@ class Setup:
         offer, given = None, body.get('settings', {})
         if 'offer' in body:
             offer = self.offers.get(body['offer']) or self.refuse('not_found', 'offer', body['offer'])
-            if offer.get('line'):
-                self.refuse('already_there', 'offer', offer['line'])
+            pair = {body['offer'], offer.get('sameAs')}
+            for id, one in self.offers.items():
+                if one.get('line') and pair & {id, one.get('sameAs')} - {None}:
+                    self.refuse('already_there', 'offer', one['line'])
             given = {**offer['settings'], **given}
         direction = (offer or body)['direction']
         form = form_of((offer or body)['kind'], direction)
         if not form or not form.get('available', True) or not offer and not form.get('typed', True):
             self.refuse('kind_unavailable', 'kind')
-        self.target(body.get('startOn'))
+        self.target(body.get('startOn'), direction)
         found, settings = self.faults(form, given, {}, {}, body.get('confirm', []))
         if found:
             self.refuse('fields_invalid', fields=found)
         if there := self.twin(form, settings):
             self.refuse('already_there', id=there)
+        secret, made = self.store(form, given, {})
         if body.get('check'):
             return {'changed': False}
-        secret, made = self.store(form, given, {})
         id, new, called = self._new('out' if direction == 'output' else 'in'), copy.deepcopy(self.data), body.get('name') or offer['name']
         if direction == 'output':
             new['outputs'][id] = self._output_of(id, called, form['kind'], 50 if form['kind'] == 'cast_device' else None, True)
@@ -293,27 +299,27 @@ class Setup:
         self.can_keep(body)
         line, id = self.line(body), body['id']
         form, given = form_of(line['kind'], line['direction']), body.get('settings', {})
-        self.target(body.get('startOn'))
+        self.target(body.get('startOn'), line['direction'])
         found, settings = self.faults(form, given, line['settings'], line['secrets'], body.get('confirm', []))
         if found:
             self.refuse('fields_invalid', fields=found)
         if settings != line['settings'] and (there := self.twin(form, settings, id)):
             self.refuse('already_there', id=there)
         on = body.get('enabled', line['enabled'])
-        secret, made = self.store(form, given, line['secrets']) if not body.get('check') else (line['secrets'], {})
-        opens = filled(form, settings) != filled(form, line['settings']) or secret != line['secrets']
+        secret, made = self.store(form, given, line['secrets'])
+        sent = secret != line['secrets'] or any(field['type'] == 'secret' and given.get(field['key']) is not None for field in form['fields'])
+        opens = filled(form, settings) != filled(form, line['settings']) or sent
         falls = [id] if self.sounds(id) and (opens or not on) else []
         if body.get('check'):
             return {'changed': False, **({'interrupts': falls} if falls else {})}
         if falls and body.get('ifBusy') != 'replace':
             self.refuse('in_use', 'ifBusy', id)
         before, new = self.show_line(id), copy.deepcopy(self.data)
-        line.update(settings=settings, turn=line['turn'] + (secret != line['secrets']), secrets=secret, startOn=body.get('startOn', line['startOn']))
+        line.update(settings=settings, turn=line['turn'] + sent, secrets=secret, startOn=body.get('startOn', line['startOn']))
         new['inputs' if line['direction'] == 'input' else 'outputs'][id]['name'] = body.get('name', before['name'])
         self.switch(new, id, on)
         if opens and line['direction'] == 'input' and on:
             new['inputs'][id].update(state='waiting', reason='no_sender')
-        self.data['inputs' if line['direction'] == 'input' else 'outputs']  # The old one is compared in `put`.
         self._settle(new)
         self._revise(new)
         self._commit(new, self.data)

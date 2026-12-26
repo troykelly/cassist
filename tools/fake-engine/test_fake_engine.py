@@ -314,6 +314,19 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.ask('transport', {'input': player, 'action': 'play'}, line=('a', 199_900))['code'], 'newer_command')
         self.assertNotIn('code', self.ask('transport', {'input': player, 'action': 'play'}, line=('b', 10)))
 
+    def test_two_tabs_of_one_browser_do_not_hide_each_other(self):
+        self.apply(play())
+        self.now += 100
+        act = lambda action, *line: self.ask('transport', {'input': 'in-1', 'action': action}, line=line)
+        act('stop', 'a', 10_400)
+        self.now += 0.1
+        act('pause', 'b', 5)
+        self.now += 0.1
+        self.assertEqual(act('play', 'a', 10_300)['code'], 'newer_command')
+        self.assertNotIn('code', act('play', 'a', 10_500))
+        self.assertNotIn('code', act('stop', 'a', 10_450))  # Overtaken, and done all the same.
+        self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
+
     def test_in_one_connection_a_wish_that_waited_is_older_than_it_was_sent(self):
         self.apply(play())
         self.now += 100
@@ -1039,6 +1052,19 @@ class Lines(Rules):
         everything = [*answers, self.ask('lines', {}), self.ask('state', {}), self.ask('log', {}), self.ask('details', {'id': one['id']})]
         self.assertNotIn(mark, json.dumps(everything))
 
+    def test_a_right_guess_looks_like_a_wrong_one(self):
+        self.engine.offers = {}
+        seen = []
+        for guess in ('SYNTHETIC-SECRET-1', 'SYNTHETIC-SECRET-2'):
+            one = self.camera(password='SYNTHETIC-SECRET-1', url=f'rtsp://192.0.2.3{len(seen)}/a')
+            self.apply({'kind': 'route', 'from': one['id'], 'to': 'out-studio', 'ifBusy': 'mix'})
+            self.engine.pretend(one['id'], sending=True)
+            body = {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'password': guess}}
+            checked, busy, done = self.ask('change_line', {**body, 'check': True}), self.ask('change_line', body), self.ask('change_line', {**body, 'ifBusy': 'replace'})
+            self.assertNotEqual(done['line']['revision'], one['line']['revision'])
+            seen.append((checked['interrupts'] == [one['id']], busy['code'], set(done), done['interrupts'] == [one['id']], self.engine.setup_at() != ''))
+        self.assertEqual(seen, [(True, 'in_use', {'line', 'interrupts'}, True, True)] * 2)
+
     def test_a_secret_that_is_made_is_said_once(self):
         one = self.camera(token=None)
         made = one['made']['token']
@@ -1085,6 +1111,9 @@ class Lines(Rules):
         one = self.ask('add_line', {'offer': 'of-1'})
         self.assertEqual((one['line']['name'], set(self.state()['outputs']) - before), ('Synthetic hall', {one['id']}))
         self.assertEqual((self.ask('add_line', {'offer': 'of-1'})['code'], self.ask('add_line', {'offer': 'of-9'})['code']), ('already_there', 'not_found'))
+        twin = self.ask('add_line', {'offer': 'of-3'})
+        self.assertEqual((twin['code'], twin['id']), ('already_there', one['id']))
+        self.assertEqual(self.ask('add_line', {'offer': 'of-2', 'startOn': 'out-kitchen'})['code'], 'invalid_request')
         self.assertEqual(self.ask('leave_offer', {'offer': 'of-2', 'left': True}), {})
         self.assertEqual(self.ask('leave_offer', {'offer': 'of-2', 'left': True}), {'changed': False})
         self.assertEqual(self.ask('leave_offer', {'offer': 'of-4', 'left': True})['code'], 'unsupported')
@@ -1093,6 +1122,14 @@ class Lines(Rules):
         self.assertNotIn('offersWaiting', self.ask('state', {}))  # The twin of the first one does not count.
         self.ask('remove_line', {'id': one['id'], 'revision': self.lines()[one['id']]['revision']})
         self.assertTrue(self.ask('state', {})['offersWaiting'])
+
+    def test_a_device_that_was_found_twice_is_set_up_once(self):
+        for first, second in (('of-1', 'of-3'), ('of-3', 'of-1')):
+            self.setUp()
+            self.engine.offers = json.loads(json.dumps(fake.lines.OFFERS))
+            id = self.ask('add_line', {'offer': first})['id']
+            again = self.ask('add_line', {'offer': second})
+            self.assertEqual((again['code'], again['id']), ('already_there', id))
 
     def test_searching_finds_one_more_and_is_news(self):
         self.assertNotIn('looking', self.ask('offers', {}))
@@ -1108,11 +1145,15 @@ class Lines(Rules):
         self.engine.kept = 'not_reachable'
         self.assertEqual(self.ask('state', {})['settingsKept'], 'not_reachable')
         self.assertEqual([self.add()['code'], self.ask('add_folder', {'path': '/srv/music'})['code'], self.ask('remove_line', {'id': 'in-studio', 'revision': self.lines()['in-studio']['revision']})['code']], ['settings_not_kept'] * 3)
-        self.assertEqual(self.add(check=True), {'changed': False})
+        self.assertEqual(self.add(check=True)['code'], 'settings_not_kept')
         self.assertNotIn('code', self.apply(play()))  # Music goes on.
-        self.engine.kept, self.engine.secrets_work = None, False
-        self.assertEqual(self.camera(password='SYNTHETIC-SECRET-1')['code'], 'secret_not_kept')
-        self.assertNotIn('code', self.camera())
+        self.engine.kept = None
+        one = self.camera(password='SYNTHETIC-SECRET-1')
+        self.engine.secrets_work = False
+        for guess in ('SYNTHETIC-SECRET-1', 'SYNTHETIC-SECRET-2'):
+            for check in (True, False):
+                self.assertEqual(self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'password': guess}, 'check': check})['code'], 'secret_not_kept')
+        self.assertNotIn('code', self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'password': None}}))
 
     def test_music_folders(self):
         look = lambda path, **more: self.ask('look_in_folder', {'path': path, **more})
@@ -1307,6 +1348,9 @@ class Wire(unittest.TestCase):
         event = client.until(lambda one: one['type'] == 'watchEvent')
         self.assertEqual((event['offersWaiting'], event['settingsKept'], 'setupAt' in event), (True, 'not_reachable', True))
         client.acknowledge(event)
+        self.http('POST', '/fake/found', {'works': True, 'moved': True})
+        found = {one['offer']: one['settings'] for one in self.http('POST', '/v1/router/offers', {})[1]['offers']}
+        self.assertEqual(('of-4' in found, found['of-6']), (False, {'address': '239.0.0.99'}))  # Another address is another offer.
         self.http('POST', '/fake/found', {'works': False})
         self.http('POST', '/fake/settings', {'kept': None})
         event = client.until(lambda one: one['type'] == 'watchEvent' and 'settingsKept' not in one)
@@ -1728,6 +1772,15 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.send('pair', body)[1], 'code_not_valid')
         self.assertTrue(self.send('session')[1]['paired'])
 
+    def test_a_removal_that_was_not_saved_does_not_survive_a_restart(self):
+        self.begin_page(pairing=True)
+        self.pair()
+        self.http('POST', '/fake/disk', {'works': False})
+        self.assertEqual(self.send('leave', {})[1], {'saved': 'not_on_disk'})
+        self.assertEqual(self.send('session', {})[1], {'paired': False, 'leaving': True})
+        self.http('POST', '/fake/restart', {})
+        self.assertEqual(self.send('session', {})[1], {'paired': True, 'right': 'setup'})
+
     def test_leaving_while_the_disk_does_not_work(self):
         self.begin_page(pairing=True)
         self.pair()
@@ -1767,6 +1820,21 @@ class Wire(unittest.TestCase):
         self.assertEqual(turn(40, 10, second), 200)
         self.assertEqual(self.send('request', {'op': 'router.state', 'stream': first, 'sentMs': 1, 'body': {}})[0].status, 200)
         stream.close()
+
+    def test_nothing_plays_after_a_stop_that_names_no_stream(self):
+        self.begin_page()
+        old, other = self.stream('a'), self.stream('b')
+        first, second = self.line(old)['stream'], self.line(other)['stream']
+        self.ask('apply', changes=[play()])
+        send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+        self.assertEqual(send('stop')[0].status, 200)  # After a sleep the page trusts its clock no more.
+        for stream in (first, second):
+            self.assertEqual(send('play', stream=stream, sentMs=1)[1], 'not_received')
+        self.assertEqual((self.ends(old), self.ends(other)), ('resync_required', 'resync_required'))
+        new = self.line(self.stream('a'))['stream']
+        self.assertEqual(send('play', stream=new, sentMs=1)[0].status, 200)
+        self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
+        self.assertEqual(len(self.server.streams()), 1)
 
     def test_the_stream_of_another_browser_says_nothing(self):
         self.begin_page(pairing=True)
