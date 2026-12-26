@@ -20,9 +20,13 @@ an origin can act as the customer who is signed in there. So the landing page mu
 static, with a strict content security policy and no script of a third party. The Cast
 receiver page must load Google's script. It gets a host of its own, without cookies.
 
-One Custom Domain for each host is still enough. "Dedicated" below means that exactly
-one Worker answers the whole host: the portal's Worker also carries the landing page's
-static files. No other Worker, route or project may answer on that host.
+Each host has one Worker route for the whole host, such as `staging.cassist.app/*`, and
+one proxied DNS record that is declared in `aperim/dns`. No Custom Domain: Cloudflare
+would then make the DNS record itself, outside of the repository that manages the zone.
+"Dedicated" below means that exactly one Worker answers the whole host: the portal's
+Worker also carries the landing page's static files. No other Worker, route or project
+may answer on that host. A route also answers plain HTTP, so HTTP must lead to HTTPS
+before a request reaches the Worker.
 
 ## Constraints and decision
 
@@ -78,9 +82,9 @@ boundary, not by itself attestation of external facts.
 Release admission must distinguish approved intent from separately obtained
 provider observations, with exact environment, account/zone, origin/hostname,
 Worker identity/generation and immutable release/registration binding. Use a
-dedicated [Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
-with verified exact hostname and TLS, no workers.dev, preview URLs, wildcard
-routes, alternate domain, or public/internal service route to the handler.
+dedicated [route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+with verified exact hostname and TLS, no workers.dev, preview URLs, routes with a
+wildcard in the hostname, alternate domain, or public/internal service route to the handler.
 Review route precedence, Worker-to-Worker calls, same-zone dispatch and route
 chains explicitly; WAF execution on the original browser request is not a
 private handler authorization guarantee. There must be no bypass through a

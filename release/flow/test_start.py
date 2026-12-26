@@ -136,8 +136,9 @@ class StartTest(unittest.TestCase):
     # One list: what decides, and what the owner approves
 
     def test_owners_and_list_are_the_same_in_this_repository(self):
+        self.assertFalse(start.OWNED & start.STAGING)
         start.check_owners((ROOT / ".github/CODEOWNERS").read_text())
-        for path in start.OWNED:
+        for path in start.OWNED | start.STAGING:
             self.assertTrue((ROOT / path).exists() or path == ".github/workflows/release-build.yml", path)
         self.assertLessEqual({path for path in start.MODULES.values() if path}, start.OWNED)
 

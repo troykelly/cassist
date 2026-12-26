@@ -92,6 +92,9 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/customer/pages.test.mjs \
   cloud/customer/portal-http.test.mjs \
   cloud/customer/portal-session.test.mjs \
+  cloud/customer/staging/begin.test.mjs \
+  cloud/customer/staging/deliver.test.mjs \
+  cloud/customer/staging/site.test.mjs \
   cloud/customer/stripe-event.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/app-admission.test.mjs \
