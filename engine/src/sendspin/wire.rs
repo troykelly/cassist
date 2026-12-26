@@ -30,7 +30,7 @@ use serde::{Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use table::{commands, messages, object};
 use words::words;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes of a message in the clear (§8).
 pub const MAX_CLEAR: usize = 16_384;
@@ -118,7 +118,8 @@ impl<const N: usize> Serialize for Raw<N> {
     }
 }
 
-/// A secret of 32 bytes. Copies of it can stay in the memory of the JSON reader and writer.
+/// A secret of 32 bytes. Copies of it can stay in the memory of the JSON reader, and in what a
+/// writer has made, unless whoever asked for that wipes it.
 #[derive(Clone)]
 pub struct Secret(pub [u8; 32]);
 
@@ -149,7 +150,7 @@ impl std::fmt::Debug for Secret {
 
 impl Serialize for Secret {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        Raw(self.0).serialize(serializer)
+        serializer.serialize_str(&Zeroizing::new(Raw(self.0).text()))
     }
 }
 

@@ -23,7 +23,8 @@ order of a connection ([`connection`](src/sendspin/connection.rs)), and the stor
   that can be left out. A key that comes twice, or an eleventh level, is an error.
 - **Limits of our own,** as any device at home can send: 64 KiB for a message in JSON, checked before it is read, and
   1 MiB for any other. A number that is too large for JSON readers, such as `1e400`, closes the connection, even where the
-  specification would ignore its field.
+  specification would ignore its field. So does a time that does not fit into 64 bits. Other numbers without a range of their
+  own become the nearest that fits.
 - **What has to be ignored is left out here,** without a look at what it holds: unknown messages, fields and codecs,
   objects of roles that are not active, commands that were not offered, late messages of a pairing that is over. So the
   reader is told what is active and offered (`Expect`).

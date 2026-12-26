@@ -867,6 +867,20 @@ fn values_out_of_range_close_the_connection() {
     };
     assert_eq!(read.player.unwrap().supported_formats, []);
 
+    // Fields without a range of their own take any integer, however large.
+    let capacity = "/player@v1_support/buffer_capacity";
+    for (value, expected) in [(json!(1e20), u32::MAX), (json!(-1e20), 0), (json!(-1), 0)] {
+        let Ok(Some(Client::Hello(read))) = hello(capacity, value) else {
+            panic!("not read");
+        };
+        assert_eq!(read.player.unwrap().buffer_capacity, expected);
+    }
+    assert!(state("/visualizer/rate_max", json!(1e20)).is_ok());
+    assert_eq!(
+        state("/visualizer/rate_max", json!(-1e20)),
+        Err(What::Value)
+    );
+
     let clear = json!({"server_transmitted": 1, "roles": ["artwork"]});
     assert_eq!(
         from_server("stream/clear", clear).unwrap_err().what,

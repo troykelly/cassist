@@ -69,8 +69,10 @@ pub enum Json {
     Flag(bool),
     /// Every number without a fraction, however it is written.
     Integer(i64),
-    /// One that does not fit. No field has use for it, and every one refuses it.
-    Huge,
+    /// One that does not fit.
+    Huge {
+        is_negative: bool,
+    },
     Fraction,
     Text(String),
     List(Vec<Json>),
@@ -202,7 +204,7 @@ pub fn flag(json: &Json) -> Result<bool> {
 pub fn integer(range: RangeInclusive<i64>) -> impl Fn(&Json) -> Result<i64> {
     move |json| match json {
         Json::Integer(number) if range.contains(number) => Ok(*number),
-        Json::Integer(_) | Json::Huge => Err(Fault::VALUE),
+        Json::Integer(_) | Json::Huge { .. } => Err(Fault::VALUE),
         _ => Err(Fault::TYPE),
     }
 }
@@ -214,12 +216,18 @@ pub fn whole(json: &Json) -> Result<i64> {
 /// Any integer, moved into the range of an `u32`. For fields to which the specification gives no
 /// range: an odd value is no fault there, but fits nothing either.
 pub fn small(json: &Json) -> Result<u32> {
+    if let Json::Huge { is_negative } = json {
+        return Ok(if *is_negative { 0 } else { u32::MAX });
+    }
     whole(json).map(|number| number.clamp(0, u32::MAX.into()) as u32)
 }
 
 /// At least so much. One that is too large becomes the largest.
 pub fn from(least: i64) -> impl Fn(&Json) -> Result<u32> {
-    move |json| integer(least..=i64::MAX)(json).map(|number| number.min(u32::MAX.into()) as u32)
+    move |json| match json {
+        Json::Huge { is_negative: false } => Ok(u32::MAX),
+        _ => integer(least..=i64::MAX)(json).map(|number| number.min(u32::MAX.into()) as u32),
+    }
 }
 
 /// So many of them.
@@ -296,7 +304,8 @@ impl<'de> Visitor<'de> for Tree {
     }
 
     fn visit_u64<E>(self, value: u64) -> std::result::Result<Json, E> {
-        Ok(value.try_into().map_or(Json::Huge, Json::Integer))
+        let huge = Json::Huge { is_negative: false };
+        Ok(value.try_into().map_or(huge, Json::Integer))
     }
 
     fn visit_f64<E>(self, value: f64) -> std::result::Result<Json, E> {
@@ -307,7 +316,9 @@ impl<'de> Visitor<'de> for Tree {
         } else if (-END..END).contains(&value) {
             Json::Integer(value as i64)
         } else {
-            Json::Huge
+            Json::Huge {
+                is_negative: value < 0.0,
+            }
         })
     }
 

@@ -104,6 +104,11 @@ impl<W: Word> Set<W> {
         Self(self.0 & !other.0, PhantomData)
     }
 
+    /// Those that are in one of them, or in both.
+    pub fn either(self, other: Self) -> Self {
+        Self(self.0 | other.0, PhantomData)
+    }
+
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
