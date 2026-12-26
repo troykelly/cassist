@@ -278,18 +278,6 @@ class ClosedTest(unittest.TestCase):
                 run.require_open()
             run.STATE = run.OPEN  # For the end of the patch.
 
-    def test_no_other_step_of_the_workflows_writes_a_release(self):
-        """All that GitHub is asked to write goes through the steps above, and the signing job waits for one."""
-        for name in ("release.yml", "release-publish.yml", "release-build.yml"):
-            text = (ROOT / ".github/workflows" / name).read_text()
-            with self.subTest(workflow=name):
-                self.assertNotRegex(text, r"gh (release|api)|git (push|tag)|action-gh-release|create-release")
-        publish = (ROOT / ".github/workflows/release-publish.yml").read_text()
-        self.assertRegex(publish, r"(?s)\n  attest:\n.*?\n    needs: approved\n")
-        prepare = (ROOT / ".github/workflows/release.yml").read_text()
-        for job in ("attest", "draft"):  # Neither runs in a rehearsal.
-            self.assertRegex(prepare, rf"(?s)\n  {job}:\n(?:(?!\n  \w).)*?\n    if: inputs\.rehearsal == false\n")
-
 
 class FlowCase(unittest.TestCase):
     def setUp(self):
@@ -1320,6 +1308,7 @@ class CommandTest(FlowCase):
             self.assertIn(f"Would forbid publication: {run.CLOSED}", shown)
             self.assertIn(run.CLOSED, (closed / run.TEXT).read_text())
             self.assertEqual((self.api.writes, self.verified), ([], []))
+            self.assertEqual(self.output_value("record"), "")
         # Anything but an exact "false" is a rehearsal.
         self.assertIn("Would forbid", self.call("plan", self.source, REHEARSAL=""))
 

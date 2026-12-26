@@ -377,7 +377,8 @@ def main(argv=None):
                 if blockers.rehearsal:
                     text = rehearsal_text(blockers) + records.pull_request(entry, rehearsal=True)
                 write_files(args.output, {**files, RECORD: records.encode(entry), TEXT: text.encode()})
-                set_output("record", records.sha256(records.encode(entry)))
+                if not blockers.rehearsal:  # Without a checksum, nothing can be signed.
+                    set_output("record", records.sha256(records.encode(entry)))
                 summary(text)
             for reason in dict.fromkeys(blockers):
                 print(f"Would forbid publication: {reason}")

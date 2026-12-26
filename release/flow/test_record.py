@@ -375,8 +375,10 @@ class WorkflowTest(unittest.TestCase):
         head, jobs = self.jobs(records.PUBLISH)
         self.assertIn("branches: [main]\n    paths: ['release/releases/*.json']\n\n", head)
         self.assertNotIn("workflow_dispatch", head)
+        self.assertNotIn("continue-on-error", (ROOT / records.PUBLISH).read_text())
         for name, before in (("attest", "approved"), ("publish", "attest"), ("check", "publish")):
             self.assertIn(f"    needs: {before}\n", jobs[name])
+            self.assertNotRegex(jobs[name], r"(?m)^    if:")  # Such as always(), after a refusal.
 
     def test_hosted_test_jobs_are_called_once_they_have_a_minimum(self):
         _, jobs = self.jobs(records.PREPARE)
