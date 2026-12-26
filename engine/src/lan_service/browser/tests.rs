@@ -114,7 +114,9 @@ fn a_browser_pairs_and_stays_paired_after_a_restart() {
     let second = cookie(&page.pair(&code, 2, ""));
     let id = service.paired_controllers().unwrap()[0].grant_id;
     assert!(service.revoke_grant(id).unwrap());
-    assert_eq!(page.session(&with(&second)), json!({"paired": false}));
+    // The same if somebody else removed it, and that is not saved yet.
+    let leaving = json!({"paired": false, "leaving": true});
+    assert_eq!(page.session(&with(&second)), leaving);
     assert_eq!(status(&page.pair(&code, 2, "")), 403);
 }
 
@@ -445,4 +447,268 @@ fn a_connection_that_is_not_from_here_uses_up_only_the_tries_of_the_network() {
     assert!(authority
         .try_browser_code(now, Typist::Here, "2222-2222")
         .is_ok());
+}
+
+/// The access ends at once. The cookie stays until that is saved: it opens nothing, but only
+/// it tells who asks again.
+#[test]
+fn a_browser_leaves_at_once_and_forgets_its_cookie_once_that_is_saved() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let forgets = "\r\nSet-Cookie: __Host-cassist=; Max-Age=0; Path=/; Secure; HttpOnly; \
+                   SameSite=Strict\r\n";
+    let leave = |lines: &str| {
+        let answer = page.send("/v1/browser/leave", lines, "{}");
+        assert_eq!(status(&answer), 200, "{answer}");
+        let said = body(&answer);
+        let is_saved = said["saved"] == "saved";
+        assert_eq!(answer.contains(forgets), is_saved, "{answer}");
+        assert_eq!(answer.contains("Set-Cookie"), is_saved, "{answer}");
+        said
+    };
+    let left = |changed: bool, saved: &str| json!({"changed": changed, "saved": saved});
+    let leaving = json!({"paired": false, "leaving": true});
+    let removed = || service.all_controllers().unwrap().0.len();
+    let value = cookie(&page.pair(&page.code(Permission::Control), 1, ""));
+    settled(&service);
+    // Nobody has said how to look whether a restart finds the save, so it is not promised,
+    // however often it is asked.
+    assert_eq!(leave(&with(&value)), left(true, "not_on_disk"));
+    assert_eq!(leave(&with(&value)), left(false, "not_on_disk"));
+    assert_eq!(page.session(&with(&value)), leaving);
+    assert!(service.paired_controllers().unwrap().is_empty());
+    assert_eq!(removed(), 1);
+
+    let path = fixture.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    assert_eq!(leave(&with(&value)), left(false, "saved"));
+    assert_eq!(page.session(&with(&value)), json!({"paired": false}));
+    let value = cookie(&page.pair(&page.code(Permission::Control), 1, ""));
+    settled(&service);
+    // The disk refuses. It has no access all the same, and asking again saves again.
+    let blocker = fixture.path.join("controllers.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert_eq!(leave(&with(&value)), left(true, "not_on_disk"));
+    assert_eq!(page.session(&with(&value)), leaving);
+    assert_eq!(removed(), 1);
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(leave(&with(&value)), left(false, "saved"));
+    assert_eq!(removed(), 0);
+    // Nobody at all leaves without harm, and an unknown cookie goes.
+    assert_eq!(leave(&with(&value)), left(false, "saved"));
+    assert_eq!(leave(""), left(false, "saved"));
+    let more = page.send("/v1/browser/leave", "", r#"{"id":"x"}"#);
+    assert_eq!(body(&more)["error"]["code"], "unknown_field");
+    assert_eq!(body(&more)["error"]["field"], "id");
+}
+
+/// What a browser really does: it keeps the cookie that nobody told it to delete. Nothing
+/// that was called saved comes back after a restart.
+#[test]
+fn a_browser_that_was_told_it_has_left_never_comes_back() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let path = fixture.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let page = Page::new(&service);
+    let value = cookie(&page.pair(&page.code(Permission::Setup), 1, ""));
+    settled(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    for _ in 0..3 {
+        let answer = page.send("/v1/browser/leave", &with(&value), "{}");
+        assert!(!answer.contains("Set-Cookie"));
+        assert_eq!(body(&answer)["saved"], "not_on_disk");
+    }
+    // The computer stops without another good save.
+    assert!(service.shutdown().is_err());
+    std::fs::remove_dir(&blocker).unwrap();
+    let service = fixture.start().unwrap();
+    let path = fixture.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let page = Page::new(&service);
+    assert_eq!(
+        page.session(&with(&value))["paired"],
+        true,
+        "as it was told"
+    );
+    let answer = page.send("/v1/browser/leave", &with(&value), "{}");
+    assert_eq!(body(&answer)["saved"], "saved");
+    service.shutdown().unwrap();
+    let service = fixture.start().unwrap();
+    let after = Page::new(&service).session(&with(&value));
+    assert_eq!(after, json!({"paired": false}));
+}
+
+/// Saved, but not where a restart looks: that stays so when it is asked again.
+#[test]
+fn leaving_is_never_called_saved_while_the_folder_is_another_one() {
+    let (fixture, other) = (Fixture::new(), Fixture::new());
+    let service = fixture.start().unwrap();
+    let path = other.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let page = Page::new(&service);
+    let value = cookie(&page.pair(&page.code(Permission::Setup), 1, ""));
+    settled(&service);
+    for _ in 0..2 {
+        let answer = body(&page.send("/v1/browser/leave", &with(&value), "{}"));
+        assert_eq!(answer["saved"], "not_on_disk");
+        settled(&service);
+    }
+}
+
+/// The rule for a connection that goes on: only after a valid cookie.
+#[tokio::test]
+async fn only_a_paired_browser_may_go_on_with_its_connection() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let host = &page.host;
+    let ask = async |path: &str, cookie: &str, body: &str| {
+        let length = body.len();
+        let head = format!(
+            "POST /v1/browser/{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+             {cookie}Content-Length: {length}\r\n\r\n"
+        );
+        let head = Head::parse(head.as_bytes(), &service.state.identity);
+        let head = head.unwrap().unwrap();
+        head.answer(&service.state, Typist::Network(None), body.as_bytes())
+            .await
+    };
+    let code = page.code(Permission::Control);
+    let paired = ask("pair", "", &entry(&code, 1)).await;
+    assert!(paired.status.starts_with("200") && !paired.may_stay);
+    let value = cookie(&paired.headers);
+    assert!(ask("session", &with(&value), "{}").await.may_stay);
+    for (path, cookie, body) in [
+        ("session", String::new(), "{}"),
+        ("session", with(&"A".repeat(43)), "{}"),
+        ("session", with(&value), "[]"),
+        ("pair", with(&value), "{}"),
+        ("leave", with(&value), "{}"),
+    ] {
+        assert!(!ask(path, &cookie, body).await.may_stay, "{path} {body}");
+    }
+}
+
+/// The text of the API and this code can not drift apart unnoticed.
+mod contract {
+    use super::*;
+
+    fn text(json: &str) -> Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn operations() -> Value {
+        text(include_str!("../../../../api/router/operations.json"))
+    }
+
+    fn examples() -> Value {
+        text(include_str!("../../../../api/router/examples.json"))
+    }
+
+    #[test]
+    fn every_refusal_has_the_status_and_the_sentences_of_the_text() {
+        let errors = &operations()["errors"];
+        let refusals = [
+            (Refusal::Invalid, "invalid_request"),
+            (Refusal::UnknownField(None), "unknown_field"),
+            (Refusal::Forbidden, "forbidden"),
+            (Refusal::CodeNotValid, "code_not_valid"),
+            (Refusal::WouldShrink, "right_would_shrink"),
+            (Refusal::NoPlace, "no_place"),
+            (Refusal::NotSaved, "not_saved"),
+            (Refusal::NotFound, "not_found"),
+            (Refusal::TooLarge, "too_large"),
+            (Refusal::TooMany, "rate_limited"),
+            (Refusal::Unavailable, "unavailable"),
+        ];
+        for (refusal, code) in refusals {
+            let answer = Answer::from(refusal);
+            let body: Value = serde_json::from_slice(&answer.body).unwrap();
+            let said = &errors[code];
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["status"], said["status"], "{code}");
+            assert!(answer.status.starts_with(&said["status"].to_string()));
+            assert_eq!(body["error"]["message"], said["message"], "{code}");
+            assert_eq!(body["error"]["next"], said["next"], "{code}");
+        }
+    }
+
+    #[test]
+    fn the_examples_of_the_text_mean_here_what_it_says() {
+        let fixture = Fixture::new();
+        let service = fixture.start().unwrap();
+        let page = Page::new(&service);
+        let examples = examples();
+        let mut seen = 0;
+        for name in ["pair", "session", "leave"] {
+            let path = format!("/v1/browser/{name}");
+            let requests = &examples["browser"][name]["request"];
+            for example in requests["valid"].as_array().unwrap() {
+                let answer = page.send(&path, "", &example["body"].to_string());
+                // Well formed. No code waits, so none can be valid.
+                let expected = if name == "pair" { 403 } else { 200 };
+                assert_eq!(status(&answer), expected, "{example}");
+                if name == "pair" {
+                    assert_eq!(body(&answer)["error"]["code"], "code_not_valid");
+                }
+                seen += 1;
+            }
+            for example in requests["invalid"].as_array().unwrap() {
+                assert_eq!(example["rule"], "schema", "a new kind of example");
+                let answer = page.send(&path, "", &example["body"].to_string());
+                assert_eq!(status(&answer), 400, "{example}");
+                seen += 1;
+            }
+        }
+        assert!(seen >= 8, "{seen}");
+    }
+
+    #[test]
+    fn the_lengths_of_the_text_are_those_of_the_code() {
+        let fixture = Fixture::new();
+        let service = fixture.start().unwrap();
+        let page = Page::new(&service);
+        let fields = &operations()["browser"]["pair"]["request"]["properties"];
+        // 42 letters and one of those that leave no bit over, and nothing behind it.
+        let pattern = fields["retryNonce"]["pattern"].as_str().unwrap();
+        let rest = pattern.strip_prefix("^[A-Za-z0-9_-]{42}[").unwrap();
+        let last = rest.strip_suffix(r"](?![\s\S])").unwrap();
+        let status_of = |nonce: &str| {
+            let request = json!({"code": "2222-2222", "retryNonce": nonce});
+            let answer = page.send("/v1/browser/pair", "", &request.to_string());
+            status(&answer)
+        };
+        let start = "A".repeat(42);
+        // The authority counts tries, so each of these is only sent once.
+        for byte in b' '..=b'~' {
+            let end = char::from(byte);
+            let taken = Secret::parse(&format!("{start}{end}")).is_ok();
+            assert_eq!(taken, last.contains(end), "{end:?}");
+        }
+        for count in 0..=255 {
+            let nonce = URL_SAFE_NO_PAD.encode([count; 32]);
+            assert!(nonce.len() == 43 && last.contains(&nonce[42..]));
+        }
+        assert_eq!(status_of(&format!("{start}A")), 403);
+        for wrong in [start.clone(), format!("{start}AA"), format!("{start}B")] {
+            assert_eq!(status_of(&wrong), 400, "{wrong}");
+        }
+
+        // As much as a client may send, and more: a wrong code, never a wrong request.
+        let most = fields["code"]["maxLength"].as_u64().unwrap() as usize;
+        for length in [most, most + 1, 1_000] {
+            let answer = page.pair(&"2".repeat(length), 1, "");
+            assert_eq!(body(&answer)["error"]["code"], "code_not_valid");
+        }
+
+        // These stand only in sentences. Once they are fields there, read them.
+        assert_eq!(crate::lan::CODE_TRIES_PER_SECOND, 32);
+        assert_eq!(crate::lan::CODE_TRIES_PER_ADDRESS, 4);
+        assert_eq!(crate::lan::GRANT_SECS, 300);
+        let long = Introduction::new(&"n".repeat(500), None);
+        assert_eq!(long.name().len(), 128);
+    }
 }

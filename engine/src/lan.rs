@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     fmt,
+    net::IpAddr,
     sync::{Arc, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +22,8 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // The errno values in its errors are read only by Debug.
 mod persist;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persist::FULL as FULL_DISK;
 #[cfg(all(test, target_os = "linux"))]
 mod restore_tests;
 #[cfg(test)]
@@ -438,6 +441,36 @@ impl Controller {
         stored.map_or(&Kind::Client, |stored| &stored.made_for.kind)
     }
 }
+/// Every stored controller that this process has removed. A service that starts again in it
+/// leaves them out, however the one before has ended, and whatever the disk still holds.
+/// IDs are never used again, so nothing is ever taken out here.
+#[derive(Default)]
+pub struct Removals(std::sync::Mutex<Vec<ControllerId>>);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Removals {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<ControllerId>> {
+        // A list of numbers cannot be half changed.
+        let list = self.0.lock();
+        list.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, id: ControllerId) {
+        self.list().push(id);
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.list().iter().any(|gone| gone.wire() == id)
+    }
+}
+
+/// A stored controller that has no access any more.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Removed {
+    controller: Controller,
+    /// Whether a complete save is without it. Where that save is, is another question.
+    is_saved: bool,
+}
 /// What only a stored controller has.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Stored {
@@ -532,6 +565,11 @@ pub struct Introduction {
 }
 
 impl Introduction {
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Never refuses a name, because that could use up a code: it takes out what could
     /// break a line or reorder what the owner sees, and cuts it at a whole character.
     pub fn new(name: &str, claims: Option<Claim>) -> Self {
@@ -615,6 +653,12 @@ pub struct LanAuthority {
     consumed: Vec<Consumed>,
     receipts: Vec<Recovery>,
     controllers: Vec<Controller>,
+    /// Stored ones that were removed here, until a save without them is where the next
+    /// start looks. They have no access. A restart before that brings them back.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    removed: Vec<Removed>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    removals: Arc<Removals>,
     /// Makes the grant that a browser's short code stands for. So neither the code nor
     /// that grant is kept, and the code alone says nothing about the grant.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -623,6 +667,10 @@ pub struct LanAuthority {
     /// computer, and from everywhere else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     code_tries: [Option<(Instant, u32)>; 2],
+    /// The same for each address in the network. Its seconds are not those above, so there
+    /// can be up to twice as many addresses as tries in a second.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    address_tries: Vec<(IpAddr, Instant, u32)>,
     outputs: RefCell<OutputIndex>,
     /// The store that this authority belongs to, if any.
     store: Option<[u8; 16]>,
@@ -764,8 +812,11 @@ impl LanAuthority {
             consumed: Vec::with_capacity(MAX_CONSUMED),
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
+            removed: Vec::new(),
+            removals: Arc::default(),
             code_key: random()?,
             code_tries: [None; 2],
+            address_tries: Vec::new(),
             outputs: RefCell::default(),
             store: None,
             unsaved: false,
@@ -889,7 +940,15 @@ impl LanAuthority {
             }
             live
         });
-        self.expired_binding |= self.controllers.len() != before;
+        if self.controllers.len() != before {
+            self.expired_binding = true;
+            // A code ends with the device that made it.
+            let controllers = &self.controllers;
+            self.pending.retain(|pending| match pending.code_from {
+                CodeFrom::Client(maker) => controllers.iter().any(|c| c.id == maker),
+                CodeFrom::Engine | CodeFrom::HomeAssistant => true,
+            });
+        }
         if rebuild {
             self.next_record_expiry = next_record;
             self.next_controller_wall_expiry = next_wall;
@@ -964,7 +1023,11 @@ impl LanAuthority {
     ) -> Result<IssuedGrant, PairingError> {
         self.maintain(now)?;
         let secret = Secret::from_raw(&*random()?);
-        self.add_pending(secret, permission, acl, false, CodeFrom::Engine)
+        let issued = self.add_pending(secret, permission, acl, false, CodeFrom::Engine)?;
+        // Whoever sits at this computer goes first. A stolen device cannot block that.
+        self.pending
+            .retain(|pending| !matches!(pending.code_from, CodeFrom::Client(_)));
+        Ok(issued)
     }
 
     /// The caller has just called `maintain`.
@@ -1232,15 +1295,23 @@ impl LanAuthority {
                 receipt.key = None;
             }
         }
-        let before = self.controllers.len();
-        self.controllers.retain(|controller| {
-            let keep = controller.id != id;
-            let removed = !keep && controller.stored.is_some();
-            self.unsaved |= removed;
-            self.unsaved_removal |= removed;
-            keep
-        });
-        before != self.controllers.len()
+        // A code ends with the device that made it.
+        self.pending
+            .retain(|pending| pending.code_from != CodeFrom::Client(id));
+        let Some(index) = self.controllers.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let controller = self.controllers.remove(index);
+        if controller.stored.is_some() {
+            self.removals.add(id);
+            self.unsaved = true;
+            self.unsaved_removal = true;
+            self.removed.push(Removed {
+                controller,
+                is_saved: false,
+            });
+        }
+        true
     }
 
     /// Changes are sticky for recovery: even restoring the original ACL must
@@ -1422,6 +1493,11 @@ mod durable {
             }
         }
 
+        /// Whether the content on the disk is certainly the one from before.
+        pub(crate) fn left_the_old(&self) -> bool {
+            matches!(self.0, Failure::Store(error) if is_old(error))
+        }
+
         /// What a save on a full disk reports.
         #[cfg(test)]
         pub(crate) fn synthetic_no_space() -> Self {
@@ -1507,9 +1583,8 @@ mod durable {
         NoPlace,
         /// The clock is over 83 days behind our time, so that a new pairing
         /// would last less than 7 days. Correct the clock. If it is right,
-        /// reset. In 1970, after a start without a clock battery, a reset does
-        /// not help: some clients, such as Home Assistant, refuse an expiry
-        /// long past.
+        /// reset. In 1970, after a start without a clock battery, a reset does not
+        /// help: the new pairings end as soon as the clock is corrected.
         ClockBehind,
     }
     impl RedeemError {
@@ -1609,6 +1684,26 @@ mod durable {
         }
     }
 
+    pub enum DeviceCode {
+        Browser(BrowserCode),
+        /// Goes into the long code, with the address and the key.
+        Client(IssuedGrant),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DeviceCodeRefused {
+        /// The maker may not do that, or not any more.
+        Forbidden,
+        /// A code of somebody else waits.
+        Waiting,
+        Pairing(PairingError),
+    }
+    impl From<PairingError> for DeviceCodeRefused {
+        fn from(error: PairingError) -> Self {
+            Self::Pairing(error)
+        }
+    }
+
     /// Why the page for administrators in Home Assistant offers a code.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum AccessReason {
@@ -1646,7 +1741,8 @@ mod durable {
     pub enum Typist {
         /// Somebody at this computer. Nobody in the network can use up these tries.
         Here,
-        Network,
+        /// The address, if it is known.
+        Network(Option<IpAddr>),
     }
 
     /// What a browser code is used for, besides the code itself.
@@ -1666,6 +1762,8 @@ mod durable {
     /// in about 114 million of them, or 57 million with both. So wrong tries do not end a
     /// code, or any device at home could stop every pairing.
     pub const CODE_TRIES_PER_SECOND: u32 = 32;
+    /// Of these, for one address in the network. Far more than a person types.
+    pub const CODE_TRIES_PER_ADDRESS: u32 = 4;
 
     impl LanAuthority {
         /// Whether a client was ever paired here, also if it is gone.
@@ -1719,6 +1817,70 @@ mod durable {
                 })
         }
 
+        /// Makes a code for a device with the right to set up, which `maker` must still be
+        /// in this step. It never gives that right on, and ends with its maker. Only one
+        /// code waits then: a new one ends the maker's own, and somebody else's stays.
+        pub fn issue_device_code(
+            &mut self,
+            now: ClockSample,
+            maker: ControllerId,
+            permission: Permission,
+            for_browser: bool,
+        ) -> Result<DeviceCode, DeviceCodeRefused> {
+            self.maintain(now)?;
+            let mut controllers = self.controllers.iter();
+            let maker_is = controllers.find(|c| c.id == maker && c.stored.is_some());
+            if maker_is.is_none_or(|c| c.permission < Permission::Setup) {
+                return Err(DeviceCodeRefused::Forbidden);
+            }
+            if permission > Permission::Control {
+                return Err(DeviceCodeRefused::Forbidden);
+            }
+            let from = CodeFrom::Client(maker);
+            if self.pending.iter().any(|pending| pending.code_from != from) {
+                return Err(DeviceCodeRefused::Waiting);
+            }
+            if for_browser {
+                let code = self.issue_browser_code(now, permission, from, false);
+                return match code {
+                    Ok(code) => {
+                        let id = code.id;
+                        self.pending.retain(|pending| pending.id == id);
+                        Ok(DeviceCode::Browser(code))
+                    }
+                    Err(CodeRefused::Pairing(error)) => Err(error.into()),
+                    Err(CodeRefused::NotFirst | CodeRefused::Saving) => {
+                        Err(PairingError::Unavailable.into())
+                    }
+                };
+            }
+            let secret = Secret::from_raw(&*random()?);
+            self.pending.clear();
+            let acl = AccessList::for_local_player();
+            let grant = self.add_pending(secret, permission, acl, false, from)?;
+            Ok(DeviceCode::Client(grant))
+        }
+
+        /// Ends the code that this device made, if it still waits.
+        pub fn cancel_device_code(&mut self, maker: ControllerId) -> bool {
+            let before = self.pending.len();
+            self.pending
+                .retain(|pending| pending.code_from != CodeFrom::Client(maker));
+            before != self.pending.len()
+        }
+
+        /// The device behind this token, also if it was removed but not on the disk.
+        pub(crate) fn removed_with(&self, token: &Secret, kind: &Kind) -> Option<ControllerId> {
+            let digests = self
+                .removed
+                .iter()
+                .map(|removed| &removed.controller.digest);
+            let index = find_digest(digests, &token.digest())?;
+            Some(&self.removed[index].controller)
+                .filter(|controller| controller.kind().takes(kind))
+                .map(|controller| controller.id)
+        }
+
         /// Makes a code for one browser, and ends the browser code before it. With
         /// `only_first`, only if this store never had a pairing, checked in the same
         /// step.
@@ -1751,6 +1913,10 @@ mod durable {
             self.pending.retain(|pending| !pending.for_browser);
             let acl = AccessList::for_local_player();
             let issued = self.add_pending(grant, permission, acl, true, code_from)?;
+            if !matches!(code_from, CodeFrom::Client(_)) {
+                self.pending
+                    .retain(|pending| !matches!(pending.code_from, CodeFrom::Client(_)));
+            }
             if let Some(pending) = self.pending.last_mut() {
                 pending.only_first = only_first;
             }
@@ -1788,7 +1954,21 @@ mod durable {
         ) -> Result<Secret, PairingError> {
             self.maintain(now)?;
             let second = Duration::from_secs(1);
-            let tries = match &mut self.code_tries[typist as usize] {
+            let (group, address) = match typist {
+                Typist::Here => (0, None),
+                Typist::Network(address) => (1, address.map(|address| address.to_canonical())),
+            };
+            self.address_tries
+                .retain(|(_, began, _)| now.monotonic.duration_since(*began) < second);
+            let own = self
+                .address_tries
+                .iter()
+                .position(|(who, ..)| Some(*who) == address);
+            // One guest cannot use up the tries of all others.
+            if own.is_some_and(|own| self.address_tries[own].2 == CODE_TRIES_PER_ADDRESS) {
+                return Err(PairingError::Capacity);
+            }
+            let tries = match &mut self.code_tries[group] {
                 Some((began, tries)) if now.monotonic.duration_since(*began) < second => tries,
                 tries => &mut tries.insert((now.monotonic, 0)).1,
             };
@@ -1796,6 +1976,11 @@ mod durable {
                 return Err(PairingError::Capacity);
             }
             *tries += 1;
+            match (own, address) {
+                (Some(own), _) => self.address_tries[own].2 += 1,
+                (None, Some(address)) => self.address_tries.push((address, now.monotonic, 1)),
+                (None, None) => {}
+            }
             let mut letters = Zeroizing::new([0; CODE_LENGTH]);
             let mut length = 0;
             for byte in typed.bytes().filter(|byte| !matches!(byte, b' ' | b'-')) {
@@ -1859,6 +2044,8 @@ mod durable {
         wall: u64,
         next_number: u32,
         ever_paired: bool,
+        /// Those of `LanAuthority::removed` that it is without.
+        removed: Vec<ControllerId>,
         /// `LanAuthority::unsaved` before this snapshot.
         unsaved: bool,
         /// `LanAuthority::unsaved_removal` before this snapshot.
@@ -1879,6 +2066,7 @@ mod durable {
                 wall: authority.last.unix_seconds,
                 next_number: authority.next_number,
                 ever_paired: authority.ever_paired,
+                removed: authority.removed.iter().map(|r| r.controller.id).collect(),
                 unsaved,
                 unsaved_removal,
             })
@@ -1895,6 +2083,10 @@ mod durable {
             match result {
                 Ok(()) => {
                     authority.saved_wall = self.wall;
+                    // Not those that were removed meanwhile.
+                    for removed in &mut authority.removed {
+                        removed.is_saved |= self.removed.contains(&removed.controller.id);
+                    }
                     for record in &self.records {
                         let mut stored = authority.controllers.iter_mut();
                         let stored = stored
@@ -1962,8 +2154,19 @@ mod durable {
             pin: [u8; 32],
             now: ClockSample,
         ) -> Result<(LanAuthority, Self), StoreError> {
+            Self::open_after(dir, origin, pin, now, &Arc::default())
+        }
+
+        /// The same after an earlier one in this process, whose removals these are.
+        pub fn open_after(
+            dir: OwnedFd,
+            origin: &str,
+            pin: [u8; 32],
+            now: ClockSample,
+            removals: &Arc<Removals>,
+        ) -> Result<(LanAuthority, Self), StoreError> {
             let (store, loaded) = Store::open(dir, &identity(origin, pin))?;
-            LanAuthority::start_persistent(now, store, loaded)
+            LanAuthority::start_with(now, Box::new(store), &loaded, removals)
         }
 
         /// Discards all stored controllers and the stored time. Only for an
@@ -2010,6 +2213,22 @@ mod durable {
             Ok(self.disk()?.is_directory(dir)?)
         }
 
+        /// Whether the last save is in `dir`, which the next start will open. If so, the
+        /// removals in that save are done. Both in one step, so that no other save lies
+        /// between them.
+        pub fn confirm_removals(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            dir: &OwnedFd,
+        ) -> Result<bool, StoreError> {
+            let disk = self.disk()?;
+            if !disk.is_directory(dir)? {
+                return Ok(false);
+            }
+            self.lock_own(authority)?.forget_saved_removals();
+            Ok(true)
+        }
+
         /// Redeems any grant of this authority. A `local_player` controller is
         /// saved before it exists in memory and before its token is returned.
         /// Replaying a receipt, and redeeming any other grant, needs no disk.
@@ -2049,7 +2268,7 @@ mod durable {
             }
 
             let mut disk = self.disk()?;
-            let (snapshot, prepared, stored, replaced) = {
+            let (snapshot, prepared, stored, replaced, removals) = {
                 let mut authority = self.lock_own(authority)?;
                 let now = clock()?;
                 authority.maintain(now)?;
@@ -2098,11 +2317,23 @@ mod durable {
                 snapshot.records.push(record);
                 snapshot.ever_paired = true;
                 authority.saving_pairing = true;
-                (snapshot, prepared, stored, replaced)
+                let removals = Arc::clone(&authority.removals);
+                (snapshot, prepared, stored, replaced, removals)
             };
             let result = snapshot.save(disk.as_mut());
 
-            let mut locked = self.lock_own(authority)?;
+            let id = prepared.id;
+            let mut locked = match self.lock_own(authority) {
+                Ok(locked) => locked,
+                Err(error) => {
+                    // Something else broke meanwhile. Nobody gets this token, so the next
+                    // start must not list it.
+                    if !result.is_err_and(is_old) {
+                        removals.add(id);
+                    }
+                    return Err(error.into());
+                }
+            };
             snapshot.settle(&mut locked, result);
             // The lock is held until it is known who is paired.
             locked.saving_pairing = false;
@@ -2123,7 +2354,9 @@ mod durable {
                         if let Some(replaced) = replaced {
                             // This removal is on the disk already.
                             let due = (locked.unsaved, locked.unsaved_removal);
-                            locked.revoke_controller_immediately(replaced);
+                            if locked.revoke_controller_immediately(replaced) {
+                                locked.removed.pop();
+                            }
                             (locked.unsaved, locked.unsaved_removal) = due;
                         }
                         Ok(receipt)
@@ -2133,6 +2366,7 @@ mod durable {
             if redeemed.is_err() {
                 // The disk may hold a controller that does not exist. Remove it
                 // now, or else at the next save, which `unsaved` makes due.
+                locked.removals.add(id);
                 locked.unsaved = true;
                 locked.unsaved_removal = true;
                 drop(locked);
@@ -2523,9 +2757,26 @@ mod durable {
             self.next_number.saturating_sub(1)
         }
 
+        /// Whether removals are saved, and only the place of that save has to be checked.
+        pub(crate) fn has_saved_removals(&self) -> bool {
+            self.removed.iter().any(|removed| removed.is_saved)
+        }
+
+        fn forget_saved_removals(&mut self) {
+            self.removed.retain(|removed| !removed.is_saved);
+        }
+
+        /// Removed ones without any access, which a restart may bring back. Newest first.
+        pub fn removed_controllers(&self) -> Vec<PairedController> {
+            Self::listed(self.removed.iter().map(|removed| &removed.controller))
+        }
+
         /// The stored controllers, newest first. From memory, not the disk.
         pub fn paired_controllers(&self) -> Vec<PairedController> {
-            let controllers = self.controllers.iter();
+            Self::listed(self.controllers.iter())
+        }
+
+        fn listed<'a>(controllers: impl Iterator<Item = &'a Controller>) -> Vec<PairedController> {
             let mut list: Vec<_> = controllers
                 .filter_map(|c| {
                     let stored = c.stored.as_ref()?;
@@ -2565,13 +2816,14 @@ mod durable {
             store: Store,
             loaded: Loaded,
         ) -> Result<(Self, PairingStore), StoreError> {
-            Self::start_with(now, Box::new(store), &loaded)
+            Self::start_with(now, Box::new(store), &loaded, &Arc::default())
         }
 
         pub(super) fn start_with(
             now: ClockSample,
             mut disk: Box<dyn Disk>,
             loaded: &Loaded,
+            removals: &Arc<Removals>,
         ) -> Result<(Self, PairingStore), StoreError> {
             let now = ClockSample {
                 monotonic: now.monotonic,
@@ -2580,8 +2832,9 @@ mod durable {
             let mut authority = Self::start(now)?;
             authority.next_number = loaded.next_number;
             authority.ever_paired = loaded.ever_paired;
+            authority.removals = Arc::clone(removals);
             for stored in &loaded.records {
-                if stored.expires_at <= now.unix_seconds {
+                if stored.expires_at <= now.unix_seconds || removals.has(&stored.controller_id) {
                     continue;
                 }
                 let controller = restore(stored, now)?;
@@ -2616,9 +2869,9 @@ mod durable {
 pub(crate) use durable::{check_stored, stored_grants};
 #[cfg(target_os = "linux")]
 pub use durable::{
-    AccessReason, AccessRefused, AccessState, BrowserAt, BrowserCode, CodeRefused,
-    PairedController, PairingStore, RedeemError, Revocation, StoreError, Typist,
-    CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
+    AccessReason, AccessRefused, AccessState, BrowserAt, BrowserCode, CodeRefused, DeviceCode,
+    DeviceCodeRefused, PairedController, PairingStore, RedeemError, Revocation, StoreError, Typist,
+    CODE_TRIES_PER_ADDRESS, CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
 };
 
 /// When a pairing was last used. After a power cut the real time can be about a week

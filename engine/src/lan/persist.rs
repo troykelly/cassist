@@ -44,6 +44,10 @@ mod tests;
 const FILE: &str = "controllers.json";
 /// One fixed name is enough: the directory lock admits a single writer.
 const TEMPORARY: &str = "controllers.json.tmp";
+/// While a test has a file of this name in the directory, its disk is full. The faults in
+/// `tests` are for one thread only, and a service opens and saves on threads of its own.
+#[cfg(test)]
+pub(crate) const FULL: &str = "synthetic-full-disk";
 /// Versions 1 and 2 were never published. They are refused like any other version, and
 /// not converted: the owner pairs again.
 const VERSION: u64 = 3;
@@ -420,6 +424,10 @@ impl Store {
     }
 
     fn write_temporary(&self, bytes: &[u8]) -> nix::Result<()> {
+        #[cfg(test)]
+        if fstatat(&*self.directory, FULL, AtFlags::AT_SYMLINK_NOFOLLOW).is_ok() {
+            return Err(Errno::ENOSPC);
+        }
         let mode = Mode::S_IRUSR | Mode::S_IWUSR;
         let file = step(Step::CreateTemporary, || {
             let flags = OFlag::O_WRONLY

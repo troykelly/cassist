@@ -16,8 +16,9 @@ use super::{
 };
 use crate::{
     lan::{
-        AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused, GrantId,
-        PairedController, PairingError, Permission, RedeemError, GRANT_SECS, MAX_PAIRINGS,
+        last_used, AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused,
+        ControllerId, GrantId, PairedController, PairingError, Permission, RedeemError, Removals,
+        GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -91,6 +92,9 @@ pub(super) const NOT_FIRST: &str = "not_first_setup";
 const PAIRING_NOW: &str = "pairing_now";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
+const SAVE_UNKNOWN: &str = "pairing_save_unknown";
+const SAVE_FAILED: &str = "pairing_save_failed";
+const SAVE_NO_SPACE: &str = "pairing_save_no_space";
 
 /// Between two connections that are closed at once: under 32 a second.
 const TURN_AWAY_PAUSE: Duration = Duration::from_millis(32);
@@ -185,6 +189,11 @@ fn may_pass(category: &str) -> bool {
             | STORED_CLOCK_AHEAD
             | IDENTITY_IN_USE
             | STORE_IN_USE
+            // The first save of a start. The disk can have room again a minute later, and
+            // a restart by hand would forget whom this player has removed.
+            | SAVE_UNKNOWN
+            | SAVE_FAILED
+            | SAVE_NO_SPACE
     )
 }
 
@@ -288,14 +297,19 @@ impl Log {
 
     /// Home Assistant's page made a code that can change everything. Never the code.
     fn setup_code(&self, reason: AccessReason, user: &str) {
-        // It comes from outside, so it is written only in the form that it has there.
-        let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
-        let user = if known { user } else { "unknown" };
+        let user = known_user(user);
         let reason = match reason {
             AccessReason::First => "first",
             AccessReason::Lost => "lost",
         };
         let text = format!("setup_code_made: home_assistant, {reason}, user {user}");
+        let _ = self.0.try_send(Line::Text(text));
+    }
+
+    /// Never the name of the device, which comes from outside.
+    fn removed(&self, id: ControllerId, user: &str) {
+        let (id, user) = (id.wire(), known_user(user));
+        let text = format!("device_removed: home_assistant, {id}, user {user}");
         let _ = self.0.try_send(Line::Text(text));
     }
 
@@ -344,6 +358,8 @@ pub(super) struct Lan {
     /// The owner's own name for this engine, with its certificate, for every start of the
     /// service.
     web: Arc<WebName>,
+    /// Whom any service of this process has removed, for the next one.
+    removals: Arc<Removals>,
     clock: Arc<Mutex<Clock>>,
 }
 
@@ -440,6 +456,42 @@ impl Refusal {
             reason: Some(reason),
         }
     }
+}
+
+/// It comes from outside, so it is written only in the form that it has there.
+fn known_user(user: &str) -> &str {
+    let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
+    if known {
+        user
+    } else {
+        "unknown"
+    }
+}
+
+/// One paired device, for the page in Home Assistant. Times are in Unix seconds.
+#[allow(dead_code, reason = "that page is not in the engine yet")]
+pub(crate) struct AccessDevice {
+    /// Never given to another device.
+    pub(crate) id: ControllerId,
+    /// The device chose it. Cleaned, and can be empty.
+    pub(crate) name: String,
+    pub(crate) right: Permission,
+    pub(crate) paired_at: u64,
+    /// `None` if it was never used.
+    pub(crate) last_used: Option<u64>,
+    /// It has no access any more, but a restart may bring it back.
+    pub(crate) removed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessRemoval {
+    Saved,
+    /// It has no access now. A restart may bring it back, so try again.
+    NotSaved,
+    /// The same, but the disk may still answer.
+    StillSaving,
+    /// There is no such device, and nothing is left to save about it.
+    Gone,
 }
 
 /// As the page in Home Assistant shows it, `XXXX-XXXX`.
@@ -590,6 +642,7 @@ impl Lan {
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
             web: Arc::default(),
+            removals: Arc::default(),
             clock: Arc::default(),
         }
     }
@@ -912,6 +965,7 @@ impl Lan {
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
         let web = Arc::clone(&self.web);
+        let removals = Arc::clone(&self.removals);
         let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
@@ -945,7 +999,9 @@ impl Lan {
             if is_unsettled && folder.has_ended(address.ip(), now) {
                 return Err(CLOCK_WRONG);
             }
-            open(folder, address, system.now, &player, web, listener, &log)
+            open(
+                folder, address, system.now, &player, web, &removals, listener, &log,
+            )
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -1238,6 +1294,64 @@ impl Lan {
             id: made.id,
             code: made.code,
             life: Duration::from_secs(GRANT_SECS),
+        })
+    }
+
+    /// The paired devices, newest first, for the page in Home Assistant. Also works when
+    /// every place is taken. Never waits for the disk.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn devices(&self) -> Result<Vec<AccessDevice>, AccessTrouble> {
+        let device = |entry: &PairedController, removed| AccessDevice {
+            id: entry.controller_id,
+            name: entry.name.clone(),
+            right: entry.permission,
+            paired_at: entry.paired_at_unix_seconds,
+            last_used: entry
+                .used
+                .then(|| last_used(entry.paired_at_unix_seconds, entry.expires_at_unix_seconds)),
+            removed,
+        };
+        let lists = self.with_service(|running| running.service.all_controllers().map_err(refusal));
+        let (removed, paired) = lists.map_err(AccessTrouble::from)?;
+        let removed = removed.iter().map(|entry| device(entry, true));
+        Ok(removed
+            .chain(paired.iter().map(|entry| device(entry, false)))
+            .collect())
+    }
+
+    /// Ends the access of one device at once, and then saves that. `user` is as for
+    /// `make_access_code`. Repeating it saves again.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) async fn remove_device(
+        &self,
+        id: ControllerId,
+        user: &str,
+    ) -> Result<AccessRemoval, AccessTrouble> {
+        let end = Instant::now() + REMOVAL_WAIT;
+        let removal = self.with_service(|running| {
+            let service = &running.service;
+            let named = |entry: &PairedController| entry.controller_id == id;
+            let (removed, paired) = service.all_controllers().map_err(refusal)?;
+            let reopen = Self::reopen(running);
+            if paired.iter().any(named) {
+                let removal = service.revoke_controller_saved(id, reopen);
+                return removal.map(Some).map_err(refusal);
+            }
+            if removed.iter().any(named) {
+                return service.save_pairings(reopen).map(Some).map_err(refusal);
+            }
+            Ok(None)
+        });
+        let Some(removal) = removal.map_err(AccessTrouble::from)? else {
+            return Ok(AccessRemoval::Gone);
+        };
+        if removal.found {
+            self.log.removed(id, user);
+        }
+        Ok(match saved_by(removal, end).await {
+            RemovalSave::Saved => AccessRemoval::Saved,
+            RemovalSave::StillSaving => AccessRemoval::StillSaving,
+            _ => AccessRemoval::NotSaved,
         })
     }
 
@@ -1623,12 +1737,17 @@ fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
 
 /// Opens the key and the store, and starts the service. Blocks on the disk,
 /// without a limit.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each has its own type and meaning"
+)]
 fn open(
     folder: Arc<Folder>,
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
     web: Arc<WebName>,
+    removals: &Arc<Removals>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -1652,9 +1771,15 @@ fn open(
         pairings,
         Some(player),
         web,
+        removals,
         listener,
     )
     .map_err(|error| start_category(&error))?;
+    let again = Arc::clone(&folder);
+    service.reopens_with(move || {
+        let found = again.find_pairings();
+        found.map_err(|error| io::Error::other(error.category()))
+    });
     Ok(Running {
         service: Arc::new(service),
         folder,
