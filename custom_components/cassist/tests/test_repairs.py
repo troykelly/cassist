@@ -484,7 +484,7 @@ class LeftoverTest(RouterCase):
         await self.attempt(NAME)
         await issues.raise_leftovers(self.hass)
         issues._say_orphaned(self.hass, "synthetic")
-        with patch.object(PairingFile, "recover", AsyncMock(return_value=Recovery(untold=["synthetic"]))):
+        with patch.object(PairingFile, "recover", AsyncMock(return_value=Recovery(untold=["synthetic"], again_in=None))):
             await issues.recover(self.hass)
         with self.assertLogs("custom_components.cassist", "WARNING"):
             issues.set_not_deleted(self.hass, await self.add_entry(), True)

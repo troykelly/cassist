@@ -843,7 +843,9 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             progress = await self.flows.async_configure(
                 first["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
             self.assertIs(progress["type"], FlowResultType.SHOW_PROGRESS)
-            self.assert_form(await self.submit(second, code), "user", {"base": "being_paired"})
+            # Not submit(): it would wait for the first one, too.
+            refused = await self.flows.async_configure(second["flow_id"], {"address": self.engine.origin, "code": code})
+            self.assert_form(refused, "user", {"base": "being_paired"})
             self.assertEqual(self.engine.pairings, 0)
             # The first one leaves. Then the second one can go on with the same code.
             self.flows.async_abort(first["flow_id"])
