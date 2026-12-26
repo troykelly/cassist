@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for script in bin/* .devcontainer/*.sh .devcontainer/android-sdk; do bash -n "$script"; done
+if [[ ${GITHUB_ACTIONS:-} = true ]]; then echo 'ShellCheck: the workflow runs it in a step of its own.'; else bin/check-shell; fi
 bash .devcontainer/test-tools.sh
 git diff --check
 git diff --cached --check
