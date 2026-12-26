@@ -152,7 +152,7 @@ final class StartScreen {
                 click(R.id.submit, start::confirm);
                 click(R.id.cancel, home::back);
             }
-            case STEPS -> { helped = false; help(); }
+            case STEPS -> { helped = start.chosen() != null && !claimed(); help(); } // An address of one's own is no danger.
             case SCAN -> { }
         }
     }
@@ -306,6 +306,7 @@ final class StartScreen {
     /** Whoever has the page open already reads no warning that is not for him. The address is never seen without it. */
     private void help() {
         visible(R.id.steps_way, helped);
+        condition();
         Button button = activity.findViewById(R.id.steps_help);
         button.setStateDescription(activity.getString(helped ? R.string.opened : R.string.closed));
         var arrow = Objects.requireNonNull(activity.getDrawable(R.drawable.ic_open)).mutate();
@@ -313,11 +314,18 @@ final class StartScreen {
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, helped ? null : arrow, null);
     }
 
+    /** For everybody: also who opens the page as always can be warned, and would hand the session to a false Cassist. */
+    private void condition() {
+        boolean seen = helped && start.chosen() != null && start.chosen().origin() != null && !claimed();
+        activity.<TextView>findViewById(R.id.steps_if).setText(seen ? R.string.browser_if : R.string.browser_if_new);
+    }
+
     private void steps() {
         var chosen = start.chosen();
         if (chosen == null) return;
         boolean known = chosen.origin() != null;
         visible(R.id.steps_known, known);
+        condition();
         visible(R.id.steps_checking, !known && chosen.answer() == null);
         visible(R.id.steps_silent, !known && chosen.answer() != null);
         if (known) {
@@ -325,7 +333,6 @@ final class StartScreen {
             // Anybody at home can announce an address, also one that leads to a false page.
             visible(R.id.steps_announced, claimed());
             activity.<TextView>findViewById(R.id.steps_says).setText(claimed() ? R.string.steps_says : R.string.steps_says_known);
-            activity.<TextView>findViewById(R.id.steps_if).setText(claimed() ? R.string.browser_if_new : R.string.browser_if);
         }
         if (!known && chosen.answer() != null) {
             TextView words = activity.findViewById(R.id.steps_silent_text);
@@ -368,7 +375,7 @@ final class StartScreen {
 
     private Sheet why() {
         var chosen = start.chosen();
-        return new Sheet(activity, tapped, words(R.string.browser_title), chosen == null || claimed() ? words(R.string.browser_text_new)
+        return new Sheet(activity, tapped, words(R.string.browser_title), chosen == null || chosen.origin() == null || claimed() ? words(R.string.browser_text_new)
                 : words(R.string.browser_text, chosen.origin().uri()), () -> start.why(false)).out(words(R.string.close));
     }
 

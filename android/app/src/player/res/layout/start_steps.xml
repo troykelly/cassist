@@ -50,86 +50,86 @@
                 android:orientation="vertical"
                 android:visibility="gone">
 
-            <TextView
-                android:id="@+id/steps_checking"
-                style="@style/Body.Strong"
-                android:layout_marginTop="10dp"
-                android:accessibilityLiveRegion="polite"
-                android:background="@drawable/card_tint"
-                android:padding="12dp"
-                android:text="@string/steps_checking"
-                android:visibility="gone" />
-
-            <LinearLayout
-                android:id="@+id/steps_silent"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:background="@drawable/card_alert"
-                android:orientation="vertical"
-                android:padding="12dp"
-                android:visibility="gone">
-
                 <TextView
-                    android:id="@+id/steps_silent_text"
-                    style="@style/Body"
-                    android:accessibilityLiveRegion="polite" />
-
-                <Button
-                    android:id="@+id/steps_again"
-                    style="@style/Pill"
-                    android:text="@string/try_again" />
-
-                <Button
-                    android:id="@+id/steps_type"
-                    style="@style/Pill.Quiet"
-                    android:layout_marginTop="4dp"
-                    android:text="@string/start_type" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/steps_known"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
-
-                <TextView
-                    android:id="@+id/steps_announced"
+                    android:id="@+id/steps_checking"
                     style="@style/Body.Strong"
                     android:layout_marginTop="10dp"
-                    android:text="@string/steps_announced"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/steps_says"
-                    style="@style/Body"
-                    android:layout_marginTop="10dp"
-                    android:text="@string/steps_says" />
-
-                <TextView
-                    android:id="@+id/page_address"
-                    style="@style/Body.Strong"
-                    android:layout_marginTop="10dp"
+                    android:accessibilityLiveRegion="polite"
                     android:background="@drawable/card_tint"
                     android:padding="12dp"
-                    android:textDirection="ltr" />
+                    android:text="@string/steps_checking"
+                    android:visibility="gone" />
 
-                <TextView
-                    android:id="@+id/steps_if"
-                    style="@style/Body"
+                <LinearLayout
+                    android:id="@+id/steps_silent"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="@string/browser_if" />
+                    android:background="@drawable/card_alert"
+                    android:orientation="vertical"
+                    android:padding="12dp"
+                    android:visibility="gone">
 
-                <Button
-                    android:id="@+id/why"
-                    style="@style/Pill.Quiet"
-                    android:layout_width="wrap_content"
-                    android:layout_marginStart="-16dp"
-                    android:gravity="start"
-                    android:layout_marginTop="0dp"
-                    android:text="@string/browser_why" />
+                    <TextView
+                        android:id="@+id/steps_silent_text"
+                        style="@style/Body"
+                        android:accessibilityLiveRegion="polite" />
+
+                    <Button
+                        android:id="@+id/steps_again"
+                        style="@style/Pill"
+                        android:text="@string/try_again" />
+
+                    <Button
+                        android:id="@+id/steps_type"
+                        style="@style/Pill.Quiet"
+                        android:layout_marginTop="4dp"
+                        android:text="@string/start_type" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/steps_known"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/steps_announced"
+                        style="@style/Body.Strong"
+                        android:layout_marginTop="10dp"
+                        android:text="@string/steps_announced"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/steps_says"
+                        style="@style/Body"
+                        android:layout_marginTop="10dp"
+                        android:text="@string/steps_says" />
+
+                    <TextView
+                        android:id="@+id/page_address"
+                        style="@style/Body.Strong"
+                        android:layout_marginTop="10dp"
+                        android:background="@drawable/card_tint"
+                        android:padding="12dp"
+                        android:textDirection="ltr" />
+                </LinearLayout>
             </LinearLayout>
-            </LinearLayout>
+
+            <TextView
+                android:id="@+id/steps_if"
+                style="@style/Body"
+                android:layout_marginTop="10dp"
+                android:text="@string/browser_if" />
+
+            <Button
+                android:id="@+id/why"
+                style="@style/Pill.Quiet"
+                android:layout_width="wrap_content"
+                android:layout_marginStart="-16dp"
+                android:gravity="start"
+                android:layout_marginTop="0dp"
+                android:text="@string/browser_why" />
         </LinearLayout>
     </LinearLayout>
 
