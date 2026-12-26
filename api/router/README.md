@@ -968,8 +968,9 @@ codes under `errors` in operations.json. `change` is the place in the list, from
 something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
 `current` has the routes to it and its revision now, or in section 13 the whole line. `fields` is
-explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable` and `no_access_now`,
-and is left out for all others. Our apps show their own words for a `code` that they know.
+explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable`, `no_access_now` and
+`clock_changed`, and is left out for all others. Our apps show their own words for a `code` that
+they know.
 
 ## 8. One source for all clients
 
@@ -1332,6 +1333,17 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
   always given, and ends the one of a device, so that a stolen device cannot block the owner.
+- **While the engine doubts the clock of its computer, it makes no code:** 503 `clock_changed`, with
+  the time left in `retryAfterMs`, at most 10 minutes. A page says "No code can be made yet. Cassist
+  is checking the clock of the computer it runs on. This usually takes up to ten minutes." and below
+  it "about 7 minutes left". The time can grow again if the clock moves once more. So at the end the
+  page asks once more, as long as somebody looks, and never takes a code for granted. If that
+  happens more than twice in an hour, a count helps nobody: then the code is `clock_jumps`, without
+  a time to count down, and `Retry-After: 60` only says when to ask again. A page says "No code can
+  be made now. The clock of the computer Cassist runs on keeps jumping. Check its time setting (time
+  server, battery)." An ordinary start gives neither answer. A code that was made before the doubt
+  is not used up by it: pairing answers 503 `unavailable` meanwhile, and the code still ends after
+  its 5 minutes.
 - The code is in this one answer only, with `Cache-Control: no-store`, never in the `log`. A lost
   answer is not repeated: make another. A page shows the long code only after a click, as text and
   as a QR code that holds just this text, and takes it away when it was used, cancelled or has
@@ -1365,6 +1377,25 @@ later engine breaks no older app.
   computer itself, as those behind a proxy do. **It can be forged,** and a client says so. It goes
   by itself 10 minutes after the last refused connection and after a restart. `setupAt` changes only
   when it begins and ends. No address stands in `health`, `state` or `log`.
+- `home_network_unknown`, `no_home_network`, `network_card_unclear`: Cassist listens on all
+  addresses, but lets devices in only where it knows that they are at home. The first: it cannot
+  tell what the home network is, and only the computer that it runs on gets in. The second: it has
+  read its network cards, and none of them is at home, for example in a container or on a rented
+  server; again only the computer itself gets in. The third: it cannot tell what some network cards
+  are, and refuses connections over them. That can also shut out devices on another card in the same
+  network. The usual rules for networks at home hold everywhere all the same. At most one of the
+  three at a time, in this order.
+  - `cards` is always there with these three kinds: the names of such cards, 0 to 64 plain texts
+    from the system, such as `eth1`. It is only to show, as text; who gets in never depends on it,
+    and it need not name them all. If the list is empty, a client names none.
+  - `saw`, only with `no_home_network`: what the cards are instead, 0 to 8 open words, each once:
+    `virtual`, `tunnel`, `mobile`, `public_address`. A client leaves out a word that it does not
+    know.
+  - It comes and goes by itself, but can stay for as long as such a card is there. `setupAt` changes
+    then, and when `cards` or `saw` changes. Nobody confirms it: `confirm_notice` answers `changed:
+    false`, and it stays.
+  - With the first two, a device on another computer loses its connection after 30 seconds.
+    So mostly only a browser on the computer itself sees this notice.
 - `update_went_back`: an update did not work, and Cassist went back `to` the version before by
   itself. `from` is the one that failed. `cause`: `crashed`, `not_ready` or `restarts` ("Cassist
   restarted too often after the update"). It is an open word; for one that it does not know, a
@@ -1518,8 +1549,12 @@ here.
   back changes nothing, and what the engine picks can still follow a new name or a new description.
   A client shows a missing key as "Automatic" or with its default, and below it what is in force; it
   sends only what the person changed.
-- **Any older `revision` is refused** with `stale` and the whole line in `current`. A client shows
-  it, keeps what the person has typed, and asks. It never sends the change again by itself.
+- **Any older `revision` is refused** with `stale` and the whole line in `current`. A client keeps
+  what the person has typed, marks what somebody else changed ("Changed meanwhile: name"), and one
+  press saves the rest, never by itself. It then sends only the fields that this person changed,
+  with the `revision` from `current`; otherwise it would undo the other change. If both changed the
+  same field, it shows the other value beside it before the press. A secret that the person had
+  typed goes along again.
 - **Switched off** (`enabled: false`): its sockets are closed; settings, name and routes stay. In
   `state` it is `available: false`, or for an input `waiting`, with `switched_off`. **That is no
   fault,** and no client says "Check power and Wi-Fi". Switched on again, it goes on as after a
