@@ -893,13 +893,15 @@ longer *lead*). The design:
     is over. If a drive in the network just does not answer, that can take about 15 seconds of
     silence more. `resume` is in `can`. If it is still lost then, `resume` is refused with the same
     word; otherwise it goes on at that place.
-  - **Which word:** the folder cannot be found, or is empty and was not before: `library_gone`. It
-    is there, but another one than before, and the song is not in it: `library_changed`. It does not
-    answer in time, or reading fails: `library_io`. The way to it has a link in it now:
-    `path_refused`. Cassist may not open it: `permission_denied`.
+  - **Which word:** the folder cannot be found, or is empty and was not before, or the drive answers
+    with an error when it is read, as after a stick was pulled out: `library_gone`. The folder is
+    there, but another one than before, and the song is not in it: `library_changed`. The drive does
+    not answer in time, as one in the network without its cable: `library_io`. The way to it has a
+    link in it now: `path_refused`. Cassist may not open it: `permission_denied`.
   - **Only one file is bad, missing or not allowed,** and the folder is well: it is skipped, as
     always, and `skipped` names it with `file_damaged`, `not_found` or `permission_denied`.
-    `file_damaged` is a file that ends too early or cannot be decoded. **The third in a row stops
+    `file_damaged` is a file that ends too early, cannot be decoded, or has a bad spot on a drive
+    that can otherwise be read. **The third in a row stops
     the player,** with the word of that one; it stays the present song and is not in `skipped`. If
     the drive turns out to be lost, that word counts. The same if the list ends before the third,
     and nothing was heard since the first of them: also a list of one song. With `repeat` too, the
