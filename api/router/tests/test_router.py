@@ -409,7 +409,7 @@ class Router(unittest.TestCase):
             for field in ('outputs', 'add', 'take'):
                 self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
         for name in ('apply', 'transport', 'output'):
-            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
+            self.assertEqual({key: value for key, value in DOC['operations'][name]['request']['dependentRequired'].items() if key not in ('expect', 'from')}, {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
         self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):
@@ -531,6 +531,8 @@ class Router(unittest.TestCase):
         for name in ('from', 'onlyDown', 'expect'):
             self.assertIn(name, DOC['operations']['output']['request']['properties'])
         schema({'$ref': '#/defs/current'}, {'routes': [], 'volume': 10, 'revision': 'k-1'})
+        needs = DOC['operations']['output']['request']['dependentRequired']
+        self.assertEqual((needs['expect'], needs['from']), (['from'], ['expect']))  # Both guards, or none.
         self.assertIn('volumes', DOC['operations']['output']['answer']['properties'])
         self.assertIn('volumes', DOC['operations']['apply']['answer']['properties']['results']['items']['properties'])
 
