@@ -566,6 +566,7 @@
     {"note": "A browser moved to the name of the owner", "body": {"notices": [{"id": "n-5", "kind": "browser_moved", "time": 1798000000000, "pairing": "p-3"}]}},
     {"note": "Nobody gets in over two network cards", "body": {"notices": [{"id": "n-6", "kind": "network_card_unclear", "time": 1798000000000, "cards": ["eth1", "eth2"]}]}},
     {"note": "Only the computer itself gets in, and no card can be named", "body": {"notices": [{"id": "n-7", "kind": "home_network_unknown", "time": 1798000000000, "cards": []}]}},
+    {"note": "No card is at home, and one word is newer than this client", "body": {"notices": [{"id": "n-8", "kind": "no_home_network", "time": 1798000000000, "cards": [], "saw": ["virtual", "synthetic_word"]}]}},
     {"note": "An update did not work", "body": {"notices": [{"id": "0123456789abcdef0123456789abcdef", "kind": "update_went_back", "time": 1798000000000, "from": "26.1.1", "to": "26.1.0", "cause": "crashed"}]}},
     {"note": "It restarted too often", "body": {"notices": [{"id": "0123456789abcdef0123456789abcdef", "kind": "update_went_back", "time": 1798000000000, "from": "26.1.1", "to": "26.1.0", "cause": "restarts"}]}},
     {"note": "A cause and a kind that nobody knows yet are no fault", "body": {"notices": [{"id": "0123456789abcdef0123456789abcdef", "kind": "update_went_back", "time": 1798000000000, "from": "26.1.1", "to": "26.1.0", "cause": "synthetic_cause"}, {"id": "n-9", "kind": "synthetic_kind", "time": 1798000000000}]}}

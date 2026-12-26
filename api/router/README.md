@@ -1334,18 +1334,23 @@ later engine breaks no older app.
   computer itself, as those behind a proxy do. **It can be forged,** and a client says so. It goes
   by itself 10 minutes after the last refused connection and after a restart. `setupAt` changes only
   when it begins and ends. No address stands in `health`, `state` or `log`.
-- `home_network_unknown`, `network_card_unclear`: Cassist listens on all addresses, but cannot tell
-  who is at home, so it lets devices in only where it can. The first: it does not know the home
-  network, and only the computer that it runs on gets in. The second: nobody gets in over the
-  network cards in `cards`. Over the others they do, but not always if such a card is in the same
-  network. At most one of the two at a time, and the first one wins.
-  - `cards` is always there with these two kinds: the names of such cards, 0 to 64 plain texts from
-    the system, such as `eth1`. It is only to show, as text; who gets in never depends on it. A card
-    that it does not name is not proven to be fine. If the list is empty, a client names none.
+- `home_network_unknown`, `no_home_network`, `network_card_unclear`: Cassist listens on all
+  addresses, but lets devices in only where it knows that they are at home. The first: it cannot
+  tell what the home network is, and only the computer that it runs on gets in. The second: it has
+  read its network cards, and none of them is at home, for example in a container or on a rented
+  server; again only the computer itself gets in. The third: nobody gets in over the network cards
+  in `cards`. Over the others they do, but not always if such a card is in the same network. At most
+  one of the three at a time, in this order.
+  - `cards` is always there with these three kinds: the names of such cards, 0 to 64 plain texts
+    from the system, such as `eth1`. It is only to show, as text; who gets in never depends on it. A
+    card that it does not name is not proven to be fine. If the list is empty, a client names none.
+  - `saw`, only with `no_home_network`: what the cards are instead, 0 to 8 open words, each once:
+    `virtual`, `tunnel`, `mobile`, `public_address`. A client leaves out a word that it does not
+    know.
   - It comes and goes by itself, but can stay for as long as such a card is there. `setupAt` changes
-    then, and when `cards` changes. Nobody confirms it: `confirm_notice` answers `changed: false`,
-    and it stays.
-  - With `home_network_unknown`, a device on another computer loses its connection after 30 seconds.
+    then, and when `cards` or `saw` changes. Nobody confirms it: `confirm_notice` answers `changed:
+    false`, and it stays.
+  - With the first two, a device on another computer loses its connection after 30 seconds.
     So mostly only a browser on the computer itself sees this notice.
 - `update_went_back`: an update did not work, and Cassist went back `to` the version before by
   itself. `from` is the one that failed. `cause`: `crashed`, `not_ready` or `restarts` ("Cassist

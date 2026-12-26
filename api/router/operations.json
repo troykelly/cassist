@@ -2689,7 +2689,16 @@
           "maxLength": 64,
           "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])"
          },
-         "description": "Only with home_network_unknown and network_card_unclear: the names of the network cards. Show them only as text."
+         "description": "Only with home_network_unknown, no_home_network and network_card_unclear: the names of the network cards. Show them only as text."
+        },
+        "saw": {
+         "type": "array",
+         "maxItems": 8,
+         "uniqueItems": true,
+         "items": {
+          "$ref": "#/defs/word"
+         },
+         "description": "Only with no_home_network: what the network cards are instead. Leave out a word that you do not know."
         }
        },
        "required": [
@@ -6312,7 +6321,10 @@
    "setup_code_made",
    "flooded",
    "browser_moved",
-   "update_went_back"
+   "update_went_back",
+   "home_network_unknown",
+   "no_home_network",
+   "network_card_unclear"
   ],
   "notice.cause": [
    "backup",
