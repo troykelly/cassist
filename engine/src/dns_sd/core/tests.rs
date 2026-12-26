@@ -927,6 +927,141 @@ fn two_cards_in_one_network_do_not_hide_each_other() {
     assert_eq!(found[0].addresses.len(), 2);
 }
 
+/// Cable and Wi-Fi at home: our cards 1 and 2, and a neighbour with the last number 9.
+struct Home {
+    ours: Core,
+    other: Core,
+    now: u64,
+    messages: usize,
+}
+
+impl Home {
+    /// `off`: this card of ours is not connected.
+    fn deliver(&mut self, queue: Vec<(bool, Outgoing)>, off: Option<u32>) {
+        let mut queue = std::collections::VecDeque::from(queue);
+        while let Some((from_us, sent)) = queue.pop_front() {
+            if from_us && Some(sent.link.card) == off {
+                continue;
+            }
+            self.messages += 1;
+            let message = Message::read(&sent.message.write()).unwrap();
+            let last = if from_us { sent.link.card as u8 } else { 9 };
+            let reaches =
+                |last: u8| sent.to == To::Group || sent.to == To::One(neighbour(last, 5353));
+            let mut out = Vec::new();
+            for place in [1, 2] {
+                if Some(place) != off && last != place as u8 && reaches(place as u8) {
+                    let link = Link {
+                        card: place,
+                        v6: false,
+                    };
+                    let from = neighbour(last, 5353);
+                    self.ours
+                        .receive(link, from, message.clone(), self.now, &mut out);
+                }
+            }
+            queue.extend(out.drain(..).map(|o| (true, o)));
+            if from_us && reaches(9) {
+                let from = neighbour(last, 5353);
+                self.other.receive(LINK, from, message, self.now, &mut out);
+                queue.extend(out.drain(..).map(|o| (false, o)));
+            }
+        }
+    }
+
+    /// Calls `look` after everything that happens.
+    fn run(&mut self, until: u64, off: Option<u32>, mut look: impl FnMut(&Self)) {
+        while let Some(at) = [self.ours.wake(), self.other.wake()]
+            .into_iter()
+            .flatten()
+            .min()
+            .filter(|at| *at <= until)
+        {
+            self.now = self.now.max(at);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            self.ours.poll(self.now, &mut a);
+            self.other.poll(self.now, &mut b);
+            let a = a.into_iter().map(|o| (true, o));
+            self.deliver(a.chain(b.into_iter().map(|o| (false, o))).collect(), off);
+            look(self);
+        }
+        self.now = until;
+    }
+}
+
+/// One of two cards in one network goes and comes back, whether its goodbye still gets out or
+/// not. Nothing goes missing in either list for a moment, since the other card is still there.
+#[test]
+fn one_of_two_cards_in_one_network_can_leave_and_come_back() {
+    for (seed, goes, goodbye) in (0..20).flat_map(|seed| {
+        [(1, true), (1, false), (2, true), (2, false)].map(|(card, bye)| (seed, card, bye))
+    }) {
+        let case = format!("seed {seed}, card {goes} goes, goodbye {goodbye}");
+        let stays = 3 - goes;
+        let both = || vec![place(1, 1), place(2, 2)];
+        let mut ours = Core::new("a".into(), seed);
+        ours.set_places(both(), 0, &mut Vec::new());
+        ours.advertise(service("ours", 9), 0);
+        let mut other = core("b", 9, seed + 100);
+        other.advertise(service("other", 7), 0);
+        let we_see = ours.browse("_rtsp._tcp", None, 0);
+        let they_see = other.browse("_rtsp._tcp", None, 0);
+        let mut home = Home {
+            ours,
+            other,
+            now: 0,
+            messages: 0,
+        };
+        let told = move |home: &Home| {
+            let found = home.other.found(they_see);
+            let ours = found.into_iter().find(|f| f.name == "ours");
+            ours.map_or(Vec::new(), |f| f.addresses)
+        };
+        let seen = move |home: &Home| {
+            let found = home.ours.found(we_see).into_iter();
+            let cards = found.filter(|f| f.name == "other").map(|f| f.card);
+            cards.collect::<Vec<_>>()
+        };
+        let ip = |last: u32| IpAddr::from([192, 0, 2, last as u8]);
+        home.run(100_000, None, |_| ());
+        assert_eq!(
+            (told(&home), seen(&home)),
+            (vec![ip(1), ip(2)], vec![1, 2]),
+            "{case}"
+        );
+
+        let mut out = Vec::new();
+        home.ours
+            .set_places(vec![place(stays, stays as u8)], home.now, &mut out);
+        let off = (!goodbye).then_some(goes);
+        home.deliver(out.into_iter().map(|o| (true, o)).collect(), off);
+        let still = |home: &Home| {
+            assert!(told(home).contains(&ip(stays)), "{case}, at {}", home.now);
+            assert!(seen(home).contains(&stays), "{case}, at {}", home.now);
+        };
+        home.run(103_000, Some(goes), still);
+        // The address that is gone does not stay in the list.
+        assert_eq!(
+            (told(&home), seen(&home)),
+            (vec![ip(stays)], vec![stays]),
+            "{case}"
+        );
+        home.run(200_000, Some(goes), still);
+
+        let mut out = Vec::new();
+        home.ours.set_places(both(), home.now, &mut out);
+        home.deliver(out.into_iter().map(|o| (true, o)).collect(), None);
+        home.run(203_000, None, still);
+        assert_eq!(
+            (told(&home), seen(&home)),
+            (vec![ip(1), ip(2)], vec![1, 2]),
+            "{case}"
+        );
+        assert!(home.messages < 200, "{case}: {} messages", home.messages);
+        assert_eq!(home.ours.advertised(1).as_deref(), Some("ours"), "{case}");
+    }
+}
+
 /// The same, but one card misses what was asked: it hears the answer of the other one,
 /// which makes everybody forget its address, and tells it again.
 #[test]
@@ -2264,6 +2399,84 @@ fn a_name_alone_protects_nothing() {
         // The false one is not protected by it either.
         let host = Name::new(["h0", "local"]);
         assert!(!core.cache.is_in_use(1, &host));
+    }
+}
+
+/// Every honest device has two places under its name: its server and its details.
+#[test]
+fn many_forged_senders_do_not_take_the_place_of_the_one_in_use() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "Used");
+    let honest = offer("Used", false, 4_500);
+    core.receive(LINK, neighbour(8, 5353), honest, 100, &mut Vec::new());
+    core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
+    let before = core.found(browse);
+    assert_eq!(before.len(), 1);
+    for i in 0..30_u8 {
+        let false_one = many_servers("Used", i.into(), 1, 4_500);
+        let from = neighbour(60 + i, 5353);
+        core.receive(LINK, from, false_one, 200, &mut Vec::new());
+        assert_eq!(core.found(browse), before, "after {i}");
+    }
+}
+
+/// Somebody can add addresses to any computer. The one that answered comes first.
+#[test]
+fn the_connected_address_comes_first() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "x");
+    let mut message = offer("x", false, 4_500);
+    let host = message.answers[3].clone();
+    for last in [3, 77] {
+        message.answers.push(Record {
+            data: Data::A(Ipv4Addr::new(192, 0, 2, last)),
+            ..host.clone()
+        });
+    }
+    core.receive(LINK, neighbour(8, 5353), message, 100, &mut Vec::new());
+    let last = |core: &Core| {
+        let found = core.found(browse).remove(0);
+        let addresses = found.addresses.into_iter();
+        let last = addresses.map(|ip| match ip {
+            IpAddr::V4(ip) => ip.octets()[3],
+            IpAddr::V6(_) => 0,
+        });
+        last.collect::<Vec<_>>()
+    };
+    assert_eq!(last(&core), [3, 8, 77]);
+    core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
+    assert_eq!(last(&core), [8, 3, 77]);
+}
+
+/// Two streams have the same service from two computers, such as one that took over.
+#[test]
+fn each_connected_address_protects_its_computer() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let mut message = many_servers("x", 0, 2, 4_500);
+    message
+        .answers
+        .splice(..0, offer("x", false, 4_500).answers);
+    for i in 0..2_u8 {
+        message.answers.push(Record {
+            name: Name::new([format!("h{i}").as_str(), "local"]),
+            flush: false,
+            ttl: 4_500,
+            data: Data::A(Ipv4Addr::new(192, 0, 2, 20 + i)),
+        });
+    }
+    core.receive(LINK, neighbour(8, 5353), message, 100, &mut Vec::new());
+    for i in 0..2_u8 {
+        core.need(i.into(), "_rtsp._tcp", "x");
+        core.connected(i.into(), SocketAddr::from(([192, 0, 2, 20 + i], 1)));
+    }
+    for host in ["h0", "h1"] {
+        assert!(
+            core.cache.is_in_use(1, &Name::new([host, "local"])),
+            "{host}"
+        );
     }
 }
 

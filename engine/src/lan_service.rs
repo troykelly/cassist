@@ -545,6 +545,12 @@ impl LocalService {
         let _ = self.terminal.clone().changed().await;
     }
 
+    /// The hash of the public key that TLS shows here, as in a pairing code. Public: every
+    /// handshake shows the key.
+    pub fn pin(&self) -> &str {
+        &self.state.identity.pin
+    }
+
     /// Synchronous counterpart used at command boundaries. A terminal
     /// observation stays terminal, including before the thread is joinable.
     #[doc(hidden)]

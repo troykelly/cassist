@@ -7,6 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
+    announce::{self, Announced},
     audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
     backup::{spool, Archive},
     identity::{self, Access, Folder},
@@ -339,6 +340,7 @@ impl Log {
 pub(super) struct Lan {
     source: Source,
     state: PathBuf,
+    announce: bool,
     owner: u32,
     timing: Timing,
     began: Instant,
@@ -398,6 +400,8 @@ struct Running {
     /// Keeps other players away from the key.
     folder: Arc<Folder>,
     origin: String,
+    /// Only while the service runs, and with its own key.
+    announced: Option<Announced>,
 }
 
 impl Running {
@@ -414,6 +418,10 @@ impl Running {
 
     /// Blocks for a few seconds at most, unless the service itself hangs.
     fn shut_down(self, log: &Log) {
+        // First, so that nobody comes any more.
+        if let Some(announced) = self.announced {
+            announced.end();
+        }
         let Some(service) = Arc::into_inner(self.service) else {
             return log.say(UNAVAILABLE);
         };
@@ -622,10 +630,11 @@ impl Lan {
             (LanListener::None, _) => Source::Unusable(OFF),
         };
         let log = Log::start(io::stderr());
-        let state = options.state;
+        let (state, announce) = (options.state, options.announce);
         let mut lan = Self::with(source, state, owner, TIMING, SYSTEM, log);
         lan.barrier = identity::open_barrier(runtime).ok();
         lan.runtime = runtime.to_owned();
+        lan.announce = announce;
         Arc::new(lan)
     }
 
@@ -640,6 +649,7 @@ impl Lan {
         Self {
             source,
             state,
+            announce: false,
             owner,
             timing,
             began: Instant::now(),
@@ -979,6 +989,7 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
+        let announce = self.announce;
         let claimed = self.claimed();
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
@@ -1018,9 +1029,16 @@ impl Lan {
             if is_unsettled && folder.has_ended(address.ip(), now) {
                 return Err(CLOCK_WRONG);
             }
-            open(
+            let mut running = open(
                 folder, address, system.now, &player, web, &removals, listener, &log,
-            )
+            )?;
+            if announce {
+                // Devices that are paired do not need it, so the service goes on without.
+                running.announced = Announced::start(address, running.service.pin())
+                    .map_err(|_| log.say(announce::FAILED))
+                    .ok();
+            }
+            Ok(running)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -1805,6 +1823,7 @@ fn open(
         service: Arc::new(service),
         folder,
         origin,
+        announced: None,
     })
 }
 
