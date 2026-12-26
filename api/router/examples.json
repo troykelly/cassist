@@ -912,7 +912,7 @@
    "valid": [
     {"note": "Another address", "body": {"id": "in-vban-1", "revision": "v-1", "settings": {"sender": "192.0.2.11"}}},
     {"note": "Switched off, also while it sounds", "body": {"id": "in-vban-1", "revision": "v-1", "enabled": false, "ifBusy": "replace"}},
-    {"note": "The secret goes", "body": {"id": "in-rtp-1", "revision": "v-2", "settings": {"password": null}}}
+    {"note": "A new secret is made", "body": {"id": "in-rtp-1", "revision": "v-2", "settings": {"password": null}}}
    ],
    "invalid": [
     {"note": "Which one did you see?", "rule": "schema", "body": {"id": "in-vban-1", "name": "Synthetic desk"}},
@@ -1180,7 +1180,8 @@
     "valid": [
      {"note": "A step of a slider", "body": {"op": "router.output", "body": {"id": "o1", "percent": 41}}},
      {"note": "A command has an id, because a browser may send it twice", "body": {"op": "router.transport", "body": {"input": "i1", "action": "next", "requestId": "req-1", "engineInstance": "engine-1"}}},
-     {"note": "With the time since the first line of its stream", "body": {"op": "router.transport", "stream": "SYNTHETIC-STREAM-1", "sentMs": 734120, "body": {"output": "o1", "action": "stop"}}}
+     {"note": "With the time since the first line of its stream", "body": {"op": "router.transport", "stream": "SYNTHETIC-STREAM-1", "sentMs": 734120, "body": {"output": "o1", "action": "stop"}}},
+     {"note": "A Stop without a stream: it counts for all streams of this browser", "body": {"op": "router.transport", "body": {"output": "o1", "action": "stop", "requestId": "req-9", "engineInstance": "engine-1"}}}
     ],
     "invalid": [
      {"note": "Only operations of the router", "rule": "schema", "body": {"op": "localplayer.command", "body": {}}},
