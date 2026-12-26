@@ -719,8 +719,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     run yet. **If it has no room for the id of such a `stop`,** then for the next 10 minutes it can
     no longer judge any `stop` of this client whose id it does not know, also once there is room
     again. For that one, "the id stays" does not hold. **A `stop` whose id the engine can no longer
-    judge, because old ids had to go, is carried out if its `ageMs` is 0 or missing, and it had no
-    delay:** then it is a new press. Otherwise it can be the repeat of an old one, and gets
+    judge, because old ids had to go, is carried out if its `ageMs` is less than 100 or missing, and
+    it had no delay:** then it is a new press, since a client asks or repeats only after a second or
+    more. Otherwise it can be the repeat of an old one, and gets
     `outcome_unknown`, so that it cannot silence new music. This is only for `stop`, never with
     another `engineInstance`. An `ask` for such an id does nothing either, and gets
     `outcome_unknown`.
@@ -753,7 +754,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the
   same when the list takes effect. **A `stop` is carried out at once, also if the disk is slow.**
   Its answer waits at most 2 seconds until that is saved; after that it is a success with the
-  warning `not_saved_yet`. **If the engine could not note in memory either that something is not
+  warning `not_saved_yet`. If nothing could sound by itself after a restart, a `stop` has no
+  warning, also if it is not saved yet: the route can then be back, silent, with the level that was
+  last saved. **If the engine could not note in memory either that something is not
   saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
   `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
   `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
@@ -1543,7 +1546,9 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   can belong to another device.
 - **`endsAfterDays`: about so many days without use are left,** rounded down, and 0 is less than
   one. A client says "Ends in about 71 days if it is not used." It computes no date from it, and for
-  a device that is used it stays near 90.
+  a device that is used it stays near 90: each use sets it back, whatever a clock says. So whoever
+  wants to know whether a device is still used looks here, not at `lastUsed`. After a power cut it
+  can lack about a week of uses.
 - `pairedAt` and `lastUsed` are dates only to show, as far as known: they are wrong if the clock of
   that computer was wrong then, and null if it was not set. `lastUsed` is the last use for which the
   engine trusted the clock, so it can be older than the real one, and null or left out also for a
