@@ -9,11 +9,10 @@ export PATH
 usage() {
     cat <<'TEXT'
 Use the web page of Cassist for everything. These words are for the computer itself:
-  sudo cassist pair           a code for a new device
+  sudo cassist pair --browser --setup   a code for a browser
+  sudo cassist pair           a code for an app
   sudo cassist paired         the paired devices
-  sudo cassist unpair NUMBER  remove one
-  sudo cassist backup FILE    save the settings
-  sudo cassist restore ...    bring them back
+  sudo cassist unpair ID      remove one
   sudo cassist status         whether it runs, and what it plays
 Also: list, play, pause, resume, stop, next, previous, seek, repeat, shuffle, volume, source
 TEXT
@@ -21,7 +20,11 @@ TEXT
 
 word=${1:-}
 case "$word" in
-pair | paired | unpair | backup | restore) user=root ;;
+pair | paired | unpair) user=root ;;
+backup | restore)
+    echo "Cassist has no backup yet. If the disk dies, set Cassist up anew." >&2
+    exit 2
+    ;;
 status | list | play | pause | resume | stop | next | previous | seek | repeat | shuffle | volume | source) user=_cassist ;;
 '' | help | -h | --help) usage; exit 0 ;;
 *) usage >&2; exit 2 ;;

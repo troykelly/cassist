@@ -169,6 +169,9 @@ class FileTests(unittest.TestCase):
         # Names that others have chosen cannot steer a terminal.
         said, _ = self.remove("touch \"run/cassist/$(printf 'a\\033[2Jb')\"")
         self.assertIn("/run/cassist/a?[2Jb\n", said)
+        # Nor make a line of their own.
+        said, _ = self.remove("touch \"run/cassist/$(printf 'a\\nAll is deleted.')\"")
+        self.assertIn("/run/cassist/a?All is deleted.\n", said)
         said, left = self.remove(how="remove")
         self.assertEqual((said, left[:2]), ("", [lib, state]))
         self.assertIn(f"{state}/router.json", left)
@@ -197,6 +200,10 @@ class FileTests(unittest.TestCase):
                 said, left = self.remove(prepare)
                 self.assertLessEqual({f"{kept}/photo", f"{kept}/key.der"}, set(left))
                 self.assertIn(words, said)
+                gone = "Cassist's settings, paired devices and key are deleted." in said
+                self.assertEqual(gone, name in ("a foreign file", "one inside"), said)
+                if name == "one at the cache":  # The key's folder is gone, so there is nothing to say about it.
+                    self.assertFalse([path for path in left if path.startswith(lib)], said)
                 if name == "a foreign file":
                     self.assertNotIn(f"{state}/engine/identity/key.der", left)
 
@@ -246,18 +253,53 @@ class FileTests(unittest.TestCase):
         # Its list of network cards comes over this one.
         self.assertIn("AF_NETLINK", service["RestrictAddressFamilies"][0].split())
         self.assertNotIn("RuntimeDirectory", service)
+        # What ffmpeg could otherwise reach through /proc. The trial does not show which of the two does it.
+        self.assertEqual((service["PrivateUsers"], service["ProtectProc"]), (["yes"], ["invisible"]))
+        # Homes are closed. All else is read-only, so music below /srv, /mnt and /media can be read.
+        self.assertEqual((service["ProtectHome"], service["ProtectSystem"]), (["yes"], ["strict"]))
+        self.assertIn("/run/media", " ".join(service["BindReadOnlyPaths"]).split())
+        hidden = " ".join(service.get("InaccessiblePaths", []) + service["TemporaryFileSystem"])
+        self.assertNotRegex(hidden, r"/(srv|mnt|media)\b")
+        # Else a drive that is mounted later would not be seen.
+        self.assertNotIn("PrivateMounts", service)
+        self.assertNotIn("MountFlags", service)
+
+    def test_the_list_of_trusted_certificates_is_there(self):
+        """The engine reads the computer's own, for https to a music server and to the certificate authority."""
+        needs = re.search(r"(?m)^Depends: (.*)$", (SOURCE / "control").read_text())[1].split(", ")
+        self.assertIn("ca-certificates", needs)
+
+    def test_there_is_no_sound_card(self):
+        """Decided by the owner: Cassist does not play to local speakers."""
+        for path in SOURCE.rglob("*"):
+            if path.is_file():
+                self.assertNotRegex(path.read_text(), r"(?i)aplay|alsa|/dev/snd|--device", path.name)
+        services = list((SOURCE / "root/usr/lib/systemd/system").glob("*.service"))
+        self.assertTrue(services)
+        for service in services:  # Also those that come later.
+            found = unit(service.name)
+            self.assertEqual(found.get("PrivateDevices"), ["yes"], service.name)
+            groups = " ".join(found.get("SupplementaryGroups", []) + found.get("Group", [])).split()
+            self.assertNotIn("audio", groups, service.name)
+        for path in (SOURCE / "root/usr/lib/sysusers.d").iterdir():
+            self.assertNotRegex(path.read_text(), r"(?m)^m\s+\S+\s+audio\b", path.name)
 
     def test_the_wrapper_pairs_only_as_root(self):
         text = (SOURCE / "root/usr/bin/cassist").read_text()
         words = {user: set(re.split(r"\s*\|\s*", found)) for found, user in
                  re.findall(r"^(\S.*?)\) user=(\w+) ;;$", text, re.M)}
-        self.assertEqual(words["root"], {"pair", "paired", "unpair", "backup", "restore"})
+        self.assertEqual(words["root"], {"pair", "paired", "unpair"})
         self.assertEqual(words.keys(), {"root", "_cassist"})
         self.assertFalse(words["root"] & words["_cassist"])
         # Else a program of the service's account would stand where root stands, perhaps beside the key.
         self.assertLess(text.index("\n    cd /\n"), text.index("setpriv --reuid=_cassist"))
-        done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", "serve"], capture_output=True, text=True)
-        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        for word, said in (("serve", "Use the web page"), ("backup", "no backup yet"), ("restore", "no backup yet")):
+            done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", word], capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stdout), (2, ""), word)
+            self.assertIn(said, done.stderr, word)
+        for path in (SOURCE / "root").rglob("*"):  # Nothing tells an owner to do what the first release cannot.
+            if path.is_file():
+                self.assertNotRegex(path.read_text(), r"(?i)(restore|bring back|make) (a|your|the) backup", path.name)
 
 
 if __name__ == "__main__":

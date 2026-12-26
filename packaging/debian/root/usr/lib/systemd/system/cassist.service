@@ -50,8 +50,8 @@ BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf /r
 # So ffmpeg cannot follow other programs of this account, such as the owner's commands, into what
 # they have open.
 PrivateUsers=yes
-# Music can be in a home folder, if its owner allows it.
-ProtectHome=read-only
+# Music lies below /srv, /mnt, /media or /run/media. In the first release nothing opens a home.
+ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 PrivateIPC=yes

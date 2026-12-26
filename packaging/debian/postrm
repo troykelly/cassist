@@ -67,21 +67,40 @@ SCRIPT
 }
 
 # Others have chosen these names. Nothing in them may steer the administrator's terminal.
+# Each ends with a zero byte, and becomes one line, whatever is in it.
 plain() {
-    LC_ALL=C tr -c '[:print:]\n' '?'
+    LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n'
 }
 
 # The folder itself is in one that belongs to root.
 empty() {
     if [ -L "$1" ]; then
-        echo "Not deleted: $1 is a link to $(readlink "$1" | plain). $2"
+        echo "Not deleted: $1 is a link to $(readlink -z "$1" | plain). $2"
     elif [ -d "$1" ] && ! rmdir "$1" 2>/dev/null; then
         echo "Not deleted, because something is there that Cassist did not make, or another disk: $1. $2"
-        find "$1" -xdev -mindepth 1 \( ! -type d -o -empty \) -printf '  %p\n' | head -20 | plain
+        find "$1" -xdev -mindepth 1 \( ! -type d -o -empty \) -printf '  %p\0' | head -z -n 20 | plain
     fi
 }
 
-KEY="Cassist's settings, paired devices and key may still be there."
+# Whether anything of that kind is left. Behind a link or on another disk nobody has looked.
+key_words() {
+    for place in /var/lib/cassist /var/lib/cassist/state /var/lib/cassist/state/engine \
+        /var/lib/cassist/state/engine/identity /var/lib/cassist/state/engine/pairings; do
+        if [ -L "$place" ] || mountpoint -q "$place"; then
+            echo "Cassist's settings, paired devices and key may still be there."
+            return
+        fi
+    done
+    for file in router.json router.tmp engine/identity/key.der engine/pairings/controllers.json \
+        engine/pairings/controllers.json.tmp; do
+        if [ -e "/var/lib/cassist/state/$file" ] || [ -L "/var/lib/cassist/state/$file" ]; then
+            echo "Cassist's settings, paired devices or key are still there."
+            return
+        fi
+    done
+    echo "Cassist's settings, paired devices and key are deleted."
+}
+
 case "$1" in
 remove)
     [ ! -d /run/systemd/system ] || systemctl daemon-reload
@@ -93,6 +112,7 @@ remove)
 purge)
     # The user stays, so that nobody else ever gets its number.
     forget purge
+    KEY=$(key_words)
     empty /run/cassist ""
     empty /var/cache/cassist ""
     [ -L /var/lib/cassist ] || empty /var/lib/cassist/state "$KEY"
