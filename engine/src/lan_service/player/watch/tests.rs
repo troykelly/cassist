@@ -124,6 +124,9 @@ fn a_change_of_any_field_is_an_event() {
     }
 }
 
+/// So many connections can have a watch.
+const ALL: u8 = MAX_WATCHING as u8;
+
 fn controller(n: u8) -> ControllerId {
     ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap()
 }
@@ -136,62 +139,68 @@ fn started(watches: &Arc<Watches>, n: u8) -> Option<Place> {
 }
 
 #[test]
-fn eight_connections_can_have_watches_and_each_has_one_seat() {
+fn all_but_one_connection_can_have_watches_and_each_has_one_seat() {
     let watches = Arc::<Watches>::default();
-    let mut open: Vec<_> = (0..8).map(|n| started(&watches, n).unwrap()).collect();
-    assert!(started(&watches, 8).is_none());
+    let mut open: Vec<_> = (0..ALL).map(|n| started(&watches, n).unwrap()).collect();
+    assert!(started(&watches, ALL).is_none());
     // Further watches of a connection need no further seat.
     let more: Vec<_> = std::iter::from_fn(|| started(&watches, 0)).collect();
     assert_eq!(more.len(), 3);
     drop(more);
-    assert!(started(&watches, 8).is_none());
+    assert!(started(&watches, ALL).is_none());
 
     // One that never started keeps nothing.
     drop(open.pop());
-    watches.end(|id, _| id == controller(7));
-    drop(watches.open(controller(8), 1).unwrap());
-    assert!(started(&watches, 9).is_some());
+    watches.end(|id, _| id == controller(ALL - 1));
+    drop(watches.open(controller(ALL), 1).unwrap());
+    assert!(started(&watches, ALL + 1).is_some());
 }
 
 #[test]
 fn a_seat_is_kept_for_its_own_controller_for_a_while() {
     let watches = Arc::<Watches>::default();
-    let mut open: Vec<_> = (0..8).map(|n| started(&watches, n).unwrap()).collect();
+    let mut open: Vec<_> = (0..ALL).map(|n| started(&watches, n).unwrap()).collect();
     drop(open.pop());
     // However often it starts again, it has one seat.
     for _ in 0..20 {
-        assert!(started(&watches, 8).is_none());
-        drop(started(&watches, 7).unwrap());
+        assert!(started(&watches, ALL).is_none());
+        drop(started(&watches, ALL - 1).unwrap());
     }
-    assert_eq!(watches.lock().len(), 8);
-    assert!(watches.open(controller(7), 2).is_none(), "another binding");
+    assert_eq!(watches.lock().len(), MAX_WATCHING);
+    assert!(
+        watches.open(controller(ALL - 1), 2).is_none(),
+        "another binding"
+    );
 
     // An attempt that fails does not make it longer.
     let until = |watches: &Watches| watches.lock().iter().find_map(|seat| seat.until);
     let before = until(&watches);
     assert!(before.unwrap() <= Instant::now() + Duration::from_secs(5));
-    drop(watches.open(controller(7), 1).unwrap());
+    drop(watches.open(controller(ALL - 1), 1).unwrap());
     assert_eq!(until(&watches), before);
     for seat in &mut *watches.lock() {
         seat.until = seat.until.map(|_| Instant::now());
     }
-    drop(started(&watches, 8).unwrap());
-    assert!(started(&watches, 7).is_none(), "now it is kept for another");
+    drop(started(&watches, ALL).unwrap());
+    assert!(
+        started(&watches, ALL - 1).is_none(),
+        "now it is kept for another"
+    );
 }
 
 #[test]
 fn nothing_is_kept_for_a_binding_that_has_ended() {
     let watches = Arc::<Watches>::default();
-    let ended = |id, revision| (id, revision) == (controller(7), 1);
-    let mut open: Vec<_> = (0..8).map(|n| started(&watches, n).unwrap()).collect();
+    let ended = |id, revision| (id, revision) == (controller(ALL - 1), 1);
+    let mut open: Vec<_> = (0..ALL).map(|n| started(&watches, n).unwrap()).collect();
     // While its connection still has the watch, and later without one.
     watches.end(ended);
-    assert!(started(&watches, 8).is_none());
+    assert!(started(&watches, ALL).is_none());
     drop(open.pop());
-    drop(started(&watches, 7).unwrap());
-    assert!(started(&watches, 8).is_none());
+    drop(started(&watches, ALL - 1).unwrap());
+    assert!(started(&watches, ALL).is_none());
     watches.end(ended);
-    assert!(started(&watches, 8).is_some());
+    assert!(started(&watches, ALL).is_some());
 }
 
 #[test]

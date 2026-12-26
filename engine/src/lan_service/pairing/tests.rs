@@ -22,7 +22,7 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 pub(in crate::lan_service) struct Fixture {
     pub(in crate::lan_service) path: PathBuf,
     pub(in crate::lan_service) listener: TcpListener,
-    leaf: CertificateDer<'static>,
+    pub(in crate::lan_service) leaf: CertificateDer<'static>,
     key: Vec<u8>,
 }
 
@@ -55,6 +55,22 @@ impl Fixture {
 
     fn key(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.clone()).into()
+    }
+
+    /// Without a listener.
+    pub(in crate::lan_service) fn state(&self) -> State {
+        let address = self.address();
+        let origin = format!("https://{address}");
+        let (identity, _) =
+            Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
+        open_at(
+            identity,
+            &origin,
+            self.directory(),
+            given(None),
+            &Arc::default(),
+        )
+        .unwrap()
     }
 
     /// Hands over a copy of the bound listener. Binding the port again could
@@ -188,7 +204,7 @@ fn issue(service: &LocalService, acl: AccessList) -> PairingHandoff {
     service.issue_grant(Permission::Control, acl).unwrap()
 }
 
-fn player(service: &LocalService) -> PairingHandoff {
+pub(in crate::lan_service) fn player(service: &LocalService) -> PairingHandoff {
     issue(service, AccessList::for_local_player())
 }
 
@@ -198,7 +214,11 @@ fn narrow(service: &LocalService) -> PairingHandoff {
     issue(service, acl)
 }
 
-fn redeem_request(service: &LocalService, grant: &str, nonce: u8) -> String {
+pub(in crate::lan_service) fn redeem_request(
+    service: &LocalService,
+    grant: &str,
+    nonce: u8,
+) -> String {
     let nonce = URL_SAFE_NO_PAD.encode([nonce; 32]);
     let body = serde_json::json!({"grant": grant, "retryNonce": nonce}).to_string();
     format!(
@@ -232,7 +252,7 @@ fn get(service: &LocalService, path: &str, token: &str) -> u16 {
     status(&exchange(service, &request))
 }
 
-fn upgrade_request(service: &LocalService, token: &str) -> String {
+pub(in crate::lan_service) fn upgrade_request(service: &LocalService, token: &str) -> String {
     format!(
         "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
@@ -253,7 +273,7 @@ fn parts(error: &io::Error) -> &PairingShutdownError {
     error.get_ref().unwrap().downcast_ref().unwrap()
 }
 
-fn secret(grant: &PairingHandoff) -> String {
+pub(in crate::lan_service) fn secret(grant: &PairingHandoff) -> String {
     let envelope: Value = serde_json::from_slice(&grant.envelope).unwrap();
     envelope["grant"].as_str().unwrap().to_owned()
 }
@@ -827,15 +847,6 @@ async fn player_socket_at(
     socket
 }
 
-async fn upgrade_status(service: &LocalService, fixture: &Fixture, token: &str) -> u16 {
-    let mut tls = connect_tls(service.address, fixture).await;
-    let request = upgrade_request(service, token);
-    tls.write_all(request.as_bytes()).await.unwrap();
-    let mut line = [0; 12];
-    tls.read_exact(&mut line).await.unwrap();
-    status(std::str::from_utf8(&line).unwrap())
-}
-
 async fn say(socket: &mut Socket, message: Value) {
     use futures_util::SinkExt as _;
     let message = tokio_tungstenite::tungstenite::Message::Text(message.to_string().into());
@@ -898,7 +909,7 @@ async fn outcome_and_state(socket: &mut Socket, id: u32, state: &str) -> Value {
 }
 
 /// A real player with one file, and the runtime that belongs to it.
-struct RealPlayer {
+pub(in crate::lan_service) struct RealPlayer {
     fixture: crate::local_player::fixture::Fixture,
     runtime: tokio::runtime::Runtime,
     link: PlayerLink,
@@ -921,7 +932,10 @@ impl RealPlayer {
     }
 
     /// As the process with the player does it.
-    fn start(&self, fixture: &Fixture) -> Result<LocalService, PairingStartError> {
+    pub(in crate::lan_service) fn start(
+        &self,
+        fixture: &Fixture,
+    ) -> Result<LocalService, PairingStartError> {
         LocalService::start_with_pairings(
             fixture.listener.try_clone().unwrap(),
             &format!("https://{}", fixture.address()),
@@ -1058,27 +1072,189 @@ fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
 }
 
 #[test]
-fn a_device_can_pair_while_every_app_socket_is_taken() {
+fn every_device_that_can_be_paired_can_be_connected() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
     let service = real.start(&fixture).unwrap();
-    let mut tokens: Vec<_> = (0..=ws::MAX_SOCKETS)
+    let tokens: Vec<_> = (1..crate::lan::MAX_PAIRINGS)
         .map(|_| pair(&service, &player(&service)))
         .collect();
-    let refused = tokens.pop().unwrap();
     let grant = player(&service);
     real.run(async {
         let mut sockets = Vec::new();
         for token in &tokens {
             sockets.push(player_socket(&service, &fixture, token).await);
         }
-        assert_eq!(upgrade_status(&service, &fixture, &refused).await, 429);
+        // The last one pairs while all others are connected.
         let mut tls = connect_tls(service.address, &fixture).await;
         let request = redeem_request(&service, &secret(&grant), 1);
         tls.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         tls.read_to_string(&mut response).await.unwrap();
         assert_eq!(status(&response), 201);
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let token = body["accessToken"].as_str().unwrap();
+        sockets.push(player_socket(&service, &fixture, token).await);
+        assert_eq!(sockets.len(), crate::lan::MAX_PAIRINGS);
+    });
+    service.shutdown().unwrap();
+}
+
+/// A guest who was removed must not keep the places of a paired device, also if he was
+/// connected at that moment.
+#[test]
+fn the_address_of_a_device_is_forgotten_when_it_is_removed() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let is_known = || {
+        let now = tokio::time::Instant::now();
+        service.state.places().is_known(service.address.ip(), now)
+    };
+    for is_connected in [false, true] {
+        let handoff = player(&service);
+        let id = handoff.id;
+        assert!(!is_known());
+        // Over the real listener, as `pair` has no address.
+        let token = real.run(async {
+            let mut tls = connect_tls(service.address, &fixture).await;
+            let request = redeem_request(&service, &secret(&handoff), 1);
+            tls.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tls.read_to_string(&mut response).await.unwrap();
+            assert_eq!(status(&response), 201, "{response}");
+            body(&response)["accessToken"].as_str().unwrap().to_owned()
+        });
+        assert!(is_known());
+        real.run(async {
+            let mut socket = None;
+            if is_connected {
+                socket = Some(player_socket(&service, &fixture, &token).await);
+            }
+            let directory = fixture.directory();
+            let revoked = service.revoke_grant_saved(id, move || Ok(directory));
+            assert!(revoked.unwrap().found);
+            assert!(!is_known());
+            // Its socket ends now, which must not bring the address back.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(socket);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        assert!(!is_known());
+    }
+    service.shutdown().unwrap();
+}
+
+/// The code comes just before the end of the time for a request, and the disk is slow. The
+/// client still gets its answer, and does not have to guess whether the code was used.
+#[test]
+fn a_late_pairing_on_a_slow_disk_gets_its_answer() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let grant = player(&service);
+    let request = redeem_request(&service, &secret(&grant), 1);
+    let (head, body) = request.split_at(request.len() - 8);
+    real.run(async {
+        let mut tls = connect_tls(service.address, &fixture).await;
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let held = service.hang_disk();
+        tls.write_all(body.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+        let mut response = String::new();
+        tls.read_to_string(&mut response).await.unwrap();
+        assert_eq!(status(&response), 201, "{response}");
+    });
+    service.shutdown().unwrap();
+}
+
+/// The same for a browser. Its address is known from then on, so that a flood does not keep
+/// it out.
+#[test]
+fn a_late_browser_on_a_slow_disk_gets_its_answer_and_is_known() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let code = service.issue_browser_code(Permission::Control, false);
+    let code = code.unwrap_or_else(|error| panic!("{error:?}")).code;
+    let nonce = URL_SAFE_NO_PAD.encode([1; 32]);
+    let body = serde_json::json!({"code": *code, "retryNonce": nonce}).to_string();
+    let host = service.local_addr();
+    let request = format!(
+        "POST /v1/browser/pair HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (head, body) = request.split_at(request.len() - 8);
+    let is_known = || {
+        let places = service.state.places();
+        places.is_known(host.ip(), tokio::time::Instant::now())
+    };
+    assert!(!is_known());
+    real.run(async {
+        let mut tls = connect_tls(service.address, &fixture).await;
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let held = service.hang_disk();
+        tls.write_all(body.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+        let mut response = String::new();
+        tls.read_to_string(&mut response).await.unwrap();
+        assert_eq!(status(&response), 200, "{response}");
+    });
+    assert!(is_known());
+    service.shutdown().unwrap();
+}
+
+/// Prints what connections cost in this process, which holds both of their ends. Not
+/// part of the normal run, because other tests in the same process would disturb it:
+///
+/// `cargo test -p cassist-engine --lib -- memory_of_connections --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, to be run alone"]
+fn memory_of_connections() {
+    fn kept() -> usize {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("RssAnon:"));
+        let number = line.unwrap().split_whitespace().nth(1).unwrap();
+        number.parse::<usize>().unwrap() * 1024
+    }
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let tokens: Vec<_> = (0..crate::lan::MAX_PAIRINGS)
+        .map(|_| pair(&service, &player(&service)))
+        .collect();
+    real.run(async {
+        // So that everything that is made only once is there.
+        drop(player_socket(&service, &fixture, &tokens[0]).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = kept();
+        let mut sockets = Vec::new();
+        for token in &tokens {
+            sockets.push(player_socket(&service, &fixture, token).await);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let each = kept().saturating_sub(before) / sockets.len();
+        eprintln!("app socket, both ends: {each} bytes each");
+
+        // Silent ones, all from this computer, so counted as strangers for once.
+        service.state.places().is_here = |_, _| false;
+        let before = kept();
+        let mut silent = Vec::new();
+        for n in 0..64_u8 {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let own = SocketAddr::from(([127, 0, 1, n + 1], 0));
+            socket.bind(own).unwrap();
+            silent.push(socket.connect(service.address).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let each = kept().saturating_sub(before) / silent.len();
+        eprintln!("silent connection, both ends: {each} bytes each");
     });
     service.shutdown().unwrap();
 }

@@ -314,6 +314,19 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.ask('transport', {'input': player, 'action': 'play'}, line=('a', 199_900))['code'], 'newer_command')
         self.assertNotIn('code', self.ask('transport', {'input': player, 'action': 'play'}, line=('b', 10)))
 
+    def test_two_tabs_of_one_browser_do_not_hide_each_other(self):
+        self.apply(play())
+        self.now += 100
+        act = lambda action, *line: self.ask('transport', {'input': 'in-1', 'action': action}, line=line)
+        act('stop', 'a', 10_400)
+        self.now += 0.1
+        act('pause', 'b', 5)
+        self.now += 0.1
+        self.assertEqual(act('play', 'a', 10_300)['code'], 'newer_command')
+        self.assertNotIn('code', act('play', 'a', 10_500))
+        self.assertNotIn('code', act('stop', 'a', 10_450))  # Overtaken, and done all the same.
+        self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
+
     def test_in_one_connection_a_wish_that_waited_is_older_than_it_was_sent(self):
         self.apply(play())
         self.now += 100
@@ -946,6 +959,765 @@ class Rules(unittest.TestCase):
             self.assertEqual(answer.get('code'), code, url)
 
 
+class Lines(Rules):
+    """Section 13. The rules of `Rules` do not run again here."""
+
+    def lines(self):
+        return {one['id']: one for one in self.ask('lines', {})['lines']}
+
+    def add(self, **more):
+        return self.ask('add_line', {'kind': 'vban', 'direction': 'input', 'name': 'Synthetic desk', 'settings': {'sender': '192.0.2.10'}, **more})
+
+    def camera(self, **settings):
+        return self.ask('add_line', {'kind': 'synthetic_camera', 'direction': 'input', 'name': 'Synthetic door', 'settings': {'url': 'rtsp://192.0.2.31/a', **settings}})
+
+    def codes(self, answer):
+        self.assertEqual(answer['code'], 'fields_invalid')
+        return {one.get('key'): one['code'] for one in answer['fields']}
+
+    def test_the_kinds_pass_their_own_check(self):
+        for kind in self.ask('line_kinds', {})['kinds']:
+            fields = {one['key']: one for one in kind['fields']}
+            for field in fields.values():
+                self.assertIn(field['type'], API['words']['field.type'])
+                self.assertFalse(field.get('keepsSecret') and (field['type'] in ('address', 'text', 'long_text') or field['key'] in ('port', 'way')), field)
+            wanted = {key: one['example'] for key, one in fields.items() if one.get('required') and 'default' not in one}
+            found, _ = self.engine.faults(kind, wanted, {}, {}, [])
+            self.assertEqual(found, [], kind['label'])
+
+    def test_every_output_and_line_input_is_a_line(self):
+        self.apply(play())
+        self.assertEqual(set(self.lines()), {'in-studio', *self.state()['outputs']})
+
+    def test_add_and_change(self):
+        at = self.engine.setup_at()
+        one = self.add()
+        self.assertEqual((one['line']['settings'], one['line']['waitingFor'][:23], self.state()['inputs'][one['id']]['state']), ({'sender': '192.0.2.10'}, 'Waiting for sound from ', 'waiting'))
+        self.assertNotEqual(self.engine.setup_at(), at)
+        again = self.add(name='Another name')
+        self.assertEqual((again['code'], again['id']), ('already_there', one['id']))
+        self.assertEqual(self.add(settings={'sender': '192.0.2.10', 'stream': 'Stream1'})['code'], 'already_there')  # The default, written out.
+        old = one['line']['revision']
+        new = self.ask('change_line', {'id': one['id'], 'revision': old, 'settings': {'delay': 100}})['line']
+        self.assertEqual(new['settings'], {'sender': '192.0.2.10', 'delay': 100})
+        stale = self.ask('change_line', {'id': one['id'], 'revision': old, 'settings': {'delay': 200}})
+        self.assertEqual((stale['code'], stale['current']['line']), ('stale', new))
+        self.assertNotIn('delay', self.ask('change_line', {'id': one['id'], 'revision': new['revision'], 'settings': {'delay': None}})['line']['settings'])
+
+    def test_every_wrong_field_at_once_and_nothing_is_changed(self):
+        before = self.ask('state', {}), self.lines()
+        answer = self.add(settings={'delay': 1, 'channels': 65, 'stream': 'x' * 17, 'colour': 'blue'})
+        self.assertEqual(self.codes(answer), {'sender': 'missing', 'delay': 'too_small', 'channels': 'too_large', 'stream': 'too_long', None: 'unknown'})
+        self.assertNotIn('colour', json.dumps(answer))
+        self.assertEqual(self.codes(self.add(settings={'sender': 'kitchen', 'channels': 'many'})), {'sender': 'not_an_address', 'channels': 'wrong_type'})
+        self.assertEqual(self.add(settings={'sender': '192.0.2.10', 'channels': 'as_sender'}, check=True), {'changed': False})
+        self.assertEqual((self.ask('state', {}), self.lines()), before)
+        self.assertEqual(self.ask('add_line', {'kind': 'milan', 'direction': 'output', 'name': 'A'})['code'], 'kind_unavailable')
+        self.assertEqual(self.ask('add_line', {'kind': 'cast_device', 'direction': 'output', 'name': 'A'})['code'], 'kind_unavailable')
+
+    def test_a_field_that_goes_with_a_choice(self):
+        ask = lambda **more: self.ask('add_line', {'kind': 'rtp', 'direction': 'input', 'name': 'A', 'settings': {'url': 'rtsp://192.0.2.30/a', **more}})
+        self.assertEqual(self.codes(ask(way='tcp', port=6000)), {'port': 'not_now'})
+        self.assertEqual(self.codes(ask(way='other')), {'way': 'not_a_choice'})
+        one = ask(port=6000)
+        self.assertNotIn('port', self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'way': 'tcp'}})['line']['settings'])
+
+    def test_a_question_to_the_person(self):
+        body = {'kind': 'rtp', 'direction': 'input', 'name': 'A', 'settings': {'url': 'rtsp://192.0.2.30/a?channel=1'}}
+        first = self.ask('add_line', body)
+        self.assertEqual((self.codes(first), first['fields'][0]['confirm']), ({'url': 'hidden_part'}, 'hidden_part'))
+        self.assertNotIn('channel=1', json.dumps(first))
+        one = self.ask('add_line', {**body, 'confirm': ['hidden_part']})
+        self.assertEqual(one['line']['warnings'], ['hidden_part'])
+        change = {'id': one['id'], 'revision': one['line']['revision']}
+        self.assertEqual(self.codes(self.ask('change_line', {**change, 'settings': {'url': 'rtsp://192.0.2.30/a?channel=2'}})), {'url': 'hidden_part'})  # Each other address asks again.
+        self.assertNotIn('code', self.ask('change_line', {**change, 'settings': {'way': 'tcp'}}))
+        word = 'SYNTHETIC-1'
+        login = self.ask('add_line', {**body, 'settings': {'url': f'rtsp://{"me"}:{word}{chr(64)}192.0.2.30/a'}})
+        self.assertEqual((self.codes(login), 'confirm' in login['fields'][0], word in json.dumps(login)), ({'url': 'no_passwords_yet'}, False, False))
+
+    def test_a_secret_never_comes_back(self):
+        mark = 'SYNTHETIC-SECRET-1'
+        one = self.camera(password=mark)
+        self.assertEqual(one['line']['secrets'], ['password'])
+        change = lambda **more: self.ask('change_line', {'id': one['id'], 'revision': self.lines()[one['id']]['revision'], **more})
+        answers = [one, change(name='Another name'), change(settings={'delay': 90}), change(enabled=False), change(enabled=True)]
+        self.assertEqual(answers[-1]['line']['secrets'], ['password'])  # None of these forgets it.
+        self.assertEqual(answers[2]['line']['settings']['delay'], 90)
+        moved = change(settings={'url': 'rtsp://192.0.2.32/a'})
+        self.assertEqual(self.codes(moved), {'password': 'secret_needed'})
+        answers += [moved, change(settings={'user': 'someone'}), change(settings={'url': 'rtsp://192.0.2.32/a', 'password': mark}), change(settings={'password': None})]
+        self.assertEqual(self.codes(answers[-3]), {'password': 'secret_needed'})
+        self.assertNotIn('secrets', answers[-1]['line'])
+        everything = [*answers, self.ask('lines', {}), self.ask('state', {}), self.ask('log', {}), self.ask('details', {'id': one['id']})]
+        self.assertNotIn(mark, json.dumps(everything))
+
+    def test_a_right_guess_looks_like_a_wrong_one(self):
+        self.engine.offers = {}
+        seen = []
+        for guess in ('SYNTHETIC-SECRET-1', 'SYNTHETIC-SECRET-2'):
+            one = self.camera(password='SYNTHETIC-SECRET-1', url=f'rtsp://192.0.2.3{len(seen)}/a')
+            self.apply({'kind': 'route', 'from': one['id'], 'to': 'out-studio', 'ifBusy': 'mix'})
+            self.engine.pretend(one['id'], sending=True)
+            body = {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'password': guess}}
+            checked, busy, done = self.ask('change_line', {**body, 'check': True}), self.ask('change_line', body), self.ask('change_line', {**body, 'ifBusy': 'replace'})
+            self.assertNotEqual(done['line']['revision'], one['line']['revision'])
+            seen.append((checked['interrupts'] == [one['id']], busy['code'], set(done), done['interrupts'] == [one['id']], self.engine.setup_at() != ''))
+        self.assertEqual(seen, [(True, 'in_use', {'line', 'interrupts'}, True, True)] * 2)
+
+    def test_a_secret_that_is_made_is_said_once(self):
+        one = self.camera(token=None)
+        made = one['made']['token']
+        self.assertGreater(len(made), 20)
+        self.assertNotIn(made, json.dumps([one['line'], self.ask('lines', {}), self.ask('state', {}), self.ask('log', {})]))
+        again = self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'token': None}})
+        self.assertNotEqual(again['made']['token'], made)
+        self.assertNotEqual(again['line']['revision'], one['line']['revision'])
+
+    def test_what_sounds_is_not_ended_by_accident(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-studio'})
+        for id in ('in-studio', 'out-studio'):
+            seen = {'id': id, 'revision': self.lines()[id]['revision']}
+            self.assertEqual(self.ask('change_line', {**seen, 'enabled': False, 'check': True}), {'changed': False, 'interrupts': [id]})
+            self.assertEqual(self.ask('change_line', {**seen, 'enabled': False})['code'], 'in_use')
+            self.assertEqual(self.ask('remove_line', seen)['code'], 'in_use')
+            self.assertNotIn('code', self.ask('change_line', {**seen, 'name': f'Another {id}'}))
+        self.assertEqual(self.state()['inputs']['in-studio']['state'], 'playing')
+
+    def test_switched_off_and_on(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-studio'})
+        change = lambda **more: self.ask('change_line', {'id': 'out-studio', 'revision': self.lines()['out-studio']['revision'], 'ifBusy': 'replace', **more})
+        change(enabled=False)
+        out, route, = self.state()['outputs']['out-studio'], *self.state()['routes'].values()
+        self.assertEqual((out['available'], out['reason'], route['state'], route['reason']), (False, 'switched_off', 'waiting', 'switched_off'))
+        change(enabled=True)
+        self.assertEqual([one['state'] for one in self.state()['routes'].values()], ['playing'])
+        self.assertEqual(change(enabled=True)['changed'], False)
+
+    def test_removed(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-studio'}, {'kind': 'createGroup', 'name': 'G', 'outputs': ['out-studio']})
+        gone = {'id': 'out-studio', 'revision': self.lines()['out-studio']['revision']}
+        self.assertEqual(self.ask('remove_line', {**gone, 'check': True}), {'changed': False, 'interrupts': ['out-studio']})
+        self.assertEqual(self.ask('remove_line', {**gone, 'ifBusy': 'replace'}), {'interrupts': ['out-studio']})
+        state = self.state()
+        self.assertEqual((state['routes'], state['groups'], 'out-studio' in state['outputs']), ({}, {}, False))
+        self.assertEqual(self.ask('remove_line', gone)['code'], 'not_found')
+
+    def test_found_devices_are_offered(self):
+        self.assertNotIn('offersWaiting', self.ask('state', {}))
+        self.engine.offers = json.loads(json.dumps(fake.lines.OFFERS))
+        self.assertTrue(self.ask('state', {})['offersWaiting'])
+        before = set(self.state()['outputs'])
+        one = self.ask('add_line', {'offer': 'of-1'})
+        self.assertEqual((one['line']['name'], set(self.state()['outputs']) - before), ('Synthetic hall', {one['id']}))
+        self.assertEqual((self.ask('add_line', {'offer': 'of-1'})['code'], self.ask('add_line', {'offer': 'of-9'})['code']), ('already_there', 'not_found'))
+        twin = self.ask('add_line', {'offer': 'of-3'})
+        self.assertEqual((twin['code'], twin['id']), ('already_there', one['id']))
+        self.assertEqual(self.ask('add_line', {'offer': 'of-2', 'startOn': 'out-kitchen'})['code'], 'invalid_request')
+        self.assertEqual(self.ask('leave_offer', {'offer': 'of-2', 'left': True}), {})
+        self.assertEqual(self.ask('leave_offer', {'offer': 'of-2', 'left': True}), {'changed': False})
+        self.assertEqual(self.ask('leave_offer', {'offer': 'of-4', 'left': True})['code'], 'unsupported')
+        self.assertTrue(self.ask('state', {})['offersWaiting'])
+        self.ask('add_line', {'offer': 'of-4'})
+        self.assertNotIn('offersWaiting', self.ask('state', {}))  # The twin of the first one does not count.
+        self.ask('remove_line', {'id': one['id'], 'revision': self.lines()[one['id']]['revision']})
+        self.assertTrue(self.ask('state', {})['offersWaiting'])
+
+    def test_a_device_that_was_found_twice_is_set_up_once(self):
+        for first, second in (('of-1', 'of-3'), ('of-3', 'of-1')):
+            self.setUp()
+            self.engine.offers = json.loads(json.dumps(fake.lines.OFFERS))
+            id = self.ask('add_line', {'offer': first})['id']
+            again = self.ask('add_line', {'offer': second})
+            self.assertEqual((again['code'], again['id']), ('already_there', id))
+
+    def test_searching_finds_one_more_and_is_news(self):
+        self.assertNotIn('looking', self.ask('offers', {}))
+        self.assertTrue(self.ask('offers', {'look': True})['looking'])
+        at = self.ask('state', {})['at']
+        self.now += 3
+        news = self.ask('changes', {'at': at, 'timeoutMs': 0})
+        self.assertEqual((news['offersWaiting'], 'setupAt' in news), (True, True))
+        self.now += 30
+        self.assertNotIn('looking', self.ask('offers', {}))
+
+    def test_settings_that_cannot_be_kept(self):
+        self.engine.kept = 'not_reachable'
+        self.assertEqual(self.ask('state', {})['settingsKept'], 'not_reachable')
+        self.assertEqual([self.add()['code'], self.ask('add_folder', {'path': '/srv/music'})['code'], self.ask('remove_line', {'id': 'in-studio', 'revision': self.lines()['in-studio']['revision']})['code']], ['settings_not_kept'] * 3)
+        self.assertEqual(self.add(check=True)['code'], 'settings_not_kept')
+        self.assertNotIn('code', self.apply(play()))  # Music goes on.
+        self.engine.kept = None
+        one = self.camera(password='SYNTHETIC-SECRET-1')
+        self.engine.secrets_work = False
+        for guess in ('SYNTHETIC-SECRET-1', 'SYNTHETIC-SECRET-2'):
+            for check in (True, False):
+                self.assertEqual(self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'password': guess}, 'check': check})['code'], 'secret_not_kept')
+        self.assertNotIn('code', self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'password': None}}))
+
+    def test_music_folders(self):
+        look = lambda path, **more: self.ask('look_in_folder', {'path': path, **more})
+        self.assertEqual([look(path)['code'] for path in ('/', '/etc', '/srvs', '/srv/../etc', '/srv/', '/srv//music', '/srv/none', '/srv/closed', '/media/drive')],
+                         ['place_not_allowed'] * 6 + ['folder_missing', 'not_readable', 'not_reachable'])
+        page, names = look('/srv/many'), []
+        while True:
+            names += [one['name'] for one in page['folders']]
+            if 'nextCursor' not in page:
+                break
+            page = look('/srv/many', cursor=page['nextCursor'])
+        self.assertEqual((len(names), len(set(names)), page['music']), (450, 450, 'not_sure'))
+        self.assertEqual([one['name'] for one in look('/srv', find='MUS')['folders']], ['music'])
+        one = self.ask('add_folder', {'path': '/srv/music'})
+        self.assertEqual([self.ask('add_folder', {'path': path}).get('id') for path in ('/srv/music', '/srv/music/Early tide', '/srv')], [one['id']] * 3)
+        self.assertNotIn('code', self.ask('add_folder', {'path': '/srv/books', 'books': True}))
+        self.assertEqual([(one['name'], one.get('added', False)) for one in look('/srv')['folders']], [('books', True), ('closed', False), ('many', False), ('music', True)])
+        self.assertEqual(self.ask('change_folder', {'id': one['id'], 'books': False}), {'changed': False})
+        self.assertEqual(self.ask('change_folder', {'id': one['id'], 'name': 'Songs'}), {})
+        self.assertEqual([(one['name'], one.get('books', False)) for one in self.ask('folders', {})['folders']], [('Songs', False), ('books', True)])
+        self.assertEqual(self.ask('remove_folder', {'id': one['id']}), {})
+        self.assertEqual(self.ask('remove_folder', {'id': one['id']})['code'], 'not_found')
+
+    def test_with_control_only_one_kind_of_notice(self):
+        self.engine.notes = [{'id': 'n-1', 'kind': 'update_went_back', 'time': 1, 'cause': 'crashed'}, {'id': 'n-2', 'kind': 'setup_code_made', 'time': 1}, {'id': 'n-3', 'kind': 'synthetic_kind', 'time': 1}]
+        self.assertEqual(len(self.ask('notices', {})['notices']), 3)
+        self.engine.right = 'control'
+        self.assertEqual([one['id'] for one in self.ask('notices', {})['notices']], ['n-1'])
+        wrong = [self.ask('confirm_notice', {'id': id}) for id in ('n-2', 'n-3', 'n-9')]
+        self.assertEqual([{**one, 'id': None} for one in wrong], [{**wrong[2], 'id': None}] * 3)
+        self.assertEqual((self.ask('confirm_notice', {'id': 'n-1'}), self.ask('confirm_notice', {'id': 'n-1'})), ({}, {'changed': False}))
+        self.assertEqual((self.ask('notices', {})['notices'], len(self.ask('notices', {}, 'client-2')['notices'])), ([], 1))
+        self.engine.right = 'view'
+        self.assertEqual((self.ask('notices', {})['code'], self.ask('confirm_notice', {'id': 'n-1'})['code'], self.ask('lines', {})['code']), ('forbidden',) * 3)
+
+    def test_only_setup_sees_the_lines(self):
+        self.engine.right = 'control'
+        for operation in lines_of_setup():
+            self.assertEqual(self.ask(operation, {})['code'], 'forbidden', operation)
+
+    def begins(self, **more):
+        id = self.add(startOn='out-kitchen', **more)['id']
+        self.engine.pretend(id, sending=True)
+        return id
+
+    def again(self, id, away=1):
+        self.engine.pretend(id, sending=False)
+        self.now += away
+        self.engine.pretend(id, sending=True)
+        return self.heard('out-kitchen')
+
+    def paused(self, id):
+        return self.state()['inputs'][id]['pausedByStop']
+
+    def test_a_line_that_begins_by_itself(self):
+        id = self.begins()
+        self.assertEqual(self.heard('out-kitchen'), [id])
+        other = self.begins(name='Another', settings={'sender': '192.0.2.77'})
+        self.assertEqual((self.heard('out-kitchen'), self.paused(other)), ([id], None))  # It never interrupts.
+
+    def test_stop_keeps_a_line_silent(self):
+        id = self.begins()
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual((self.heard('out-kitchen'), self.paused(id)), ([], ['out-kitchen']))
+        self.assertEqual(self.again(id), [])
+        self.apply(play())
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.apply({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': []})
+        self.assertEqual((self.again(id, 599), self.paused(id)), ([], ['out-kitchen']))  # What played meanwhile does not end it.
+        self.assertEqual((self.again(id, 400), self.again(id, 400)), ([], []))  # Without a break.
+        self.assertEqual((self.again(id, 600), self.paused(id)), ([id], None))
+
+    def test_who_ends_that(self):
+        for way in ({'kind': 'route', 'from': '@', 'to': 'out-kitchen'}, {'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['@']}, {'startOn': 'out-kitchen'}, {'enabled': True}):
+            self.setUp()
+            id = self.begins()
+            self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+            self.apply({'kind': 'route', 'from': id, 'to': 'out-garden'})
+            self.assertEqual(self.paused(id), ['out-kitchen'], 'another room')
+            if 'kind' in way:
+                self.apply(json.loads(json.dumps(way).replace('"@"', f'"{id}"')))
+            else:
+                self.ask('change_line', {'id': id, 'revision': self.lines()[id]['revision'], **way})
+            self.assertIsNone(self.paused(id), way)
+
+    def test_a_line_that_is_heard_through_a_bus(self):
+        id = self.begins()
+        mix, = (one['id'] for one in self.apply({'kind': 'createBus', 'name': 'Mix'})['results'])
+        self.apply({'kind': 'unroute', 'from': id, 'to': 'out-kitchen'})
+        self.assertIsNone(self.paused(id))
+        self.apply({'kind': 'route', 'from': id, 'to': mix}, {'kind': 'route', 'from': mix, 'to': 'out-kitchen'})
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual((self.paused(id), self.again(id)), (['out-kitchen'], []))
+        self.apply({'kind': 'route', 'from': mix, 'to': 'out-kitchen'})  # The line still goes into it.
+        self.assertIsNone(self.paused(id))
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
+        self.assertEqual(self.paused(id), ['out-kitchen'], 'another line')
+        self.apply({'kind': 'unroute', 'from': id, 'to': mix}, {'kind': 'route', 'from': mix, 'to': 'out-kitchen', 'ifBusy': 'mix'})
+        self.assertEqual(self.paused(id), ['out-kitchen'], 'a bus without the line')
+        self.apply({'kind': 'route', 'from': id, 'to': mix})  # Into the bus, and so into the room.
+        self.assertIsNone(self.paused(id))
+
+    def test_stop_on_a_group_reaches_every_room(self):
+        self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})
+        group, = self.state()['groups']
+        id = self.add(startOn=group)['id']
+        self.engine.pretend(id, sending=True)
+        self.assertEqual((self.heard('out-kitchen'), self.heard('out-garden')), ([id], [id]))
+        self.apply({'kind': 'unroute', 'from': id, 'to': 'out-garden'})
+        self.ask('transport', {'output': group, 'action': 'stop'})
+        self.assertEqual(self.paused(id), ['out-garden', 'out-kitchen'])
+        self.ask('remove_line', {'id': 'out-garden', 'revision': self.lines()['out-garden']['revision']})
+        self.assertEqual(self.paused(id), ['out-kitchen'])
+
+    def test_a_line_that_is_being_faded_out(self):
+        self.engine.real_fades = True
+        id = self.begins()
+        player = self.apply(play('out-garden'))['results'][0]['id']
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': id, 'in': player, 'ms': 10_000})
+        self.now += 2
+        self.assertEqual(sorted(self.heard('out-kitchen')), sorted([id, player]))
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual((self.paused(id), id in self.again(id)), (['out-kitchen'], False))
+
+    def test_a_restart_is_no_break_of_a_moment(self):
+        id = self.begins()
+        self.engine.pretend(id, sending=False)
+        self.now += 300
+        self.engine.restart()
+        self.now += 5
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertIsNone(self.paused(id))
+
+    def test_what_holds_a_line_up(self):
+        self.apply(play())
+        for action, begins in (('pause', False), ('stop', True)):
+            self.ask('transport', {'input': 'in-1', 'action': action})
+            id = self.begins(name=action, settings={'sender': '192.0.2.10' if begins else '192.0.2.11'})
+            self.assertEqual(id in self.heard('out-kitchen'), begins, action)
+
+    def test_switched_off_counts_as_away(self):
+        id = self.begins()
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        change = lambda **more: self.ask('change_line', {'id': id, 'revision': self.lines()[id]['revision'], **more})
+        self.assertNotIn('changed', change(enabled=True))  # It was on already, but this ends the pause.
+        self.assertEqual(change(enabled=True)['changed'], False)
+        self.assertEqual(self.again(id), [id])
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        change(enabled=False)
+        self.now += 599
+        self.assertEqual(self.paused(id), ['out-kitchen'])
+        self.now += 1
+        self.assertIsNone(self.paused(id))
+
+    def test_a_chapter_names_its_book(self):
+        self.apply(play(source='novel'))
+        track = self.state()['inputs']['in-1']['player']['track']
+        self.assertEqual((track['title'], track['partOf']), ('Chapter 1', 'Synthetic novel'))
+        self.apply(play(ifBusy='replace'))
+        self.assertIsNone(self.state()['inputs']['in-1']['player']['track']['partOf'])
+
+    def test_a_restart_does_not_end_it_and_a_silent_line_is_not_touched(self):
+        id = self.begins()
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.engine.pretend(id, sending=False)
+        self.now += 500
+        self.engine.restart()
+        self.now += 500
+        self.assertEqual(self.paused(id), ['out-kitchen'])
+        self.now += 100
+        self.assertIsNone(self.paused(id))
+        self.engine.pretend(id, sending=True)
+        self.engine.pretend(id, sending=False)
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual(self.paused(id), ['out-kitchen'])  # It broke off a moment ago.
+        self.assertEqual(self.again(id, 600), [id])
+        self.engine.pretend(id, sending=False)
+        self.now += 30
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})  # The doorbell was silent then.
+        self.assertIsNone(self.paused(id))
+        self.assertEqual(self.again(id), [id])
+
+    def test_what_is_still_heard(self):
+        self.engine.pretend('out-kitchen', stillHeard={'ms': 4000})
+        self.assertEqual(self.state()['outputs']['out-kitchen']['stillHeard'], {'ms': 4000})
+        self.engine.pretend('out-kitchen', stillHeard={})
+        self.assertEqual(self.state()['outputs']['out-kitchen']['stillHeard'], {'ms': None})
+        self.engine.pretend('out-kitchen', stillHeard=None)
+        self.assertIsNone(self.state()['outputs']['out-kitchen']['stillHeard'])
+        with self.assertRaises(TypeError):
+            self.engine.pretend('out-kitchen', stillHeard='soon')
+
+    def test_a_start_that_waits_for_a_room(self):
+        self.apply(play())
+        begin = lambda: self.engine.pretend('in-1', starting=['out-kitchen'])
+        begin()
+        one = self.state()['inputs']['in-1']
+        self.assertEqual((one['state'], one['waitsFor'], one['startsInMs'], self.engine.data['outputs']['out-kitchen']['connection']), ('starting', ['out-kitchen'], None, 'idle'))
+        self.assertEqual([one['state'] for one in self.state()['routes'].values()], ['waiting'])
+        self.now += 60
+        self.assertEqual(self.state()['inputs']['in-1']['player']['track']['positionMs'], 0)
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'start_now'}), {})
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'start_now'}), {'changed': False})
+        self.assertEqual((self.state()['inputs']['in-1']['state'], self.state()['inputs']['in-1']['waitsFor']), ('playing', None))
+        for action, state in (('pause', 'paused'), ('stop', 'stopped')):
+            self.ask('transport', {'input': 'in-1', 'action': 'play'})
+            begin()
+            self.ask('transport', {'output': 'out-kitchen', 'action': action})
+            one = self.state()['inputs']['in-1']
+            self.assertEqual((one['state'], one['waitsFor']), (state, None))
+
+    def test_a_volume_that_was_not_known(self):
+        self.engine.pretend('out-kitchen', volume=35, volumeUnread=True, exactSync='cannot')
+        out = self.state()['outputs']['out-kitchen']
+        self.assertEqual((out['volume'], out['volumeUnread'], out['exactSync']), (35, True, 'cannot'))
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {})
+        self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
+        self.engine.pretend('out-kitchen', volumeUnread=True)
+        self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})
+        group, = self.state()['groups']
+        self.ask('output', {'id': group, 'percent': 60})
+        self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
+
+
+for name in [name for name in dir(Rules) if name.startswith('test_') and name not in vars(Lines)]:
+    setattr(Lines, name, None)
+
+
+def lines_of_setup():
+    return [name for name in fake.lines.LOOKED if API['operations'][name]['right'] == 'setup']
+
+
+class Lists(Rules):
+    """The list of a player, search, sleep. The rules of `Rules` do not run again here."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine.right = 'control'
+        self.apply(play())  # Three songs.
+
+    def list(self):
+        return self.ask('queue', {'input': 'in-1'})
+
+    def titles(self):
+        return [one['title'] for one in self.list()['items']]
+
+    def one(self):
+        return self.state()['inputs']['in-1']
+
+    def add(self, source, at='end', **more):
+        return self.apply({'kind': 'enqueue', **({} if 'output' in more else {'input': 'in-1'}), 'source': {'id': source}, 'at': at, **more})
+
+    def do(self, action, **more):
+        return self.ask('transport', {'input': 'in-1', 'action': action, **more})
+
+    def test_where_something_is_added(self):
+        now = self.one()['player']['track']
+        self.add('n1')
+        self.add('n2', 'next')
+        self.assertEqual(self.titles(), ['1 Morning light', '2 Slow lights', '2 Harbor notes', '3 Quiet orbit', '1 First signal'])
+        self.assertEqual(self.one()['player']['track'], now)  # What plays does not notice.
+        self.now += 30
+        self.add('novel', 'now')
+        self.assertEqual((self.titles()[:2], self.one()['player']['track']['title']), (['Synthetic novel', '2 Slow lights'], 'Chapter 1'))
+        self.add('night')
+        self.assertEqual(len(self.titles()), 7)
+
+    def test_the_place_is_said_by_neighbour(self):
+        first, second, third = (one['item'] for one in self.list()['items'])
+        move = lambda item, after: self.apply({'kind': 'moveQueued', 'input': 'in-1', 'item': item, 'after': after})
+        move(third, None)
+        self.assertEqual([one['item'] for one in self.list()['items']], [first, third, second])
+        revision = self.list()['revision']
+        self.assertEqual(move(third, first)['changed'], False)
+        self.assertEqual(self.list()['revision'], revision)
+        self.assertEqual((move(first, third)['code'], move(third, 'i99')['code'], move('i99', None)['code']), ('already_begun', 'not_found', 'not_found'))
+        out = lambda *items: self.apply({'kind': 'dequeue', 'input': 'in-1', 'items': list(items)})
+        self.assertNotIn('code', out(third))
+        self.assertEqual((out(third)['changed'], out(second, first)['code'], len(self.titles())), (False, 'already_begun', 2))
+
+    def test_two_people_at_once(self):
+        seen = self.list()['revision']
+        self.assertNotIn('code', self.add('n1'))
+        clear = {'kind': 'dequeue', 'input': 'in-1', 'all': True}
+        refused = self.apply({**clear, 'revision': seen}, client='client-2')
+        self.assertEqual((refused['code'], refused['current']['revision']), ('stale', self.list()['revision']))
+        self.apply({**clear, 'revision': self.list()['revision']}, client='client-2')
+        self.assertEqual((self.titles(), self.one()['state']), (['1 Morning light'], 'playing'))
+
+    def test_what_is_prepared_stays(self):
+        second, third = (one['item'] for one in self.list()['items'][1:])
+        self.now += 175
+        self.assertEqual([one.get('begun', False) for one in self.list()['items']], [True, True, False])
+        self.assertEqual(self.apply({'kind': 'dequeue', 'input': 'in-1', 'items': [second]})['code'], 'already_begun')
+        self.add('n1', 'next')
+        self.assertEqual(self.titles(), ['1 Morning light', '2 Harbor notes', '1 First signal', '3 Quiet orbit'])
+        self.apply({'kind': 'moveQueued', 'input': 'in-1', 'item': third, 'after': self.list()['items'][0]['item']})
+        self.assertEqual(self.titles(), ['1 Morning light', '2 Harbor notes', '3 Quiet orbit', '1 First signal'])  # As near as it still can.
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']})
+        self.assertEqual(len(self.titles()), 2)
+
+    def test_play_this_one_now(self):
+        items = [one['item'] for one in self.list()['items']]
+        self.assertEqual(self.do('next', item=items[0]), {'changed': False})
+        self.assertEqual(self.do('next', item=items[2]), {})
+        self.assertEqual((self.one()['player']['track']['title'], self.do('next', item=items[1])['code']), ('3 Quiet orbit', 'not_found'))
+        self.do('pause')
+        self.do('next', item=items[2])
+        self.assertEqual(self.one()['state'], 'playing')
+
+    def test_the_next_title_is_no_change_of_the_list(self):
+        before = self.one()['player']['queue']
+        self.now += 181
+        after = self.one()['player']['queue']
+        self.assertEqual((before['revision'], before['position'] + 1), (after['revision'], after['position']))
+        self.assertEqual(after['item'], self.list()['items'][0]['item'])
+        self.do('shuffle', on=True)
+        self.assertNotEqual(self.one()['player']['queue']['revision'], after['revision'])
+        self.assertEqual(self.list()['items'][0]['item'], after['item'])
+        self.do('shuffle', on=False)
+        self.assertEqual(self.titles(), ['2 Harbor notes', '3 Quiet orbit'])
+
+    def test_a_list_that_grows_again_has_a_new_revision(self):
+        self.now += 1
+        seen = [self.list()['revision']]
+        for action, count in (('next', 2), ('previous', 3), ('next', 2), ('next', 1)):
+            self.do(action)
+            seen.append(self.list()['revision'])
+            self.assertEqual(len(self.titles()), count)
+        self.assertEqual((seen[0] == seen[1], seen[1] == seen[2], seen[2] == seen[3] == seen[4]), (True, False, True))
+        self.do('repeat', mode='all')
+        self.do('next')
+        self.assertEqual((len(self.titles()), self.list()['revision'] in seen), (3, False))
+        self.do('repeat', mode='off')
+        last = self.list()['revision']
+        for _ in range(3):
+            self.do('next')
+        self.assertEqual((self.titles(), self.list()['revision'] == last, self.one()['player']['queue']['revision'] == last), ([], False, False))
+        self.do('play')
+        self.assertEqual(len(self.titles()), 3)
+
+    def test_shuffle_leaves_what_is_prepared(self):
+        for _ in range(5):
+            self.add('tide')
+        self.do('next')
+        self.now += 175
+        first, second = self.list()['items'][:2]
+        self.assertTrue(second['begun'])
+        self.do('shuffle', on=True)
+        self.assertEqual(self.list()['items'][:2], [first, second])
+        self.assertEqual([one.get('begun', False) for one in self.list()['items'][2:]], [False] * 16)  # Also what was played before.
+        self.do('shuffle', on=False)
+        self.assertEqual((self.list()['items'][:2], len(self.titles())), ([first, second], 17))
+
+    def test_a_title_begins_between_two_pages(self):
+        for _ in range(30):
+            self.add('tide')
+        all_ = [one['item'] for one in self.list()['items']]
+        first = self.list()
+        self.now += 181
+        self.one()
+        second = self.ask('queue', {'input': 'in-1', 'cursor': first['nextCursor']})
+        self.assertEqual(len(all_ + [one['item'] for one in second['items']]), 93)
+        self.assertEqual(len(set(all_ + [one['item'] for one in second['items']])), 93)
+
+    def test_next_in_a_stopped_player_is_the_very_first(self):
+        self.do('next')
+        self.do('stop')
+        self.add('n1', 'next')
+        self.assertEqual(self.titles(), ['1 First signal', '2 Harbor notes', '3 Quiet orbit'])
+        self.do('play')
+        self.assertEqual(self.one()['player']['track']['title'], '1 First signal')
+
+    def test_what_was_played_does_not_fill_the_list(self):
+        for _ in range(340):
+            self.add('tide')
+        for _ in range(5):
+            self.do('next')
+        self.assertNotIn('code', self.add('night'))
+        self.assertNotIn('code', self.add('tide'))
+        self.assertEqual(self.one()['player']['queue']['length'], 1024)
+        self.assertEqual(self.one()['player']['track']['title'], '3 Quiet orbit')
+
+    def test_a_late_timer_does_not_beat_somebody_who_is_awake(self):
+        late = {'requestId': 'r1', 'engineInstance': self.engine.instance, 'ageMs': 5000}
+        self.now += 60
+        for action in ('pause', 'resume'):
+            self.ask('transport', {'input': 'in-1', 'action': action}, client='client-2')
+        self.assertEqual(self.do('sleep', afterMs=60_000, **late)['code'], 'newer_command')
+        self.now += 60
+        self.assertNotIn('code', self.do('sleep', afterMs=60_000, **{**late, 'requestId': 'r2', 'ageMs': 8000}))
+        self.assertEqual(self.one()['player']['sleep'], {'leftMs': 52_000})
+
+    def test_stop_keeps_the_list_and_a_restart_does_not(self):
+        self.do('next')
+        self.do('stop')
+        self.assertEqual(self.titles(), ['2 Harbor notes', '3 Quiet orbit'])
+        self.add('n1')
+        self.assertEqual(self.one()['state'], 'stopped')  # Nobody wanted to hear it now.
+        self.do('play')
+        self.assertEqual(self.one()['player']['track']['title'], '2 Harbor notes')
+        self.do('stop')
+        self.add('n2', 'now')
+        self.assertEqual(self.titles(), ['2 Slow lights', '2 Harbor notes', '3 Quiet orbit', '1 First signal'])
+        self.engine.restart()
+        self.assertEqual((self.one()['player']['queue'], self.titles()), (None, []))
+
+    def test_a_stopped_list_that_somebody_empties(self):
+        self.do('next')
+        self.do('stop')
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']})
+        self.assertEqual(self.titles(), [])
+        self.add('n1')
+        self.assertEqual((self.one()['state'], self.titles()), ('playing', ['1 First signal']))
+
+    def test_a_list_that_has_run_out(self):
+        for _ in range(3):
+            self.now += 181
+            self.one()
+        self.assertEqual((self.one()['state'], self.titles()), ('stopped', []))
+        self.add('n1')
+        self.assertEqual((self.one()['state'], self.titles()), ('playing', ['1 First signal']))
+        self.do('next')
+        self.do('play')
+        self.assertEqual(self.one()['player']['track']['title'], '1 Morning light')
+
+    def test_a_book_is_one_item(self):
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']})
+        self.add('novel')
+        self.add('n1')
+        self.do('repeat', mode='one')
+        self.do('next')
+        self.assertEqual((self.one()['player']['queue']['length'], len(self.titles())), (3, 2))
+        for chapter in ('Chapter 2', 'Chapter 3'):
+            self.now += 1201
+            self.assertEqual(self.one()['player']['track']['title'], chapter)
+        self.now += 1201
+        self.assertEqual(self.one()['player']['track']['title'], '1 First signal')  # The book does not repeat.
+        self.do('previous')
+        self.assertEqual(self.one()['player']['track']['title'], 'Chapter 1')
+
+    def test_adding_to_a_room(self):
+        self.add('n1', output='out-kitchen')
+        self.assertEqual(self.titles()[-1], '1 First signal')
+        other = self.add('night', output='out-garden')['results'][0]['id']
+        self.assertEqual((self.state()['inputs'][other]['state'], self.heard('out-garden')), ('playing', [other]))
+        self.engine.right = 'setup'
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'mix'})
+        self.assertEqual(self.add('n1', output='out-kitchen')['code'], 'output_busy')
+        self.assertNotIn('code', self.add('n1', output='out-kitchen', ifBusy='mix'))
+        self.assertEqual(self.heard('out-kitchen'), ['in-1', 'in-studio'])
+        self.assertNotIn('code', self.add('n1', output='out-kitchen', ifBusy='replace'))
+        self.assertEqual(self.heard('out-kitchen'), ['in-1'])
+
+    def test_a_full_list(self):
+        for _ in range(340):
+            self.add('tide')
+        self.assertEqual((self.add('tide')['code'], self.add('night')['code']), ('queue_full', 'queue_full'))  # 1,023 are there.
+        self.assertNotIn('code', self.add('t1'))
+        page, count = self.list(), 0
+        while True:
+            count += len(page['items'])
+            if 'nextCursor' not in page:
+                break
+            last, page = page['nextCursor'], self.ask('queue', {'input': 'in-1', 'cursor': page['nextCursor']})
+        self.assertEqual(count, 1024)
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': page['revision']})
+        self.assertEqual(self.ask('queue', {'input': 'in-1', 'cursor': last})['code'], 'cursor_expired')
+
+    def test_a_late_wish_does_not_come_back_after_the_list_was_emptied(self):
+        old = lambda id: {'requestId': id, 'engineInstance': self.engine.instance, 'ageMs': 5000}
+        change = {'kind': 'enqueue', 'input': 'in-1', 'source': {'id': 'n1'}, 'at': 'end'}
+        self.assertNotIn('code', self.apply({**change, 'source': {'id': 'n2'}}, client='client-2'))
+        self.assertNotIn('code', self.apply(change, **old('a')))  # Somebody else has added something: that is no reason.
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']}, client='client-2')
+        self.assertEqual(self.apply(change, **old('b'))['code'], 'newer_command')
+
+    def test_the_sleep_timer(self):
+        self.assertIn('sleep', self.one()['can'])
+        self.do('repeat', mode='all')
+        volume = self.state()['outputs']['out-kitchen']['volume']
+        self.do('sleep', afterMs=60_000)
+        self.now += 20
+        self.assertEqual(self.one()['player']['sleep'], {'leftMs': 40_000})
+        self.do('sleep', afterMs=None)
+        self.now += 60
+        self.assertEqual((self.one()['state'], self.one()['player']['sleep']), ('playing', None))
+        self.do('sleep', afterMs=60_000)
+        self.now += 61
+        self.assertEqual((self.one()['state'], self.one()['player']['sleep'], self.state()['outputs']['out-kitchen']['volume']), ('stopped', None, volume))
+        self.assertEqual(self.do('sleep', afterMs=60_000)['code'], 'not_active')
+        for action, more in (('stop', {}), ('pause', {}), ('next', {}), ('previous', {}), ('play', {'source': {'id': 'tide'}})):
+            self.do('play')
+            self.do('sleep', afterMs=60_000)
+            self.do(action, **more)
+            self.assertIsNone(self.one()['player']['sleep'], action)
+        self.engine.sleeps = False
+        self.assertEqual(self.do('sleep', afterMs=60_000)['code'], 'unsupported')
+
+    def test_a_book_keeps_the_place_where_sleep_began(self):
+        self.do('play', source={'id': 'novel'})
+        self.do('sleep', afterMs=600_000)
+        self.now += 900
+        self.assertEqual(self.one()['state'], 'stopped')
+        self.assertEqual(self.engine.places['novel'][:2], (1, 600_000))
+
+    def search(self, text, **more):
+        return {one['source']: one for one in self.ask('search', {'text': text, **more})['sources']}
+
+    def test_the_order_of_a_search(self):
+        titles = lambda text: [(one['title'], one['match']) for one in self.search(text)['src-folders']['items']]
+        self.assertEqual(titles('  EARLY  tídé '), [('Early tide', 'exact')])
+        self.assertEqual(titles('ea'), [('Early tide', 'begins')])
+        self.assertEqual(titles('li'), [('1 Morning light', 'word'), ('2 Slow lights', 'word')])
+        self.assertEqual(titles('igh'), [('1 Morning light', 'contains'), ('2 Slow lights', 'contains'), ('Night signals', 'contains')])
+        self.assertEqual([(one['title'], one['match'], one['in']) for one in self.search('harbor')['src-server']['items']], [('Synthetic guide', 'related', 'Synthetic Ben Harbor')])
+        self.assertNotIn('Early', json.dumps(self.ask('log', {})))
+
+    def test_more_than_one_page(self):
+        self.engine.search_many = True
+        found, names = self.search('synthetic song'), []
+        self.assertEqual((found['src-server'].get('truncated'), found['src-server']['items']), (None, []))
+        page = found['src-folders']
+        while True:
+            names += [one['id'] for one in page['items']]
+            if 'nextCursor' not in page:
+                break
+            page = self.search('synthetic song', source='src-folders', cursor=page['nextCursor'])['src-folders']
+        self.assertEqual((len(names), len(set(names))), (45, 45))
+        server = self.search('synthetic')['src-server']
+        self.assertEqual((len(server['items']), server['truncated'], 'nextCursor' in server), (20, True, False))
+        self.assertNotIn('code', self.add(names[7]))
+
+    def test_a_slow_server_holds_up_nothing_and_typing_on_ends_the_old_one(self):
+        self.engine.search_slow = 1.5
+        begun = time.monotonic()
+        first = self.search('synthetic')
+        self.assertEqual((first['src-folders']['state'], first['src-server']['state']), ('done', 'searching'))
+        self.assertEqual(self.search('synthetic', source='src-server')['src-server']['state'], 'done')
+        self.assertLess(time.monotonic() - begun, 1.9)  # The first search went on; it was not begun anew.
+        got = []
+        waits = threading.Thread(target=lambda: got.append(self.search('orbit')))
+        waits.start()
+        time.sleep(0.2)
+        self.search('orbit', source='src-folders')  # The same text: it ends nothing.
+        waits.join(3)
+        self.assertEqual([one['src-server']['state'] for one in got], ['searching'])
+        self.assertEqual(self.ask('search', {'text': '  '})['code'], 'invalid_request')
+        self.engine.search_slow, got = 30, []
+        old = threading.Thread(target=lambda: got.append(self.ask('search', {'text': 'early'})))
+        old.start()
+        time.sleep(0.2)
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 10}))
+        self.engine.search_slow = 0
+        self.search('early t')
+        old.join(0.5)
+        self.assertEqual([one.get('code') for one in got], ['cancelled'])
+
+
+for name in [name for name in dir(Rules) if name.startswith('test_') and name not in vars(Lists)]:
+    setattr(Lists, name, None)
+
+
 class Client:
     def __init__(self, port, headers=(), path='/v1/app'):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=5)
@@ -1047,6 +1819,46 @@ class Wire(unittest.TestCase):
         self.assertLess(len(json.dumps(event)), 150)
         view.take(event)
         self.assertEqual(view.lists, self.truth())
+
+    def test_what_everybody_is_told_of_the_setup(self):
+        self.begin()
+        self.assertEqual(self.http('POST', '/fake/found', {'works': True})[0].status, 200)
+        client = self.connect()
+        client.request('watch', {})
+        first = client.read()['body']
+        self.assertEqual((first['offersWaiting'], 'settingsKept' in first), (True, False))
+        client.acknowledge(first)
+        self.http('POST', '/fake/settings', {'kept': 'not_reachable'})
+        event = client.until(lambda one: one['type'] == 'watchEvent')
+        self.assertEqual((event['offersWaiting'], event['settingsKept'], 'setupAt' in event), (True, 'not_reachable', True))
+        client.acknowledge(event)
+        self.http('POST', '/fake/found', {'works': True, 'moved': True})
+        found = {one['offer']: one['settings'] for one in self.http('POST', '/v1/router/offers', {})[1]['offers']}
+        self.assertEqual(('of-4' in found, found['of-6']), (False, {'address': '239.0.0.99'}))  # Another address is another offer.
+        self.http('POST', '/fake/found', {'works': False})
+        self.http('POST', '/fake/settings', {'kept': None})
+        event = client.until(lambda one: one['type'] == 'watchEvent' and 'settingsKept' not in one)
+        self.assertNotIn('offersWaiting', event)
+        self.assertEqual(self.http('POST', '/fake/notice', {'kind': 'No word'})[0].status, 400)
+        self.http('POST', '/fake/notice', {'kind': 'update_went_back', 'cause': 'restarts', 'from': '26.1.1', 'to': '26.1.0'})
+        self.assertEqual(self.http('GET', '/v1/router/notices')[1]['notices'][0]['cause'], 'restarts')
+
+    def test_a_search_has_a_place_of_its_own(self):
+        self.begin()
+        self.http('POST', '/v1/router/apply', {'changes': [play()]})
+        self.http('POST', '/fake/search', {'slow': 30})
+        client = self.connect()
+        search = client.request('search', {'text': 'early'})
+        others = {client.request('changes', {'at': self.server.engine.at(), 'timeoutMs': 900}) for _ in range(4)}
+        volume = client.request('output', {'id': 'out-kitchen', 'percent': 3})
+        self.assertEqual(client.until(lambda one: one.get('id') == volume)['error']['code'], 'rate_limited')  # Four are open, without the search.
+        newer = client.request('search', {'text': 'early t'})
+        self.assertEqual(client.until(lambda one: one.get('id') == search)['error']['code'], 'cancelled')
+        self.assertNotIn(newer, others)
+        self.http('POST', '/fake/sleep', {'works': False})
+        inputs = self.http('GET', '/v1/router/state')[1]['inputs']
+        self.assertEqual([one['state'] for one in inputs], ['playing', 'playing'])
+        self.assertFalse([one['id'] for one in inputs if 'sleep' in one.get('can', [])])
 
     def test_a_slow_client_gets_only_the_end_and_whole(self):
         self.begin()
@@ -1461,6 +2273,15 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.send('pair', body)[1], 'code_not_valid')
         self.assertTrue(self.send('session')[1]['paired'])
 
+    def test_a_removal_that_was_not_saved_does_not_survive_a_restart(self):
+        self.begin_page(pairing=True)
+        self.pair()
+        self.http('POST', '/fake/disk', {'works': False})
+        self.assertEqual(self.send('leave', {})[1], {'saved': 'not_on_disk'})
+        self.assertEqual(self.send('session', {})[1], {'paired': False, 'leaving': True})
+        self.http('POST', '/fake/restart', {})
+        self.assertEqual(self.send('session', {})[1], {'paired': True, 'right': 'setup'})
+
     def test_leaving_while_the_disk_does_not_work(self):
         self.begin_page(pairing=True)
         self.pair()
@@ -1484,7 +2305,7 @@ class Wire(unittest.TestCase):
         first = self.line(stream := self.stream('a'))['stream']
         self.server.streams()[0].delay.greeted -= 60  # A minute ago.
         self.ask('apply', changes=[play()])
-        self.ask('transport', output='out-kitchen', action='pause')
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'stream': first, 'sentMs': 59_000, 'body': {'output': 'out-kitchen', 'action': 'pause'}})[0].status, 200)
 
         def turn(percent, sent, line=first):
             response, answer = self.send('request', {'op': 'router.output', 'stream': line, 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent}})
@@ -1500,6 +2321,82 @@ class Wire(unittest.TestCase):
         self.assertEqual(turn(40, 10, second), 200)
         self.assertEqual(self.send('request', {'op': 'router.state', 'stream': first, 'sentMs': 1, 'body': {}})[0].status, 200)
         stream.close()
+
+    def test_nothing_plays_after_a_stop_that_names_no_stream(self):
+        self.begin_page()
+        old, other = self.stream('a'), self.stream('b')
+        first, second = self.line(old)['stream'], self.line(other)['stream']
+        self.ask('apply', changes=[play()])
+        send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+        self.assertEqual(send('stop')[0].status, 200)  # After a sleep the page trusts its clock no more.
+        for stream in (first, second):
+            self.assertEqual(send('play', stream=stream, sentMs=1)[1], 'not_received')
+        self.assertEqual((self.ends(old), self.ends(other)), ('resync_required', 'resync_required'))
+        new = self.line(self.stream('a'))['stream']
+        self.assertEqual(send('play', stream=new, sentMs=1)[0].status, 200)
+        self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
+        self.assertEqual(len(self.server.streams()), 1)
+        engine = {'engineInstance': self.server.engine.instance}
+        for more in ({'requestId': 'r2', **engine, 'ask': True}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
+            self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', **more}})
+            self.assertEqual(len(self.server.streams()), 0 if 'ageMs' in more else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
+        self.line(self.stream('a'))
+        self.assertTrue(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', 'requestId': 'r2', **engine}})[1]['body']['repeated'])
+        self.assertEqual(len(self.server.streams()), 1)  # Nor does a repeated one.
+        self.send('request', {'op': 'router.apply', 'body': {'changes': [{'kind': 'transport', 'input': 'in-1', 'action': 'stop'}]}})
+        self.assertEqual(len(self.server.streams()), 0)
+
+    def test_a_stop_that_overtakes_a_play_without_a_stream(self):
+        self.begin_page()
+        self.ask('apply', changes=[play()])
+        send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+        self.assertEqual(send('stop')[0].status, 200)
+        self.assertEqual(send('play')[1], 'not_received')  # Sent before or after the Stop? In doubt it is silent.
+        self.assertEqual(send('stop')[0].status, 200)
+        stream = self.line(self.stream('a'))['stream']
+        self.assertEqual(send('play', stream=stream, sentMs=1)[0].status, 200)  # With a stream it is clear.
+        self.assertEqual(send('stop', stream=stream, sentMs=2)[0].status, 200)
+        self.assertEqual(send('play')[1], 'not_received')  # Stuck since before the stream began: also after a Stop with a stream.
+        self.assertEqual(self.send('request', {'op': 'router.apply', 'body': {'changes': [play()], 'check': True}})[0].status, 200)
+        self.assertEqual(send('pause')[0].status, 200)
+        self.server.stopped['browser'] -= 10
+        self.assertEqual(send('play')[0].status, 200)
+        self.line(self.stream('a'))
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'input': 'nobody', 'action': 'stop'}})[1], 'not_found')
+        self.assertEqual(len(self.server.streams()), 1)
+        self.assertEqual(send('play')[0].status, 200)  # Nor does a Stop that was refused.
+
+    def test_a_pause_counts_like_a_stop(self):
+        for named in (True, False):
+            self.begin_page()
+            self.ask('apply', changes=[play()])
+            send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+            stream = self.line(self.stream('a'))['stream']
+            self.assertEqual(send('pause', **({'stream': stream, 'sentMs': 1} if named else {}))[0].status, 200)
+            self.assertEqual(len(self.server.streams()), 1 if named else 0)
+            for action in ('play', 'resume'):
+                self.assertEqual(send(action)[1], 'not_received')  # Stuck since before, or a later wish? In doubt it is silent.
+            self.assertEqual(self.server.engine.state()['inputs'][-1]['state'], 'paused')
+            stream = stream if named else self.line(self.stream('a'))['stream']
+            self.assertEqual(send('resume', stream=stream, sentMs=2)[0].status, 200)  # With a stream it is clear.
+
+    def test_a_pause_that_is_refused_begins_nothing(self):
+        self.begin_page()
+        self.ask('apply', changes=[play('out-garden'), {'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}])
+        self.line(self.stream('a'))
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'output': 'out-kitchen', 'action': 'pause'}})[1], 'unsupported')
+        self.assertEqual(len(self.server.streams()), 1)
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'play'}})[0].status, 200)
+
+    def test_a_play_that_was_stuck_before_the_stream_began(self):
+        self.begin_page()
+        self.ask('apply', changes=[play()])
+        send = lambda action, **more: self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': action}, **more})
+        stream = self.line(self.stream('a'))['stream']
+        self.assertEqual(send('stop', stream=stream, sentMs=1)[0].status, 200)
+        self.assertEqual(send('play')[1], 'not_received')
+        self.assertEqual(self.server.engine.state()['inputs'][-1]['state'], 'stopped')
+        self.assertEqual(len(self.server.streams()), 1)  # A Stop with its stream ends none.
 
     def test_the_stream_of_another_browser_says_nothing(self):
         self.begin_page(pairing=True)

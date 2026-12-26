@@ -18,13 +18,13 @@ use std::{
     time::Duration,
 };
 
-pub(super) const FAILED: &str = "announce_failed";
+pub(crate) const FAILED: &str = "announce_failed";
 /// How long the goodbye may take at the end.
 const GOODBYE: Duration = Duration::from_millis(500);
 
 /// Why this player cannot be announced. Each is final: the owner has to change something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Refused {
+pub(crate) enum Refused {
     /// Without network control there is nothing to find.
     NeedsAddress,
     Loopback,
@@ -36,7 +36,7 @@ pub(super) enum Refused {
 }
 
 impl Refused {
-    pub(super) fn category(self) -> &'static str {
+    pub(crate) fn category(self) -> &'static str {
         match self {
             Self::NeedsAddress => "announce_needs_lan_address",
             Self::Loopback => "announce_not_on_loopback",
@@ -48,13 +48,13 @@ impl Refused {
 }
 
 /// Announced until dropped. Then everybody is told that it is gone.
-pub(super) struct Announced {
+pub(crate) struct Announced {
     all: Visibility,
 }
 
 impl Announced {
     /// `pin` is the hash of the public key that TLS shows at `address`, as in a pairing code.
-    pub(super) fn start(address: SocketAddr, pin: &str) -> io::Result<Self> {
+    pub(crate) fn start(address: SocketAddr, pin: &str) -> io::Result<Self> {
         let refused = |why: Refused| io::Error::other(why.category());
         let card = card_of(address.ip()).map_err(refused)?;
         let key = URL_SAFE_NO_PAD.decode(pin).ok();
@@ -73,7 +73,7 @@ impl Announced {
     }
 
     /// Blocks until the goodbye was sent, for a moment at most.
-    pub(super) fn end(mut self) {
+    pub(crate) fn end(mut self) {
         self.all.set_everything(false);
         // The answer comes after all that was asked before, so after the goodbye.
         if let Ok(sent) = self.all.set_cards(Vec::new()) {
@@ -83,7 +83,7 @@ impl Announced {
 }
 
 /// Before anything else is started: whether this address can be announced at all.
-pub(super) fn check(address: IpAddr) -> Result<(), Refused> {
+pub(crate) fn check(address: IpAddr) -> Result<(), Refused> {
     match card_of(address) {
         // Perhaps the card is not there yet. The player waits for the address itself.
         Err(Refused::CardUnknown) | Ok(_) => Ok(()),

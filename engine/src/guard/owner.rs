@@ -12,6 +12,7 @@ use super::{
 use crate::lan::{last_used, GrantId, Permission};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     ffi::OsString,
     fmt::Write as _,
     io::{self, Write as _},
@@ -19,10 +20,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) const NO_PLAYER: &str = "\
+pub(crate) const NO_PLAYER: &str = "\
 No player is running for this user.
 Start the player, or run this as the user who started it.";
-pub(super) const NO_RUNTIME: &str = "\
+pub(crate) const NO_RUNTIME: &str = "\
 This command cannot look for a player: this login has no private runtime folder.
 Log in directly as the user who started the player, without sudo or su.
 Then run this again.";
@@ -44,14 +45,14 @@ cassist-engine player pair --browser --setup";
 const NOT_FIRST_EXIT: i32 = 3;
 
 #[derive(Clone, Copy)]
-pub(super) enum Command {
+pub(crate) enum Command {
     Pair,
     Paired,
     Unpair,
 }
 
 impl Command {
-    pub(super) fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "pair" => Self::Pair,
             "paired" => Self::Paired,
@@ -110,7 +111,7 @@ fn short_id(id: &str) -> bool {
     (1..=10).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub(super) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io::Result<()> {
+pub(crate) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let failure = match carry_out(command, args) {
         // In one write and with its last newline, so that the buffer of standard
         // output keeps no copy of a code.
@@ -233,7 +234,7 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
     Ok(Said { text, aside })
 }
 
-pub(super) fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
@@ -247,7 +248,7 @@ fn is_address(address: &str) -> bool {
 }
 
 /// Whether a name cannot control a terminal, or hide a part of itself.
-pub(super) fn is_plain(name: &str) -> bool {
+pub(crate) fn is_plain(name: &str) -> bool {
     let hides = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     !name.chars().any(|c| c.is_control() || hides(c))
 }
@@ -490,7 +491,7 @@ fn age(time: u64, now: u64) -> String {
 }
 
 /// Whole days only, because the time of the last use is no more exact.
-pub(super) fn used(time: u64, now: u64) -> String {
+pub(crate) fn used(time: u64, now: u64) -> String {
     match now.checked_sub(time) {
         Some(0..DAY) => "in the last day".into(),
         _ => age(time, now),
@@ -509,7 +510,7 @@ fn dated(relative: &str, time: u64) -> String {
 }
 
 /// The date in UTC, such as `2026-12-22`.
-pub(super) fn date(unix_seconds: u64) -> String {
+pub(crate) fn date(unix_seconds: u64) -> String {
     // The last second of the year 9999.
     if unix_seconds > 253_402_300_799 {
         return "unknown date".into();
@@ -528,7 +529,7 @@ pub(super) fn date(unix_seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-pub(super) fn access(right: Permission) -> &'static str {
+pub(crate) fn access(right: Permission) -> &'static str {
     match right {
         Permission::Read => "view only",
         Permission::Control => "control",
@@ -794,6 +795,25 @@ This computer's clock is not set, so no device can be paired.
 Correct the date and time. Then run this again."
                 .into()
         }
+        "home_network_unknown" => {
+            return "\
+The player cannot read the network of this computer now, so no device can be paired.
+It tries again by itself. Wait a minute. Then run this again."
+                .into()
+        }
+        "no_home_network" => {
+            return "\
+Cassist finds no home network on this computer, so no other device could connect.
+No code was made. Cassist's guide says what to do: look for no_home_network in
+local-player.md."
+                .into()
+        }
+        "no_private_address" => {
+            return "\
+This computer has no private address in your home network now, so no device can be
+paired. Connect it to your network. Then run this again."
+                .into()
+        }
         "owner_not_confirmed" => {
             return "\
 The player could not make sure that this command comes from you.
@@ -834,10 +854,52 @@ fn is_fingerprint(text: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
 }
 
+const HOME_UNKNOWN: &str = "\
+Network control of this player is on, but no other device can connect now.
+The player cannot read the network of this computer, so it does not know which
+devices are at home. It tries again by itself, at least once a minute.
+If this stays, look at the player's own messages.";
+
+const NOT_CONNECTED: &str = "\
+Network control of this player is on, but no new device can be paired now: this
+computer has no private address in your home network that stays. Check its cable or
+Wi-Fi, and your router. The player goes on by itself once it has one.";
+
+/// What the player found instead of a home network, in words.
+fn no_home(saw: &[String]) -> String {
+    let mut text = "\
+Network control of this player is on, but no other device can connect.
+Cassist finds no home network on this computer, so only this computer can connect.\n"
+        .to_owned();
+    // A word that this version does not know is left out.
+    for (word, found) in [
+        ("virtual", "a virtual cable, as in a container"),
+        ("tunnel", "a VPN or a virtual machine"),
+        ("mobile", "a mobile connection"),
+        (
+            "public_address",
+            "only a public address, as on a rented server",
+        ),
+    ] {
+        if saw.iter().any(|saw| saw == word) {
+            let _ = writeln!(text, "It found: {found}.");
+        }
+    }
+    text.push_str("Cassist's guide says what to do: look for no_home_network in local-player.md.");
+    text
+}
+
 /// Network control in words, for `status`.
-pub(super) fn lan_status(lan: &LanReport) -> String {
+pub(crate) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
     let mut text = match lan.state.as_str() {
+        "running" if lan.reason.as_deref() == Some("home_network_unknown") => {
+            HOME_UNKNOWN.to_owned()
+        }
+        "running" if lan.reason.as_deref() == Some("no_home_network") => no_home(&lan.saw),
+        "running" if lan.reason.as_deref() == Some("no_private_address") => {
+            NOT_CONNECTED.to_owned()
+        }
         "running" => "Network control of this player is on.".into(),
         "starting" => "\
 Network control of this player is still starting.
@@ -850,6 +912,33 @@ Wait a few seconds. Then run this again."
             unknown(other)
         ),
     };
+    // The system chose the names. Nothing is said twice: a port stands with its bridge.
+    let mut told = HashSet::new();
+    for (bridge, port) in &lan.closed {
+        if is_plain(bridge) && is_plain(port) {
+            told.extend([bridge, port]);
+            let _ = write!(
+                text,
+                "\nCassist does not know whether everybody behind {port} is at home. So the whole\n\
+                 bridge {bridge} stays closed: no other device gets in over it."
+            );
+        }
+    }
+    for card in lan.cards.iter().filter(|name| is_plain(name)) {
+        if !told.contains(card) {
+            let _ = write!(
+                text,
+                "\nCassist cannot tell whether everybody on this network card is at home, so no\n\
+                 other device gets in over it: {card}."
+            );
+        }
+    }
+    if lan.reason.as_deref() == Some("network_card_unclear") {
+        text.push_str(
+            "\nDevices on another card in the same network can be shut out too, for example if\n\
+             this computer uses a cable and Wi-Fi at once.",
+        );
+    }
     // It chose this name itself, so show nothing that could control a terminal.
     if let Some(program) = lan.program.as_deref().filter(|name| is_plain(name)) {
         let _ = write!(text, "\nThe name of that program is: {program}");
@@ -889,7 +978,7 @@ Wait a few seconds. Then run this again."
 }
 
 /// What is wrong with the state folder, for commands that need no player.
-pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
+pub(crate) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
     let (cause, step) = lan_reason(reason)?;
     let step = match step {
         Step::Restart(text) | Step::Follow(text) | Step::Retries(text) => text,
@@ -899,7 +988,7 @@ pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
 }
 
 /// Why network control does not run, and what to do.
-pub(super) fn lan_failed(reason: &str) -> String {
+pub(crate) fn lan_failed(reason: &str) -> String {
     explained("not running", reason)
 }
 
@@ -1081,7 +1170,8 @@ check that the systemd socket of the player is enabled and started.",
             "The port that systemd gave the player cannot be used.",
             Restart(
                 "\
-The systemd socket needs exactly one ListenStream= with an address and a port.",
+The systemd socket needs exactly one ListenStream=, with a port from 1024 up,
+and FileDescriptorName=cassist-lan.",
             ),
         ),
         "lan_address_not_private" | "lan_port_refused" => (

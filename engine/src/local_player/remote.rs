@@ -304,7 +304,8 @@ pub(super) fn open_found(
         return Ok(opened);
     };
     // The names begin with their numbers, so they are in the server's order.
-    let file = files.names.get(number - 1).ok_or("not_found")?;
+    let index = number.checked_sub(1).ok_or("not_found")?;
+    let file = files.names.get(index).ok_or("not_found")?;
     library.open_listed(&format!("{folder}/{file}"), false)
 }
 
@@ -688,11 +689,13 @@ impl FolderList {
         let mut truncated = found.truncated;
         let mut names = HashSet::with_capacity(found.rows.len());
         for row in found.rows {
-            // The service sees to all of this. It may be of another version.
+            // The service sees to all of this. It may be of another version, or another user.
             let fits = row.name.len() + row.title.len() <= MAX_NAME;
             let shown = displayable(&row.title) && !row.title.contains('/');
+            let named = displayable(&row.name) && !row.name.is_empty() && !row.name.contains('/');
             let is_new = names.insert(row.name.clone());
-            if !is_new || row.title.is_empty() || !fits || !shown || entries.len() == MAX_LISTED {
+            let is_good = is_new && named && shown && fits && !row.title.is_empty();
+            if !is_good || entries.len() == MAX_LISTED {
                 truncated = true;
                 continue;
             }

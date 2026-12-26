@@ -26,18 +26,18 @@ const CONFIRMED: u32 = 0o400;
 /// client answers with an empty line. An older server sends its answer at once.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Question {
-    pub(super) confirm: String,
+pub(crate) struct Question {
+    pub(crate) confirm: String,
 }
 
 /// The file is removed when this is dropped.
-pub(super) struct Challenge {
+pub(crate) struct Challenge {
     file: File,
     path: PathBuf,
 }
 
 impl Challenge {
-    pub(super) fn new(directory: &Path) -> io::Result<(Self, Question)> {
+    pub(crate) fn new(directory: &Path) -> io::Result<(Self, Question)> {
         let mut random = [0; RANDOM_BYTES];
         getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
         let digits: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -57,7 +57,7 @@ impl Challenge {
     }
 
     /// Looks at the open file, so nobody can put another one in its place.
-    pub(super) fn is_confirmed(&self) -> bool {
+    pub(crate) fn is_confirmed(&self) -> bool {
         let mode = self.file.metadata().map(|file| file.mode() & 0o7777);
         mode.is_ok_and(|mode| mode == CONFIRMED)
     }
@@ -71,7 +71,7 @@ impl Drop for Challenge {
 
 /// What the client does. The name comes from the server, so it is checked: this
 /// must never change anything but such a file of this user.
-pub(super) fn confirm(directory: &Path, question: &Question, user: u32) -> io::Result<()> {
+pub(crate) fn confirm(directory: &Path, question: &Question, user: u32) -> io::Result<()> {
     let refused = || io::Error::from(io::ErrorKind::InvalidData);
     if !is_name(&question.confirm) {
         return Err(refused());
@@ -90,7 +90,7 @@ pub(super) fn confirm(directory: &Path, question: &Question, user: u32) -> io::R
 
 /// Removes what a killed server left behind. Call it only with the lock of the
 /// directory held, so that no other server has a question open.
-pub(super) fn remove_old(directory: &Path) {
+pub(crate) fn remove_old(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };

@@ -43,7 +43,8 @@ dependencies, render-path work, media buffering or transport connections.
 The process owner must transfer a dedicated listener, not a descriptor shared
 with a proxy, accept loop, or port-sharing group. The owner may keep a copy, as
 systemd does for a listener that it passes, if nothing accepts on it or shuts it
-down while the service runs. `start` rejects wildcard,
+down while the service runs. Only the player can also listen on
+[every address](#on-every-address). `start` rejects wildcard,
 multicast, mapped IPv6, and public interfaces. It accepts explicitly bound
 loopback, private IPv4, unique-local IPv6 and link-local interfaces. An IPv6
 link-local listener must include a nonzero interface scope ID in its local
@@ -65,6 +66,71 @@ of the exact leaf DER SPKI, never a value learned from discovery or client input
 The client must independently authenticate the entire envelope, then verify the
 TLS version, key possession, name, validity, and pin before sending either
 secret. A pin in the envelope does not authenticate the envelope itself.
+
+### On every address
+
+The player can listen on `[::]` or `0.0.0.0`. Then the service decides for each connection,
+before TLS, whether the sender is at home. It knows the network cards from the kernel, and
+believes nothing that a client says. Being at home allows only a handshake: every request
+still needs its pairing.
+
+| Sender | At home? |
+| --- | --- |
+| This computer | Always |
+| Private IPv4 or unique local IPv6 | In a network that a real card is directly connected to, unless a more exact route leads elsewhere |
+| Link-local | On the card that it came in by |
+| Public IPv6 | Within a directly connected prefix of 64 bits or longer, at an address of that same card, if the card has a private address and no public IPv4 address |
+| Public IPv4 | Never |
+| Behind a router, tunnel, mobile card or container bridge | Only in a network that the owner added |
+
+- Everybody else is disconnected without an answer. If the cards cannot be read, only this
+  computer gets in, also if the owner added networks. `status` says so, and the engine tries
+  again by itself. A card whose kind cannot be told is not at home: only this computer gets in over
+  it. A bridge, bond or team with such a part, or with a tunnel or a modem beside the home, stays
+  closed as a whole, because all behind it are in one network. Virtual machines and containers in
+  it are fine. **A VPN of the "tap" kind there, such as OpenVPN with tap or ZeroTier, counts as
+  home,** because the system does not tell it from a virtual machine; its members still need a
+  pairing. With a card that is not at home for such a reason, a neighbour on another card in the same
+  network can be shut out too. `status` names it (`network_card_unclear`), or says
+  `home_network_unknown` if no other card is at home. If all cards are known and none is at
+  home, it says `no_home_network`. If a card of the home has no private address that stays, for
+  example without its cable, it says `no_private_address`: then no new device can be paired. A home
+  whose router gives only public IPv6 for a while also reads `no_home_network`; that passes with
+  the first private address.
+- New connections are judged by the present network. An open one ends once its sender has
+  not been at home for 30 seconds, so a short loss of the network ends nothing.
+- The owner can add only private networks: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
+  fc00::/7, or a part of 100.64.0.0/10 from /16 on. If one is removed, connections from there
+  end at once, unless something else lets them in. **No command or page can add one yet.**
+- Refused senders are counted by network (/24 or /64) for a day, at most 32 networks. All
+  public ones are one number. No address is kept.
+- Each address has a certificate of its own, all with the same key, so the pin stays right.
+  None names another address. At an address without one, such as a link-local one, only the
+  owner's own name works.
+- `Host` must be one of the present addresses in its one spelling, or that name.
+- Addresses follow the network without a restart. Certificates of temporary addresses are
+  only in memory. The others are stored, so that browsers do not warn again after a restart.
+- New devices get the address from before while this computer still has it, else a private
+  IPv4 address, else a unique local IPv6 one. Without any, there is no pairing code. If that
+  address changed while the engine ran, a restart can go back to the older one while this
+  computer still has both. Both work. If the older one is gone, the note `address_changed`
+  also appears for devices that were paired after the change and are fine. It can also appear
+  for a device that was paired at the new address while that change was still being saved, and
+  it can be missing if an address goes away in the middle of a start.
+
+- With `0.0.0.0`, or if the kernel has no IPv6, only IPv4 addresses answer. A listener from
+  systemd for IPv6 alone is refused.
+
+Known limits. In the first three, somebody could try a handshake, and still needs a pairing:
+
+- A rented server whose card has a private IPv4 address and a public IPv6 network, but no
+  public IPv4 address, looks like a home.
+- A VPN set up by hand, whose routing table is asked first and has only a default route, is not
+  noticed. Its devices count as home if they have addresses of the home network.
+- All real cards count together for private addresses: somebody in the network of one is at home
+  at the address of another too.
+- With Tailscale and a subnet route that contains the home network, or with more than 10,000
+  routes, somebody at home may not get in.
 
 A trusted process-owned caller is the only recipient of the administration
 handle. Authenticate and authorize the local operator before invoking it. An
@@ -199,32 +265,71 @@ service stays off. Local playback does not need it.
 
 ## Bounds and interoperability
 
-One control thread and one current-thread reactor run off the render path. At
-most 17 accepted connections can have application work concurrently: nine app
-sockets, and eight shorter ones, so that sockets never keep a pairing out. At
-most 32 accept attempts are made in any rolling second. Excess demand waits in the bounded
-OS listen backlog; transport errors/timeouts are possible without an HTTP
+One control thread and one current-thread reactor run off the render path.
+
+33 app sockets are possible: one for each of the 32 devices that can be paired, and one
+more. Connections that have proved nothing yet do not count among them, and have places of
+their own, so sockets never keep a pairing out:
+
+- **8 for this computer,** which others cannot take.
+- **2 for each address of a paired device,** which nobody else can take, not even another
+  paired device. An address counts if a device showed a valid token or was paired there in the
+  last 30 days. Each device has two such addresses at most. A third one takes the place of an
+  older one only while that holds no connection. They are forgotten when the device is removed.
+- **64 for everybody together.** One address holds at most 6 of these without a request, before
+  or after the handshake; a further one ends one of its own. If all are taken, one without a
+  request ends, of the address that holds the most.
+- Once a request has begun to arrive, its connection is never ended for another one, or a
+  client could not know whether its pairing code was used. "Arrive" means that the engine has
+  read a byte of it. At most 8 of these for each address; a further one is closed without an
+  answer, before anything of it is used.
+- Every connection is accepted at once and then waits for its turn, 5 seconds at most: 32
+  handshakes begin in any second for each of the groups strangers, paired devices and this
+  computer, and 8 for each address of the first two. Only then the time for the request begins.
+
+The answer to a whole pairing request may take 5 seconds longer than the time for the request,
+so it always has at least 5 seconds, however late the request came.
+
+How one connection ends is never a matter for the others. The service ends by itself only if
+its listener cannot be used any more, or if a fault left the shared pairings half changed. The
+player then starts it again, and `status` says so meanwhile.
+
+A place is never a right. **Known limits:**
+
+- Eight addresses that send slow requests hold all 64 shared places. New devices are then kept
+  out while that lasts, and so they are if silent connections come from very many addresses.
+  One guest can have many addresses, above all with IPv6.
+- Who uses the address of a paired device shares its two places. That device can then be kept
+  out. Others can only be delayed by a few seconds, because paired devices share their turns.
+- Nobody is known after a restart, and a phone is a stranger again when its address changes.
+- Devices behind another router share one address, and so its places.
+- Accepting has no limit of its own, so a very fast flood costs CPU. That is not measured.
+
+**Memory, measured on ARM64 in a debug build with both ends in one process,** so each figure is
+too high for the engine alone: 178 KB for an idle app socket, 15 KB for a silent connection. In
+all: 5.9 MB for 33 app sockets, and 3.1 MB for 200 places, if 64 addresses are known. TLS can
+hold up to 64 KiB of an unfinished handshake for each, so 13 MB for 200 is the worst case there
+(calculated). Kernel buffers are not in it, nor up to 32 connections that are just closing.
+
+After failures of accept, at most 32 attempts are made in any rolling second. Transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
 deadline covers TLS and HTTP including the upgrade response; ordinary HTTP also
-finishes its response and TLS shutdown in this budget. Idle authority maintenance runs once
+finishes its response and TLS shutdown in this budget. It begins with the turn of the
+connection. Only a pairing has five further seconds for its answer, once its request is whole. Idle authority maintenance runs once
 per second. Shutdown stops accept, drops the listener, cancels the connection
 tasks, and joins the worker. If the owner keeps a copy, new connections then wait
 unanswered until a service starts again or the owner closes it. Time limits bound application work; they are not
 real-time OS scheduling guarantees or upstream network protections.
 
 Accept can fail for one connection. Such a failure drops that connection and
-counts as an attempt, exactly like a connection that succeeds, so it gives a
-peer no cheaper way to use up the limit. When descriptors or memory run out, the
+counts as an attempt; connections that succeed do not. When descriptors or memory run out, the
 next attempt waits 250 ms. Neither wait delays shutdown, expiry, revocation or
 connections already accepted, and an idle listener has no retry timer. Only an
-accept error that describes the listener itself ends the service. Separately, an
-unexpected internal failure of a connection task still ends it. The per-platform
+accept error that describes the listener itself ends the service. The per-platform
 classification is in `src/lan_service/accept.rs`. Unknown OS errors are treated
 as belonging to one connection.
 
-The limits are shared by all peers, not kept per peer. One host can still delay
-others by using all 32 attempts each second or by holding all free connections
-until their deadlines. While a resource shortage or an unrecognised error lasts,
+While a resource shortage or an unrecognised error lasts,
 the service stays alive but may accept nobody; the owner is not notified.
 
 Rustls offers TLS 1.3/1.2 with a full handshake on each connection, no session
@@ -235,7 +340,7 @@ The parser limits a header to 8 KiB, 32 fields, and a 1 KiB target. It requires
 CRLF, origin-form target, exactly one matching Host, and unambiguous lengths.
 The implemented pairing request is closed UTF-8 JSON, limited to 4 KiB. Two
 bounded wiped byte buffers can coexist briefly when a pairing body starts in the
-header buffer (12 KiB per connection or 204 KiB over 17, excluding worker,
+header buffer (12 KiB per connection or 2.4 MiB over 200, excluding worker,
 request structs, TLS and OS buffers). Responses are fixed small JSON or closed
 RFC 9457 problems, never cached, and never echo input. Unimplemented paths do
 not parse or commit control writes. The capabilities response has no visible
@@ -273,15 +378,13 @@ await or start detached work. WSS duplicate keys (including cross-transport
 reuse) never replay a receipt. If an accepted edit loses its receipt to an
 expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 
-Nine sockets globally and one per controller can be upgraded, with one active
-request per socket, or four with the player extension. That is enough for four player devices that each pair again,
-which makes each a new controller while its old one can still be connected, and one
-more. At most eight sockets can have a watch, of sessions or of the player, because
+33 sockets globally and one per controller can be upgraded, with one active
+request per socket, or four with the player extension. At most 32 sockets can have a watch, of sessions or of the player, because
 only a socket with a watch may stay silent. So a silent client cannot hold the last
 place for more than a minute. This limit of the service is below the 64 watches of the
 protocol. A further `session.watch` or `localplayer.watch` gets `rate_limited`. A
-controller whose watch ends keeps its seat for 5 seconds. Sockets start no threads. With the player extension, nine take at most
-4.5 MiB for payloads, without TLS and kernel buffers. No requests wait for capacity. Sockets without active
+controller whose watch ends keeps its seat for 5 seconds. Sockets start no threads. With the player extension, 33 take at most
+16.5 MiB for payloads, without TLS and kernel buffers. No requests wait for capacity. Sockets without active
 watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
 must not add background reconnects, polling, or keepalive workarounds. The only
 exception is for a client that negotiated `Cassist-Local-Player: 1` and had a live
@@ -318,9 +421,9 @@ TLS record storage or kernel socket buffers.
 ### Player controllers
 
 The engine keeps opaque identifiers for each
-player controller in memory: at most 4,096 and 2 MiB of names for each of nine
-controllers, and 12 MiB for all, with an allowance of 400 bytes for each identifier.
-Four controllers with full tables need about that much. If it is not enough,
+player controller in memory: at most 4,096 and 2 MiB of names for each of 33
+controllers, and 36 MiB for all, with an allowance of 400 bytes for each identifier.
+About ten controllers with full tables need that much. If it is not enough,
 controllers without a connection lose theirs first. Then the longest unused go, but no
 controller goes below 1 MiB this way, and the longest folder list needs less. They survive a reconnect, and end with a revocation, an expiry, a
 changed binding or this process. At a limit the longest unused goes first.

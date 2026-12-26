@@ -7,12 +7,21 @@
 mod accept;
 #[cfg(target_os = "linux")]
 mod browser;
+mod home;
+#[cfg(all(test, target_os = "linux"))]
+mod home_tests;
 mod http;
 mod identity;
 mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the operations of the owner's page use the rest")]
+pub(crate) mod networks;
+#[cfg(target_os = "linux")]
 mod pairing;
+mod places;
+#[cfg(all(test, target_os = "linux"))]
+mod places_tests;
 mod plain_http;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
@@ -20,6 +29,8 @@ mod sessions;
 mod ws;
 mod ws_library;
 
+#[cfg(target_os = "linux")]
+use self::home::{By, Refused};
 use self::{
     accept::{Accept, Admissions, Failure},
     http::Problem,
@@ -33,6 +44,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub(crate) use identity::is_web_name;
 pub use identity::WebName;
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
+#[cfg(target_os = "linux")]
+pub(crate) use pairing::Everywhere;
 #[cfg(target_os = "linux")]
 pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
@@ -48,11 +61,17 @@ pub(crate) use sessions::SourceRef;
 use std::{
     io,
     net::{SocketAddr, TcpListener},
-    sync::{Arc, Mutex, MutexGuard},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    task::{Context, Poll},
     thread::{self, JoinHandle},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{oneshot, watch, Notify},
     task::JoinSet,
     time::{self, Instant},
@@ -60,13 +79,18 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
-/// Requests that are not an app socket, or not yet. Each ends within
-/// `CONNECTION_DEADLINE`.
-const SHORT_CONNECTIONS: usize = 8;
-/// App sockets can stay for days. They must not use up the places that a pairing
-/// needs, so they come on top.
-const MAX_CONNECTIONS: usize = ws::MAX_SOCKETS + SHORT_CONNECTIONS;
+/// For the handshake and the first request together, from the turn of this connection on.
+/// App sockets can stay for days.
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+/// Added to that for the answer to a whole pairing request, however late that came.
+const ANSWER_TIME: Duration = Duration::from_secs(5);
+/// How long a connection may wait for its turn.
+const TURN_WAIT: Duration = Duration::from_secs(5);
+/// Every connection that can be in use, and some that were ended and still have to close.
+/// So a flood cannot pile those up faster than they go.
+const MAX_TASKS: usize = ws::MAX_SOCKETS + places::ALL + 32;
+/// How long an open connection may be without its network before it ends.
+const AWAY: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open connection counts as a use of its pairing. Requests count by
 /// themselves, so this is only for a client that watches and says nothing.
@@ -167,6 +191,16 @@ fn local_wave_projection_has_only_bounded_pcm_metadata() {
     assert!(LocalWaveMetadata::new(3, 48_000, 1).is_none());
 }
 
+/// Elsewhere, the service listens on one address and lets in everybody who reaches it.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum By {
+    Itself,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct Refused;
+
 struct State {
     identity: Identity,
     instance: String,
@@ -181,6 +215,18 @@ struct State {
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
+    /// Decides who is at home. `None` if the service listens on one private address: then
+    /// whoever reaches that is served.
+    #[cfg(target_os = "linux")]
+    cards: Option<watch::Receiver<crate::cards::Cards>>,
+    /// The networks that the owner lets in too.
+    #[cfg(target_os = "linux")]
+    added: watch::Sender<Vec<home::Network>>,
+    #[cfg(target_os = "linux")]
+    refused: Mutex<networks::RefusedSenders>,
+    /// Every connection that was let in, with the sender and the address that it came to.
+    #[cfg(target_os = "linux")]
+    open: Mutex<std::collections::HashMap<places::Id, (SocketAddr, SocketAddr)>>,
     /// `USE_INTERVAL`, or less in a test.
     use_interval: Duration,
     /// Tests set this to end the worker with an error.
@@ -237,6 +283,14 @@ impl State {
             output_wake,
             #[cfg(target_os = "linux")]
             pairings: None,
+            #[cfg(target_os = "linux")]
+            cards: None,
+            #[cfg(target_os = "linux")]
+            added: watch::Sender::default(),
+            #[cfg(target_os = "linux")]
+            refused: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            open: Mutex::default(),
             use_interval: USE_INTERVAL,
             #[cfg(test)]
             fails: false.into(),
@@ -258,6 +312,139 @@ impl State {
         let key = Zeroizing::new(key);
         let (identity, _tls) = Identity::configure(address, origin, leaf, &key)?;
         Self::new(identity, Some(catalog), None, None)
+    }
+
+    fn places(&self) -> MutexGuard<'_, places::Places> {
+        self.app.places()
+    }
+
+    /// Whether the sender may begin a handshake.
+    #[cfg(target_os = "linux")]
+    fn admits(&self, peer: SocketAddr, own: SocketAddr) -> bool {
+        self.judge(peer, own).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn judge(&self, peer: SocketAddr, own: SocketAddr) -> Result<By, Refused> {
+        self.judge_by(&self.added.borrow(), peer, own)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn judge_by(
+        &self,
+        added: &[home::Network],
+        peer: SocketAddr,
+        own: SocketAddr,
+    ) -> Result<By, Refused> {
+        let Some(cards) = &self.cards else {
+            return Ok(By::Itself);
+        };
+        home::admit(&cards.borrow(), added, peer, own)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn judge(&self, _: SocketAddr, _: SocketAddr) -> Result<By, Refused> {
+        Ok(By::Itself)
+    }
+
+    /// For the owner, who may miss a network.
+    #[cfg(target_os = "linux")]
+    fn note_refused(&self, peer: SocketAddr, why: Refused) {
+        // Not while nobody knows who is at home.
+        if why == Refused::Unknown {
+            return;
+        }
+        let Ok(now) = ClockSample::now() else { return };
+        let mut refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.note(peer.ip(), now.unix_seconds);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn note_refused(&self, _: SocketAddr, _: Refused) {}
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+    ) -> MutexGuard<'_, std::collections::HashMap<places::Id, (SocketAddr, SocketAddr)>> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The senders whose connections would end if the owner had added only these networks.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "for the operations of the owner's page")]
+    fn would_lose(&self, added: &[home::Network]) -> Vec<SocketAddr> {
+        let Some(cards) = &self.cards else {
+            return Vec::new();
+        };
+        let cards = cards.borrow().clone();
+        let open = self.open();
+        let lost = open.values().filter(|(peer, own)| {
+            home::admit(&cards, added, *peer, *own).is_err() && self.admits(*peer, *own)
+        });
+        lost.map(|(peer, _)| *peer).collect()
+    }
+
+    /// Returns once the sender has not been at home for as long as `limit`: until then it may
+    /// be a short loss of the network. At once if the owner removed its network. `by` is why it
+    /// was let in: that network can be gone again before this begins.
+    #[cfg(target_os = "linux")]
+    async fn stays_away(&self, mut by: By, peer: SocketAddr, own: SocketAddr, limit: Duration) {
+        let Some(mut cards) = self.cards.clone() else {
+            return std::future::pending().await;
+        };
+        let mut added = self.added.subscribe();
+        let mut ends = None;
+        loop {
+            // Whatever changes after this is noticed below.
+            cards.mark_unchanged();
+            // Both answers come from one look at the list, or a change between them would
+            // go unnoticed.
+            let (found, is_added) = {
+                let added = added.borrow_and_update();
+                let sender = peer.ip().to_canonical();
+                let is_added = added.iter().any(|network| network.contains(sender));
+                (self.judge_by(&added, peer, own), is_added)
+            };
+            match found {
+                Ok(now) => (by, ends) = (now, None),
+                Err(_) if by == By::Added && !is_added => return,
+                Err(_) => ends = ends.or_else(|| Some(Instant::now() + limit)),
+            }
+            tokio::select! {
+                changed = cards.changed() => {
+                    if changed.is_err() {
+                        // The reader ends only with the engine.
+                        return std::future::pending().await;
+                    }
+                }
+                // This state has the sender, so there is no error.
+                _ = added.changed() => {}
+                () = time::sleep_until(ends.unwrap_or_else(Instant::now)), if ends.is_some() => return,
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn stays_away(&self, _: By, _: SocketAddr, _: SocketAddr, _: Duration) {
+        std::future::pending().await
+    }
+
+    /// Remembers where a paired device was served, unless it was removed meanwhile.
+    fn remember(&self, peer: std::net::IpAddr, controller: ControllerId) {
+        // Locked until it is noted. Whoever ends a binding locks this first too, and then
+        // forgets its addresses.
+        let Ok(authority) = self.authority() else {
+            return;
+        };
+        if let Some(revision) = authority.binding_of(controller) {
+            let now = Instant::now();
+            self.places().proved(peer, controller, revision, now);
+        }
     }
 
     fn authority(&self) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
@@ -360,6 +547,8 @@ mod active_fence_tests;
 /// contains the grant secret. Do not log, persist, or send it via this listener.
 pub struct PairingHandoff {
     pub id: GrantId,
+    /// The address in it.
+    pub origin: String,
     pub envelope: Zeroizing<Vec<u8>>,
 }
 
@@ -630,10 +819,12 @@ impl LocalService {
     ) -> Result<PairingHandoff, PairingError> {
         let mut authority = self.state.authority()?;
         let now = self.may_issue()?;
+        let origin = self.state.identity.handoff_origin();
+        let origin = origin.ok_or(PairingError::Unavailable)?;
         let grant = authority.issue(now, permission, acl)?;
         let envelope = Envelope {
             version: 1,
-            origin: &self.state.identity.origin,
+            origin: &origin,
             spki_sha256: &self.state.identity.pin,
             grant: grant.secret.expose(),
         };
@@ -642,6 +833,7 @@ impl LocalService {
         serde_json::to_writer(&mut *bytes, &envelope).expect("fixed envelope into Vec");
         let handoff = self.with_owner_release(|| PairingHandoff {
             id: grant.id,
+            origin,
             envelope: bytes,
         });
         if handoff.is_none() {
@@ -794,6 +986,189 @@ fn worker_main(
     worker_runtime.block_on(work)
 }
 
+/// One connection from its first byte to its end. Returns nothing, so that nothing that
+/// happens in it can reach the loop.
+async fn connection(
+    state: &Arc<State>,
+    tls: TlsAcceptor,
+    socket: tokio::net::TcpStream,
+    peer: std::net::IpAddr,
+    id: places::Id,
+    accepted: Instant,
+) {
+    let place = Place { state, id, peer };
+    let turn = async {
+        while let Some(turn) = place.begins() {
+            time::sleep_until(turn).await;
+        }
+    };
+    if time::timeout_at(accepted + TURN_WAIT, turn).await.is_err() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        let panics = state.places().panics;
+        assert!(!panics, "synthetic fault");
+    }
+    let deadline = Instant::now() + CONNECTION_DEADLINE;
+    let takes_time = AtomicBool::new(false);
+    let first = async {
+        let mut stream = tls.accept(socket).await.ok()?;
+        if !state.identity.accepts_sni(stream.get_ref().1.server_name()) {
+            return None;
+        }
+        state.places().speaks(id);
+        let mut first = FirstByte {
+            stream: &mut stream,
+            place: &place,
+            has_come: false,
+            takes_time: &takes_time,
+        };
+        let admission = http::serve(&mut first, state).await.ok()??;
+        Some((stream, admission))
+    };
+    let admitted = in_time(first, deadline, &takes_time).await;
+    if let Some(Some((stream, admission))) = admitted {
+        // From here on, it counts among the app sockets.
+        drop(place);
+        let controller = admission.controller_id();
+        ws::serve(stream, state, admission).await;
+        // It may have been open for longer than an address is remembered.
+        state.remember(peer, controller);
+    }
+}
+
+/// `None` if it did not end by `deadline`, or `ANSWER_TIME` later if it says by then that
+/// its answer takes time.
+async fn in_time<T>(
+    work: impl std::future::Future<Output = T>,
+    deadline: Instant,
+    takes_time: &AtomicBool,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = time::timeout_at(deadline, work.as_mut()).await {
+        return Some(done);
+    }
+    if !takes_time.load(Ordering::Relaxed) {
+        return None;
+    }
+    time::timeout(ANSWER_TIME, work).await.ok()
+}
+
+/// One open connection in `State::open`, until this is dropped.
+struct Listed<'a> {
+    #[cfg(target_os = "linux")]
+    state: &'a State,
+    #[cfg(target_os = "linux")]
+    id: places::Id,
+    #[cfg(not(target_os = "linux"))]
+    state: std::marker::PhantomData<&'a State>,
+}
+
+impl<'a> Listed<'a> {
+    #[cfg(target_os = "linux")]
+    fn new(state: &'a State, id: places::Id, ends: (SocketAddr, SocketAddr)) -> Self {
+        state.open().insert(id, ends);
+        Self { state, id }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(_: &'a State, _: places::Id, _: (SocketAddr, SocketAddr)) -> Self {
+        let state = std::marker::PhantomData;
+        Self { state }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.state.open().remove(&self.id);
+    }
+}
+
+/// The place of one connection until it ends or proves itself.
+struct Place<'a> {
+    state: &'a State,
+    id: places::Id,
+    peer: std::net::IpAddr,
+}
+
+impl Place<'_> {
+    fn begins(&self) -> Option<Instant> {
+        self.state.places().begins(self.id, Instant::now())
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.state.places().leave(self.id);
+    }
+}
+
+/// Notes the first byte of a request before anybody can use it.
+struct FirstByte<'a, S> {
+    stream: &'a mut S,
+    place: &'a Place<'a>,
+    has_come: bool,
+    takes_time: &'a AtomicBool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for FirstByte<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        std::task::ready!(Pin::new(&mut *self.stream).poll_read(cx, buffer))?;
+        if buffer.filled().len() > before && !self.has_come {
+            self.has_come = true;
+            if !self.place.state.places().asks(self.place.id) {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FirstByte<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.stream).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
+
+impl<S: keepalive::Connection> keepalive::Connection for FirstByte<'_, S> {
+    fn keep_alive(&self) -> io::Result<()> {
+        self.stream.keep_alive()
+    }
+
+    fn is_from_here(&self) -> bool {
+        self.stream.is_from_here()
+    }
+
+    fn sender(&self) -> Option<std::net::IpAddr> {
+        self.stream.sender()
+    }
+
+    fn proved(&self, controller: ControllerId) {
+        self.place.state.remember(self.place.peer, controller);
+    }
+
+    fn takes_time(&self) {
+        self.takes_time.store(true, Ordering::Relaxed);
+    }
+}
+
 async fn run(
     listener: impl Accept,
     tls: TlsAcceptor,
@@ -815,6 +1190,7 @@ async fn run(
     // position in front of the constructed JoinSet and output fence guard.
     let release = release;
     let mut admissions = Admissions::new();
+    let mut waiting = std::collections::HashMap::<places::Id, tokio::task::AbortHandle>::new();
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut next_use = Instant::now();
@@ -853,18 +1229,28 @@ async fn run(
                 expiry = state.output_deadline();
             },
             _ = state.output_wake.notified() => expiry = state.output_deadline(),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                result.map_err(|_| io::Error::other("local connection task failed"))?;
+            // How one connection ended is never a matter for the others, also if it was
+            // ended for a newer one, or if its task panicked.
+            Some(ended) = tasks.join_next(), if !tasks.is_empty() => {
+                match ended {
+                    Ok(id) => drop(waiting.remove(&id)),
+                    // Ended for a newer one, which is out of the list already, or a fault.
+                    Err(_) => waiting.retain(|_, task| !task.is_finished()),
+                }
+                // But if that left the shared pairings half changed, every answer would be
+                // "unavailable" for good. The owner then starts the service again.
+                if state.authority.is_poisoned() {
+                    return Err(io::Error::other("local authority failed"));
+                }
             }
             _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
-            incoming = listener.next_socket(), if deferred.is_none() && tasks.len() < MAX_CONNECTIONS => {
+            incoming = listener.next_socket(), if deferred.is_none() && tasks.len() < MAX_TASKS => {
                 let accepted = Instant::now();
-                admissions.record(accepted);
-                let socket = match incoming {
-                    Ok(socket) => socket,
+                let (socket, peer) = match incoming {
+                    Ok(accepted) => accepted,
                     // Accept can fail for one connection. Ending the worker
                     // would discard every grant and bearer.
-                    Err(error) => match Failure::of(&error) {
+                    Err(error) => match (admissions.record(accepted), Failure::of(&error)).1 {
                         Failure::Connection => continue,
                         Failure::Resources => {
                             admissions.pause(accepted);
@@ -873,32 +1259,45 @@ async fn run(
                         Failure::Listener => return Err(error),
                     },
                 };
+                let Ok(own) = socket.local_addr() else { continue };
+                let by = match state.judge(peer, own) {
+                    Ok(by) => by,
+                    Err(why) => {
+                        state.note_refused(peer, why);
+                        // Without a word, and without a trace in the kernel.
+                        let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+                        continue;
+                    }
+                };
                 // The TLS/HTTP response consists of small records; do not make
                 // an interactive control request wait for delayed TCP ACKs.
                 if socket.set_nodelay(true).is_err() {
                     continue;
                 }
-                let tls = tls.clone();
+                // Everybody is accepted at once, so that nobody queues behind a flood.
+                let answer = state.places().arrive(peer.ip(), own.ip(), accepted);
+                let places::Answer::Take { id, ends } = answer else { continue };
+                if let Some(other) = ends.and_then(|ends| waiting.remove(&ends)) {
+                    other.abort();
+                }
+                let tls = state.identity.tls_at(own.ip(), &tls);
                 let state = Arc::clone(&state);
-                tasks.spawn(async move {
+                let task = tasks.spawn(async move {
                     #[cfg(test)]
                     if state.breaks.load(std::sync::atomic::Ordering::Relaxed) {
                         let _authority = state.authority.lock();
                         panic!("synthetic panic");
                     }
-                    let result = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
-                        let Ok(mut stream) = tls.accept(socket).await else { return None };
-                        if state.identity.accepts_sni(stream.get_ref().1.server_name()) {
-                            if let Ok(Some(admission)) = http::serve(&mut stream, &state).await {
-                                return Some((stream, admission));
-                            }
-                        }
-                        None
-                    }).await;
-                    if let Ok(Some((stream, admission))) = result {
-                        ws::serve(stream, &state, admission).await;
+                    let _listed = Listed::new(&state, id, (peer, own));
+                    let away = state.stays_away(by, peer, own, AWAY);
+                    let served = connection(&state, tls, socket, peer.ip(), id, accepted);
+                    tokio::select! {
+                        () = served => {}
+                        () = away => {}
                     }
+                    id
                 });
+                waiting.insert(id, task);
             }
         }
     }

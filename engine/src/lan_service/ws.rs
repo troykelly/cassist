@@ -57,10 +57,11 @@ const MAX_RESULT_BODY: usize = 64 * 1024;
 const FRAME_TIME: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(2);
-/// Four player devices, each with a second connection while it pairs again: that
-/// makes it a new controller, and the old one can still be connected. One more
-/// is kept free of watches, see `player::watch`.
-pub(super) const MAX_SOCKETS: usize = 9;
+/// One for each device that can be paired, as each has at most one, and one more that a
+/// watch never holds. So nobody who is paired is refused for want of a place.
+pub(super) const MAX_SOCKETS: usize = 33;
+#[cfg(target_os = "linux")]
+const _: () = assert!(MAX_SOCKETS > crate::lan::MAX_PAIRINGS);
 const ACK_TIME: Duration = Duration::from_secs(10);
 /// How long a player client may take to show that it is still there, once its
 /// controller has asked for another connection.
@@ -322,12 +323,34 @@ impl Handshake {
 
 #[derive(Default)]
 pub(super) struct Registry(
-    Mutex<[Option<Entry>; MAX_SOCKETS]>,
+    Mutex<Entries>,
     Identifiers<PlayerEntry>,
     std::sync::Arc<Controllers>,
     std::sync::Arc<Watches>,
+    Mutex<super::places::Places>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
+struct Entries([Option<Entry>; MAX_SOCKETS]);
+
+impl Default for Entries {
+    fn default() -> Self {
+        Self([const { None }; MAX_SOCKETS])
+    }
+}
+
+impl std::ops::Deref for Entries {
+    type Target = [Option<Entry>];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 struct Entry {
     controller: ControllerId,
     revision: u64,
@@ -343,7 +366,7 @@ struct Revocation {
 impl Registry {
     #[cfg(test)]
     pub(super) fn invalidation_passes(&self) -> usize {
-        self.4.load(Ordering::Relaxed)
+        self.5.load(Ordering::Relaxed)
     }
 
     /// The identifiers of player controllers. They outlive a connection, but
@@ -363,6 +386,13 @@ impl Registry {
         &self.3
     }
 
+    /// Connections that have proved nothing yet, and the addresses of paired devices.
+    pub(super) fn places(&self) -> std::sync::MutexGuard<'_, super::places::Places> {
+        self.4
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Every connection that has not been told to close.
     pub(super) fn each_open(&self, mut open: impl FnMut(ControllerId, u64)) {
         let Ok(entries) = self.0.lock() else { return };
@@ -378,11 +408,12 @@ impl Registry {
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
         self.1.retain(|id, revision| !affected(id, revision));
         self.3.end(&mut affected);
+        self.places().forget(&mut affected);
         let Ok(entries) = self.0.lock() else {
             return false;
         };
         #[cfg(test)]
-        self.4.fetch_add(1, Ordering::Relaxed);
+        self.5.fetch_add(1, Ordering::Relaxed);
         for entry in entries
             .iter()
             .flatten()
@@ -522,6 +553,9 @@ impl<'a> Admission<'a> {
     pub(super) fn with_local_player(mut self, ready: bool) -> Self {
         self.local_player = ready;
         self
+    }
+    pub(super) fn controller_id(&self) -> ControllerId {
+        self.controller
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
         self.authorized(state, |_| Ok(()))
