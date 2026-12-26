@@ -334,8 +334,10 @@ final class WatchSocket implements AutoCloseable {
         catch (IOException gone) { /* Also an end. */ }
     }
 
-    /** Fresh handshake on an already connected, caller-owned socket. No application bytes. */
-    /** Whether the certificate is for this name or address. */
+    /**
+     * Whether the certificate is for this name or address. Java's TLS checks that too, so no test here fails without
+     * this one. It stays, because it holds also where a platform does not check it.
+     */
     private static boolean names(X509Certificate leaf, String host) throws CertificateException, IOException {
         boolean literal = host.indexOf(':') >= 0 || host.matches("[0-9.]+");
         for (List<?> san : leaf.getSubjectAlternativeNames()) {
@@ -347,7 +349,10 @@ final class WatchSocket implements AutoCloseable {
         return false;
     }
 
-    /** The one check of a paired engine, for pairing, daily use, another address and the search. */
+    /**
+     * The one check of a paired engine, for pairing, daily use, another address and the search. A fresh handshake on a
+     * connected socket of the caller, and no byte of the app.
+     */
     static SSLSocket verifiedTls(Socket bound, String host, int port, String pin)
             throws IOException, GeneralSecurityException {
         SSLContext context = SSLContext.getInstance("TLS");
