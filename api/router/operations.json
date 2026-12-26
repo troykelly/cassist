@@ -2430,12 +2430,20 @@
            "type": "null"
           }
          ],
-         "description": "Why this device has no access now, although it is paired. limit_unknown: this version of Cassist does not know what the device may use. ended_by_clock: it ended because the clock was wrong, and comes back once it is right. Null: it has access."
+         "description": "Why this device has no access now, although it is paired. limit_unknown: this version of Cassist does not know what the device may use. Null: it has access."
         },
         "pairedAt": {
-         "type": "integer",
-         "minimum": 0,
-         "maximum": 9007199254740991
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Only to show, as far as known. Null: the clock of that computer was not set."
         },
         "lastUsed": {
          "anyOf": [
@@ -2448,12 +2456,13 @@
            "type": "null"
           }
          ],
-         "description": "Right to about an hour; after a power cut up to a week too early. Null: never used."
+         "description": "Only to show, as far as known: right to about a day, and wrong if the clock of that computer was wrong then. Null: never used, or that clock was not set."
         },
-        "endsAt": {
+        "endsAfterDays": {
          "type": "integer",
          "minimum": 0,
-         "maximum": 9007199254740991
+         "maximum": 3650,
+         "description": "About so many days without use are left, rounded down; 0 is less than one. Compute no date from it."
         },
         "connected": {
          "type": "boolean"
@@ -2505,7 +2514,7 @@
         "kind",
         "right",
         "pairedAt",
-        "endsAt"
+        "endsAfterDays"
        ]
       }
      }
@@ -2688,8 +2697,6 @@
     "deadline_exceeded",
     "cancelled",
     "unsupported_operation",
-    "clock_changed",
-    "clock_jumps",
     "code_waiting",
     "no_private_address",
     "too_large"
@@ -6283,16 +6290,6 @@
    "message": "The list is full. Nothing was added.",
    "next": "Take something out first, or add less."
   },
-  "clock_changed": {
-   "status": 503,
-   "message": "No code can be made yet. Cassist is checking the clock of the computer it runs on. This usually takes up to ten minutes.",
-   "next": "Wait for retryAfterMs, then ask again. It can grow in the meantime."
-  },
-  "clock_jumps": {
-   "status": 503,
-   "message": "No code can be made now. The clock of the computer Cassist runs on keeps jumping.",
-   "next": "Check its time setting: its time server and its battery. Then ask again."
-  },
   "no_access_now": {
    "status": 503,
    "message": "This device has no access now.",
@@ -6645,8 +6642,7 @@
    "controller"
   ],
   "pairing.noAccess": [
-   "limit_unknown",
-   "ended_by_clock"
+   "limit_unknown"
   ]
  },
  "health": {

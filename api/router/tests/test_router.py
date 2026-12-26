@@ -718,6 +718,17 @@ class Router(unittest.TestCase):
             self.assertLessEqual({'id', 'revision'}, set(DOC['operations'][name]['request']['required']))
             self.assertIn('stale', DOC['operations'][name]['errors'])
 
+    def test_no_clock_decides_about_a_pairing(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('**A pairing ends after about 90 days without use.**', '`endsAfterDays`: about so many days without use are left,**', 'No code waits for the clock', 'Nothing is decided by them.'):
+            self.assertIn(rule, text)
+        for gone in ('ended_by_clock', 'clock_changed', 'clock_jumps', 'endsAt'):
+            self.assertNotIn(gone, text + json.dumps(DOC) + json.dumps(EXAMPLES))
+        one = DOC['operations']['pairings']['answer']['properties']['pairings']['items']
+        self.assertIn('endsAfterDays', one['required'])
+        for date in ('pairedAt', 'lastUsed'):
+            self.assertIn({'type': 'null'}, one['properties'][date]['anyOf'])
+
     def test_the_order_of_a_search(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         places = [text.index(f'`{word}`', text.index('one order for all sources')) for word in DOC['words']['search.match']]

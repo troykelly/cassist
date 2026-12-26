@@ -742,18 +742,18 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   or lower level. Four limits are known. Over two connections whose clients send `sentMs`, a Play
   that was sent normally up to 2 seconds before a Stop, and arrives after it, can still begin; the
   longer its connection was silent, the more, for example up to 8 seconds after four hours (section
-  9). To that come the up to 99 milliseconds that the client itself may need before it sends. Another
-  Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has
-  no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
-  arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
-  volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut,
-  what was not saved yet can be lost. After a power cut live sound can then come back by itself, at
-  the level that was last saved. After a crash too, if the note in memory failed; otherwise it stays
-  silent (section 5) until somebody turns it on, and then has that level. A `mute: false` from
-  before a `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply`
-  does the same when the list takes effect. **A `stop` is carried out at once, also if the disk is
-  slow.** Its answer waits at most 2 seconds until that is saved; after that it is a success with
-  the warning `not_saved_yet`. **If the engine could not note in memory either that something is not
+  9). To that come the up to 99 milliseconds that the client itself may need before it sends.
+  Another Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has no
+  stream at that moment, says nothing about its delay: if it was stuck, it counts from its arrival,
+  also after somebody's Stop. And an absolute volume from a client that does not know the volume of
+  now can raise it. The fourth is no mistake of a client: after a crash or a power cut, what was not
+  saved yet can be lost. After a power cut live sound can then come back by itself, at the level
+  that was last saved. After a crash too, if the note in memory failed; otherwise it stays silent
+  (section 5) until somebody turns it on, and then has that level. A `mute: false` from before a
+  `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the
+  same when the list takes effect. **A `stop` is carried out at once, also if the disk is slow.**
+  Its answer waits at most 2 seconds until that is saved; after that it is a success with the
+  warning `not_saved_yet`. **If the engine could not note in memory either that something is not
   saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
   `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
   `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
@@ -1021,35 +1021,35 @@ the others:
    `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age=7776000`, without `Domain`. Its value never
    comes from the browser and never changes during a session, except by a move (point 6). The engine
    keeps only its hash. It is **a paired client like any other:** the same list, the same rights,
-   the same life, and removing it ends open connections at once. **A pairing ends 90 days after its
-   last use, and only the engine decides that:** no client has a date of its own for it, and the
-   present end stands only in `pairings`. What the [v1 API](../v1/README.md) says of a fixed end is
-   no longer valid with this. A browser with a valid session that pairs again ends the old pairing
-   in the same step. **If the new right is smaller, it is refused** with 409 `right_would_shrink`,
-   and the code stays usable: otherwise a code for the tablet, typed into the wrong window, could
-   take `setup` away from the only browser that has it. Whoever wants that sends `leave` first, and
-   uses a code that this browser did not make itself: such a code ends with it. No place for another
-   device: `no_place`; a browser that pairs again needs no new one. Whoever has no `setup` to remove
-   one does it at the computer Cassist runs on, with `cassist-engine player unpair`, or on the page
-   for administrators in Home Assistant. If the disk is slow, 503 comes after about 3 seconds. The
-   answer: `{paired: true, right}`.
+   the same life, and removing it ends open connections at once. **A pairing ends after about 90
+   days without use.** The engine counts the time that it runs, and at most 7 days of each time that
+   it was off. It never goes by the date, so a wrong clock ends no pairing, and one can also last
+   longer. Only the engine decides it: no client has a date of its own for it, and `pairings` says
+   about how many days are left. A browser with a valid session that pairs again ends the old
+   pairing in the same step. **If the new right is smaller, it is refused** with 409
+   `right_would_shrink`, and the code stays usable: otherwise a code for the tablet, typed into the
+   wrong window, could take `setup` away from the only browser that has it. Whoever wants that sends
+   `leave` first, and uses a code that this browser did not make itself: such a code ends with it.
+   No place for another device: `no_place`; a browser that pairs again needs no new one. Whoever has
+   no `setup` to remove one does it at the computer Cassist runs on, with `cassist-engine player
+   unpair`, or on the page for administrators in Home Assistant. If the disk is slow, 503 comes
+   after about 3 seconds. The answer: `{paired: true, right}`.
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
      never `paired: false`. A browser that is paired, but has no access now for another reason than
      its end, such as `limit_unknown`, gets 503 with `no_access_now` and `Retry-After: 60`, here and
-     for `watch`, `request` and `move`. It keeps its cookie. One with `ended_by_clock` counts as not
-     paired until the clock is right. The answer has the usual form of section 9 and, only with this
-     type, `noAccess` beside `error`: `{type, title, status, error, noAccess}`. The word is that of
-     `pairings` in section
+     for `watch`, `request` and `move`. It keeps its cookie. The answer has the usual form of
+     section 9 and, only with this type, `noAccess` beside `error`: `{type, title, status, error,
+     noAccess}`. The word is that of `pairings` in section
      12. A client with a token gets the form of the [v1
      API](../v1/README.md#errors-limits-and-cost), without `error`. **`session` never deletes a
      cookie, also not with `paired: false`,** and a page sends `leave` only after a tap. A pairing
-     can come back, for example when the clock of the computer Cassist runs on was wrong for a
-     while. So a page that is not paired asks `session` again when it is opened or seen, at most
-     once a minute. The page calls it when it is loaded, once a day while it stays open and has a
-     stream, right after `arrive`, and after a `not_paired` or a stream that ended without a reason.
-     So a page that stays open for months does not lose the cookie, and a paired tab that is seen
-     again costs no further request.
+     can come back: a removal that was never saved is undone when the engine restarts. So a page
+     that is not paired asks `session` again when it is opened or seen, at most once a minute. The
+     page calls it when it is loaded, once a day while it stays open and has a stream, right after
+     `arrive`, and after a `not_paired` or a stream that ended without a reason. So a page that
+     stays open for months does not lose the cookie, and a paired tab that is seen again costs no
+     further request.
    - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
      `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
      and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
@@ -1158,9 +1158,8 @@ codes under `errors` in operations.json. `change` is the place in the list, from
 something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
 `current` has the routes to it and its revision now, or in section 13 the whole line. `fields` is
-explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable`, `no_access_now` and
-`clock_changed`, and is left out for all others. Our apps show their own words for a `code` that
-they know.
+explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable` and `no_access_now`,
+and is left out for all others. Our apps show their own words for a `code` that they know.
 
 ## 8. One source for all clients
 
@@ -1487,6 +1486,12 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - `id` is a random value, stable over a restart and a restore. `number` is the one that
   `cassist-engine player paired` shows. It is only to show, never to remove by: after a restore it
   can belong to another device.
+- **`endsAfterDays`: about so many days without use are left,** rounded down, and 0 is less than
+  one. A client says "Ends in about 71 days if it is not used." It computes no date from it, and for
+  a device that is used it stays near 90.
+- `pairedAt` and `lastUsed` are dates only to show, as far as known: they are wrong if the clock of
+  that computer was wrong then, and null if it was never set, or for `lastUsed` if the device has
+  not been used yet. Nothing is decided by them.
 - `claims` is what the device said it is when it paired: `app`, `home_assistant`, `browser`,
   `agent`, `script`, `other`. A display says "says it is ...". `POST /v1/pairing` takes `claims` and
   a `name` of at most 128 bytes, both optional. **Everybody with `view` sees that name,** in the
@@ -1500,9 +1505,7 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
   Cassist does not know what this device may use. It has no access." That happens if an older
   version runs again after a failed update; the device keeps its pairing and hears 503.
-  `ended_by_clock`: the clock of the computer was wrong for a while. A client with a token hears
-  401, a browser counts as not paired (section 6), and its access comes back once the clock is
-  right. An open word: for one that it does not know, a client says "This device has no access now."
+  An open word: for one that it does not know, a client says "This device has no access now."
   Such a device can be removed like any other.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
@@ -1526,17 +1529,8 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
   always given, and ends the one of a device, so that a stolen device cannot block the owner.
-- **While the engine doubts the clock of its computer, it makes no code:** 503 `clock_changed`, with
-  the time left in `retryAfterMs`, at most 10 minutes. A page says "No code can be made yet. Cassist
-  is checking the clock of the computer it runs on. This usually takes up to ten minutes." and below
-  it "about 7 minutes left". The time can grow again if the clock moves once more. So at the end the
-  page asks once more, as long as somebody looks, and never takes a code for granted. If that
-  happens more than twice in an hour, a count helps nobody: then the code is `clock_jumps`, without
-  a time to count down, and `Retry-After: 60` only says when to ask again. A page says "No code can
-  be made now. The clock of the computer Cassist runs on keeps jumping. Check its time setting (time
-  server, battery)." An ordinary start gives neither answer. A code that was made before the doubt
-  is not used up by it: pairing answers 503 `unavailable` meanwhile, and the code still ends after
-  its 5 minutes.
+- No code waits for the clock of the computer Cassist runs on: it lives 5 minutes by the time that
+  the engine runs.
 - The code is in this one answer only, with `Cache-Control: no-store`, never in the `log`. A lost
   answer is not repeated: make another. A page shows the long code only after a click, as text and
   as a QR code that holds just this text, and takes it away when it was used, cancelled or has
