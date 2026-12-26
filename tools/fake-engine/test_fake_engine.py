@@ -1513,6 +1513,19 @@ class Wire(unittest.TestCase):
         self.assertEqual(louder(other)[1], 'not_received')
         self.assertEqual(louder(mine)[0].status, 200)
 
+    def test_a_lost_answer_is_found_without_a_try_left(self):
+        self.begin_page(pairing=True)
+        body, _ = self.pair()
+        paired = dict(self.page)
+        del self.page['Cookie']
+        wrong = {**body, 'code': 'AAAA-AAAA'}
+        said = [self.send('pair', wrong)[1] for _ in range(fake.CODE_TRIES + 1)]
+        self.assertEqual((said[0], said[-1]), ('code_not_valid', 'rate_limited'))
+        response, answer = self.send('pair', body)
+        self.assertEqual(answer, {'paired': True, 'right': 'setup'})
+        self.assertEqual(response.getheader('Set-Cookie').partition(';')[0], paired['Cookie'])
+        self.assertEqual(self.send('pair', {**body, 'retryNonce': 'A' * 43})[1], 'rate_limited')
+
     def test_pairing_again_ends_the_old_pairing(self):
         self.begin_page(pairing=True)
         self.pair()
