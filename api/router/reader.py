@@ -24,7 +24,7 @@ INSIDE = {
     'stillHeard': {'ms': None},
     'fade': {'to': None},
     'health': {'forMs': None, 'message': None},
-    'track': {'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None},
+    'track': {'partOf': None, 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None},
     'queue': {'truncated': False, 'item': None, 'revision': None},
     'modes': {'shuffle': False, 'applies': False},
     'tags': {'title': None, 'artist': None, 'album': None},

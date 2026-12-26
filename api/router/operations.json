@@ -6522,6 +6522,17 @@
     "title": {
      "$ref": "#/defs/name"
     },
+    "partOf": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "The title of the book, or of the podcast, that this file belongs to. Null: none, or not known."
+    },
     "positionMs": {
      "type": "integer",
      "minimum": 0,
