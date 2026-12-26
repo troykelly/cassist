@@ -63,9 +63,16 @@ pub struct Server<C: Crypto> {
 
 impl<C: Crypto> Server<C> {
     /// Right after `server/activate` was sent. `psk` is the key of the connection if the way is
-    /// [`Method::Psk`].
-    pub fn new(crypto: C, channel: Channel, choice: Choice, psk: Option<Secret>, now: i64) -> Self {
-        Self {
+    /// [`Method::Psk`]. `None` if the way does not belong to that key.
+    pub fn new(
+        crypto: C,
+        channel: Channel,
+        choice: Choice,
+        psk: Option<Secret>,
+        now: i64,
+    ) -> Option<Self> {
+        let is_psk = choice.method == Method::Psk;
+        (channel.fits(choice.method) && is_psk == psk.is_some()).then(|| Self {
             crypto,
             channel,
             choice,
@@ -76,7 +83,7 @@ impl<C: Crypto> Server<C> {
             nonce_a: [0; 32],
             code: None,
             until: now.saturating_add(PATIENCE),
-        }
+        })
     }
 
     pub fn is_over(&self) -> bool {
@@ -88,7 +95,8 @@ impl<C: Crypto> Server<C> {
         (!self.is_over()).then_some(self.until)
     }
 
-    /// Ends a pairing for which nobody does anything any more.
+    /// Ends a pairing for which nobody does anything any more. The client hears of it by the next
+    /// activation (§11.3): only a client can give the time as a reason.
     pub fn tick(&mut self, now: i64) -> Option<ServerStep> {
         (!self.is_over() && now >= self.until).then(|| {
             self.state = State::Over;
@@ -145,6 +153,8 @@ impl<C: Crypto> Server<C> {
             // Left over from a pairing before this one.
             Some(index) if index < self.channel.index => return Ok(Vec::new()),
             // The same, but without a number: nothing of this one can come before its beginning.
+            // And after its beginning nothing old can come: messages keep their order, and a
+            // client leaves the old pairing before it begins this one.
             None if self.channel.index > 1 && matches!(self.state, State::Init) => {
                 return Ok(Vec::new());
             }
@@ -154,7 +164,10 @@ impl<C: Crypto> Server<C> {
         if self.is_over() {
             return Ok(Vec::new());
         }
-        self.until = now.saturating_add(PATIENCE);
+        // Whoever only says that it waits gets no more time for it.
+        if !matches!(message, Message::PairPending(_)) {
+            self.until = now.saturating_add(PATIENCE);
+        }
         let state = std::mem::replace(&mut self.state, State::Over);
         match (state, message) {
             (_, Message::PairAbort(abort)) => Ok(vec![ServerStep::Over(abort.reason)]),

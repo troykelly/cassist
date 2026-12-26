@@ -82,6 +82,7 @@ impl Crypto for Toy {
 const CHANNEL: Channel = Channel {
     hash: [9; 32],
     index: 1,
+    key: KeyKind::Sentinel,
 };
 
 fn choice(method: Method) -> Choice {
@@ -93,6 +94,25 @@ fn choice(method: Method) -> Choice {
 
 fn fixed() -> Code {
     Code::typed(Method::StaticCode, "1234-5678").unwrap()
+}
+
+/// The same connection, but with the key that belongs to this way.
+fn keyed(channel: Channel, method: Method) -> Channel {
+    let key = if method == Method::Psk {
+        KeyKind::Pairing
+    } else {
+        KeyKind::Sentinel
+    };
+    Channel { key, ..channel }
+}
+
+fn psk_for(method: Method) -> Option<Secret> {
+    (method == Method::Psk).then_some(Secret([77; 32]))
+}
+
+fn server_on(channel: Channel, method: Method) -> Server<Toy> {
+    let channel = keyed(channel, method);
+    Server::new(Toy(100), channel, choice(method), psk_for(method), 0).unwrap()
 }
 
 /// Both sides, and all that happens to people.
@@ -112,9 +132,10 @@ struct Pair {
 impl Pair {
     fn new(choice: Choice, window: Window, channels: [Channel; 2]) -> Self {
         let mut window = window;
-        let psk = (choice.method == Method::Psk).then_some(Secret([77; 32]));
         let code = (choice.method == Method::StaticCode).then(fixed);
-        let server = Server::new(Toy(100), channels[0], choice, psk, 0);
+        let channels = channels.map(|channel| keyed(channel, choice.method));
+        let psk = psk_for(choice.method);
+        let server = Server::new(Toy(100), channels[0], choice, psk, 0).unwrap();
         let (client, steps) =
             Client::new(Toy(0), channels[1], choice, 5, code, (&mut window, 0), None);
         let mut pair = Self {
@@ -179,6 +200,10 @@ impl Pair {
         panic!("it does not end");
     }
 
+    fn holds_output(&self, now: i64) -> bool {
+        holds_output(&self.window, Some(&self.client), now)
+    }
+
     fn enter(&mut self, code: Code) -> Result<()> {
         let step = self.server.enter(code, 0).expect("nobody asks for a code");
         self.of_server(vec![step]);
@@ -202,20 +227,61 @@ fn wrong() -> Code {
     Code::typed(Method::DynamicCode, "000000").unwrap()
 }
 
+/// Found in review: with the pairing PSK the new key goes over as it is. On a connection with the
+/// key that everybody knows, anybody would get it.
+#[test]
+fn no_way_works_with_the_wrong_key() {
+    let ways = [Method::Psk, Method::StaticCode, Method::DynamicCode];
+    for key in [KeyKind::LongTerm, KeyKind::Pairing, KeyKind::Sentinel] {
+        for method in ways {
+            let channel = Channel { key, ..CHANNEL };
+            let fits = key != KeyKind::LongTerm && keyed(channel, method).key == key;
+            let way = choice(method);
+            let server = Server::new(Toy(100), channel, way, psk_for(method), 0);
+            assert_eq!(server.is_some(), fits, "{key:?} {method:?}");
+            let mut window = Window::open(0);
+            let code = (method == Method::StaticCode).then(fixed);
+            let (client, steps) =
+                Client::new(Toy(0), channel, way, 5, code, (&mut window, 0), None);
+            assert_eq!(client.is_over(), !fits, "{key:?} {method:?}");
+            if !fits {
+                assert!(matches!(
+                    &steps[..],
+                    [
+                        ClientStep::Send(FromClient::PairAbort(_)),
+                        ClientStep::Over(AbortReason::MethodNotSupported)
+                    ]
+                ));
+                assert!(window.admits(6, 0), "it took nobody's place");
+            }
+        }
+    }
+    // The pairing PSK without the key itself, and the other way round.
+    let channel = keyed(CHANNEL, Method::Psk);
+    assert!(Server::new(Toy(100), channel, choice(Method::Psk), None, 0).is_none());
+    let psk = psk_for(Method::Psk);
+    assert!(Server::new(Toy(100), CHANNEL, choice(Method::StaticCode), psk, 0).is_none());
+}
+
 #[test]
 fn all_three_ways_end_with_the_same_key() {
     let mut pair = Pair::new(choice(Method::Psk), Window::default(), [CHANNEL; 2]);
-    assert!(!pair.client.holds_output());
+    assert!(!pair.holds_output(0));
     pair.run().unwrap();
     assert!(pair.is_paired());
 
     let mut pair = Pair::new(choice(Method::StaticCode), Window::open(0), [CHANNEL; 2]);
     pair.run().unwrap();
-    assert!(pair.client.holds_output() && !pair.is_paired());
+    // Also after the time of the window, as long as the pairing runs.
+    assert!(pair.holds_output(400 * SECOND) && !pair.is_paired());
     pair.enter(fixed()).unwrap();
     assert!(pair.is_paired());
     // The window closes with it.
-    assert!(!pair.window.is_open(1));
+    assert!(!pair.window.is_open(1) && !pair.holds_output(1));
+    // While it is open, also before anybody pairs.
+    let nobody: Option<&Client<Toy>> = None;
+    assert!(holds_output(&Window::open(0), nobody, 1));
+    assert!(!holds_output(&Window::default(), nobody, 1));
 
     for format in [CodeFormat::Digits, CodeFormat::QrCode] {
         let way = Choice {
@@ -340,7 +406,7 @@ fn somebody_in_between_gets_nothing() {
 /// A device that steers the code, by choosing its number after it knows ours, is found out.
 #[test]
 fn a_broken_promise_ends_it() {
-    let mut server = Server::new(Toy(100), CHANNEL, choice(Method::DynamicCode), None, 0);
+    let mut server = server_on(CHANNEL, Method::DynamicCode);
     let mut window = Window::open(0);
     let way = choice(Method::DynamicCode);
     let (mut client, steps) = Client::new(Toy(0), CHANNEL, way, 5, None, (&mut window, 0), None);
@@ -439,6 +505,18 @@ fn each_side_can_end_it_and_time_does_too() {
     assert_eq!(pair.server.tick(until - 1), None);
     assert!(pair.server.tick(until).is_some());
     assert_eq!(pair.server.until(), None);
+
+    // Somebody who only says again and again that it waits gets no more time.
+    let mut server = server_on(CHANNEL, Method::StaticCode);
+    let until = server.until().unwrap();
+    for minute in 1..5 {
+        let pending = FromClient::PairPending(super::super::wire::pair::Pending {
+            pairing_index: 1,
+            message: None,
+        });
+        server.take(pending, minute * 60 * SECOND).unwrap();
+    }
+    assert_eq!(server.until(), Some(until));
 }
 
 fn init(index: u32) -> FromClient {
@@ -454,7 +532,7 @@ fn old_answers_are_left_out_and_wrong_ones_close_the_connection() {
         index: 2,
         ..CHANNEL
     };
-    let server = || Server::new(Toy(100), second, choice(Method::StaticCode), None, 0);
+    let server = || server_on(second, Method::StaticCode);
     let retry = || FromClient::PairRetry(super::super::wire::pair::Retry {});
     let mut one = server();
     assert_eq!(one.take(init(1), 0), Ok(vec![]));
@@ -469,10 +547,10 @@ fn old_answers_are_left_out_and_wrong_ones_close_the_connection() {
     assert!(one.is_over());
     assert_eq!(server().take(init(3), 0).unwrap_err().what, What::Sequence);
     // In the first pairing nothing can be old.
-    let mut first = Server::new(Toy(100), CHANNEL, choice(Method::StaticCode), None, 0);
+    let mut first = server_on(CHANNEL, Method::StaticCode);
     assert!(first.take(retry(), 0).is_err());
     // A promise where none belongs, and none where one does.
-    let mut dynamic = Server::new(Toy(100), CHANNEL, choice(Method::DynamicCode), None, 0);
+    let mut dynamic = server_on(CHANNEL, Method::DynamicCode);
     assert!(dynamic.take(init(1), 0).is_err());
 }
 
@@ -484,8 +562,7 @@ fn a_known_key_is_refused() {
         (Secret([77; 32]), false),
         (Secret([78; 32]), true),
     ] {
-        let psk = Some(Secret([77; 32]));
-        let mut server = Server::new(Toy(100), CHANNEL, choice(Method::Psk), psk, 0);
+        let mut server = server_on(CHANNEL, Method::Psk);
         assert_eq!(server.take(init(1), 0), Ok(vec![]));
         let last = FromClient::PairFinalize(ClientFinalize {
             long_term_psk: Some(key),

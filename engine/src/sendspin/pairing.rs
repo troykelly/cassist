@@ -9,11 +9,12 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use client::{Client, ClientStep, Window};
+pub use client::{holds_output, Client, ClientStep, Window};
 pub use server::{Server, ServerStep};
 
 use super::wire::{
     pair::{CodeFormat, Method},
+    server::KeyKind,
     Fault, Raw, Secret,
 };
 use sha2::{Digest, Sha256};
@@ -66,9 +67,21 @@ pub struct Channel {
     pub hash: [u8; 32],
     /// How many pairings the server has asked for since then, this one included.
     pub index: u32,
+    /// The kind of key that fitted in that handshake.
+    pub key: KeyKind,
 }
 
 impl Channel {
+    /// Whether this way belongs to this connection. The pairing PSK hands the new key over as it
+    /// is, so it must never be used where anybody could be at the other end (§11.5).
+    fn fits(&self, method: Method) -> bool {
+        match self.key {
+            KeyKind::Pairing => method == Method::Psk,
+            KeyKind::Sentinel => method != Method::Psk,
+            KeyKind::LongTerm => false,
+        }
+    }
+
     fn sid(&self, round: u32) -> Vec<u8> {
         let mut sid = b"sendspin-pair-pake-v1".to_vec();
         sid.extend(self.hash);

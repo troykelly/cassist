@@ -11,7 +11,7 @@ use super::{
         server::Message,
         Fault, Raw, Secret, Text,
     },
-    commitment, is_same, sentinel, Channel, Code, Crypto, Result, Sealed, Side, MAX_ROUNDS,
+    commitment, is_same, Channel, Code, Crypto, Result, Sealed, Side, MAX_ROUNDS,
 };
 use zeroize::Zeroizing;
 
@@ -110,9 +110,19 @@ pub struct Client<C: Crypto> {
     until: Option<i64>,
 }
 
+/// Whether the sound and the pictures of all servers have to wait (§11.8): while a window is open,
+/// and while a pairing that it let in runs. Otherwise a server could show or speak a code of its
+/// own. `client` is the pairing of this client, if there is one.
+pub fn holds_output<C: Crypto>(window: &Window, client: Option<&Client<C>>, now: i64) -> bool {
+    window.is_open(now)
+        || client.is_some_and(|one| one.is_running() && one.choice.method != Method::Psk)
+}
+
 impl<C: Crypto> Client<C> {
-    /// After an activation that is allowed. `code` is the fixed one, for that way only.
-    /// `message` says what somebody has to do here, if a window is needed first.
+    /// After an activation that is allowed, and that [`Admission`](super::super::rules::Admission)
+    /// has let through: of two pairings at once, the second connection has to go. A way that does
+    /// not belong to the key of the connection is refused here once more. `code` is the fixed one,
+    /// for that way only. `message` says what somebody has to do here, if a window is needed first.
     pub fn new(
         crypto: C,
         channel: Channel,
@@ -133,6 +143,10 @@ impl<C: Crypto> Client<C> {
             code,
             until: None,
         };
+        if !channel.fits(choice.method) {
+            let steps = client.abort(AbortReason::MethodNotSupported);
+            return (client, steps);
+        }
         let mut steps = client.look(window, now);
         if steps.is_empty() {
             let pending = Pending {
@@ -151,12 +165,6 @@ impl<C: Crypto> Client<C> {
     /// Whether it has begun, so that no other server may disturb it.
     pub fn is_running(&self) -> bool {
         !matches!(self.state, State::Pending | State::Over)
-    }
-
-    /// Whether the sound and the pictures of servers have to wait, together with
-    /// [`Window::is_open`].
-    pub fn holds_output(&self) -> bool {
-        self.is_running() && self.choice.method != Method::Psk
     }
 
     /// Call it when a window opens: a pairing that waits for that begins now.
@@ -325,8 +333,6 @@ impl<C: Crypto> Client<C> {
     }
 
     fn new_key(&mut self) -> Secret {
-        let key = Secret(self.crypto.random());
-        debug_assert!(key != sentinel());
-        key
+        Secret(self.crypto.random())
     }
 }
