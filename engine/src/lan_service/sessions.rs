@@ -2,10 +2,12 @@ use super::{
     http::{Problem, Reply},
     State,
 };
+#[cfg(test)]
+use crate::lan::ClockSample;
 use crate::{
     lan::{
-        Authenticated, ClockSample, ControllerId, InvalidScope, Operation, Permission, Scope,
-        Secret, SessionAuthority,
+        Authenticated, ControllerId, InvalidScope, Operation, Permission, Scope, Secret,
+        SessionAuthority,
     },
     session_control::{self as core, Control, Edit, Session, MAX_AGE},
 };
@@ -750,8 +752,8 @@ impl Sessions {
         }
         let before = index.map(|i| Self::refs(&self.control.sessions[i]));
         let now = if let Some((_, deadline, state)) = app {
-            let fresh = ClockSample::now()?;
-            if fresh.monotonic >= user.deadline() || !state.identity.valid_at(fresh.unix_seconds) {
+            let fresh = state.now()?;
+            if fresh.monotonic >= user.deadline() {
                 return Err(Problem::Unauthenticated);
             }
             if fresh.monotonic >= deadline {
@@ -985,10 +987,7 @@ pub(super) fn dispatch(
     body: &[u8],
 ) -> Result<Reply, Problem> {
     let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
-    }
+    let now = state.now()?;
     let user = authority.authenticate(now, bearer)?;
     let auth = user.authorize(Operation::ReadEngine)?;
     let mut sessions = state
@@ -1051,8 +1050,8 @@ pub(super) fn app_command(
             TryLockError::WouldBlock => Problem::RateLimited,
             TryLockError::Poisoned(_) => Problem::Unavailable,
         })?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) || now.monotonic >= user.deadline() {
+    let now = state.now()?;
+    if now.monotonic >= user.deadline() {
         return Err(Problem::Unauthenticated);
     }
     let pre = Preconditions {
@@ -1100,10 +1099,7 @@ pub(super) struct CapabilityScope {
 
 pub(super) fn capabilities(state: &State, bearer: &Secret) -> Result<CapabilityScope, Problem> {
     let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
-    }
+    let now = state.now()?;
     let user = authority.authenticate(now, bearer)?;
     let auth = super::app_client(&user)?;
     if super::only_player(&user) {

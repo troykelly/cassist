@@ -734,9 +734,7 @@ async fn confirmed(
         Request::Pair { .. }
         | Request::PairBrowser { .. }
         | Request::Paired {}
-        | Request::Unpair { .. }
-        | Request::Backup { .. }
-        | Request::BackedUp { .. } => true,
+        | Request::Unpair { .. } => true,
         Request::List { .. }
         | Request::Play { .. }
         | Request::Pause {}
@@ -819,7 +817,7 @@ async fn execute(
             // Before the player is locked: a paired device may hold a lock of
             // the service while it asks the player.
             let lan = match &shared.lan {
-                Some(lan) => lan.full_report().await,
+                Some(lan) => lan.report(),
                 None => shared.off.as_ref().and_then(Off::report),
             };
             let player = lock_player(shared);
@@ -865,8 +863,6 @@ async fn execute(
         }
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
-        Request::Backup { file } => return Ok(network(shared)?.backup(file).await),
-        Request::BackedUp { time } => return Ok(network(shared)?.backed_up(time).await),
     };
     carry_out(shared, permit, command)
         .await

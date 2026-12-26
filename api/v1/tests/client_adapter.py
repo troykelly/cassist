@@ -187,8 +187,9 @@ def with_trusted_pairing(envelope, verified_connect):
     """Validate the handoff before a caller can start TLS or disclose the grant.
 
     Call only with an authenticated out-of-band envelope. verified_connect must
-    verify TLS origin/SAN, possession, validity and the out-of-band SPKI pin before
-    sending anything sensitive. It receives only the origin and pin, not the grant.
+    verify TLS origin/SAN, possession and the out-of-band SPKI pin before sending
+    anything sensitive. The dates of the certificate do not count for who has the pin.
+    It receives only the origin and pin, not the grant.
     Return the verified connection and the grant separately for the exchange.
     """
     check_named('PairingGrantEnvelope', envelope)
