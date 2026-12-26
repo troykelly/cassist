@@ -1136,21 +1136,23 @@ keeps others out, and is checked before anything is read from the cookie or coun
   apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
   without both. **A `stop` that names no stream ends every stream of this browser, before it is
   carried out,** with `resync_required`: so every `play` that this browser sent before and that the
-  Stop has overtaken counts as too old, and starts nothing after it. **For 10 seconds after such a
-  Stop this also holds for a command that names no stream:** the engine cannot see which of the two
-  was sent first. What makes it quieter is done, anything else gets `not_received`. The page then
-  begins its stream anew, and sends such a command again only if the person did not press Stop after
-  it. An `apply` with a `stop` counts like such a Stop. All of this does not hold for a Stop that
-  was carried out before, for one with `ask` or `check`, and for one with an old `engineInstance`.
-  Each tab then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport`
-  and `output`,** because a browser may send a `POST` a second time by itself if a kept connection
-  breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
-  a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
-  all its tabs together:** 4 open requests, one more place for a `stop` and one for a `search`, 16
-  `browse` and 24 requests in any second; a `stop` is free of the last. More gets `rate_limited`.
-  The engine works on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8
-  before it says that nothing came. A slider has at most one step on its way. A connection for
-  requests rests at least 60 seconds before the engine closes it.
+  Stop has overtaken counts as too old, and starts nothing after it. **For 10 seconds after EVERY
+  Stop of a browser, with or without a stream, its commands that name no stream count as too old
+  too:** the engine cannot see which of the two was sent first. What makes it quieter is done,
+  anything else gets `not_received`; `check` is not concerned. The page then begins its stream at
+  once, without the usual pause, and sends such a command again only if the person did not press
+  Stop after it. An `apply` with a `stop` counts like a Stop; a `pause` does not. All of this does
+  not hold for a Stop that was refused, for one that was carried out before, for one with `ask` or
+  `check`, and for one with an old `engineInstance`. Each tab then begins its stream anew. **A page
+  sends a `requestId` with every `apply`, `transport` and `output`,** because a browser may send a
+  `POST` a second time by itself if a kept connection breaks. Only the steps of a slider go without:
+  they are always absolute values, never "5 more", so a repeated one does no harm. **The limits are
+  those of WebSocket, counted for each paired browser, all its tabs together:** 4 open requests, one
+  more place for a `stop` and one for a `search`, 16 `browse` and 24 requests in any second; a
+  `stop` is free of the last. More gets `rate_limited`. The engine works on one for at most 5
+  seconds, then it answers `deadline_exceeded`; a page waits 8 before it says that nothing came. A
+  slider has at most one step on its way. A connection for requests rests at least 60 seconds before
+  the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
