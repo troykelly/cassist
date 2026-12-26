@@ -687,7 +687,8 @@ had a live watch is not retried.
   or HTTP.
 - After each successful upgrade, check the hello, register one watch, and replace all
   old state with its snapshot. Never replay a command, event, acknowledgement or cursor.
-- **Stop**, and wait for the user or trusted local administration, on: `401`; a wrong
+- **Stop**, and wait for the user or trusted local administration, on: `401`, but see
+  [below](#after-a-401); a wrong
   certificate, origin or pin; an upgrade reply or hello that breaks the base protocol;
   a missing echo; `not_found`; or when the user disables the player. Exception: a client
   that may follow a new address does not stop because of a wrong certificate or pin. It
@@ -712,11 +713,33 @@ new address.
 
 An engine that keeps its pairings across restarts must answer `503` with `Retry-After`,
 and **never `401`**, while it is still loading them or cannot read them. It cannot know
-then that a bearer is wrong, and `401` would make every client stop for good. A client
+then that a bearer is wrong, and `401` would tell every owner that the pairing has ended. A client
 that gets `503` keeps its credential and follows the delays above.
 
 The pin and the bearer prove the engine, not the instance. If either fails, the client
 adopts nothing, and stops unless the exception above applies.
+
+#### After a 401
+
+A `401` can be untrue for a while: if the clock of the computer Cassist runs on is far
+ahead for a night, the pairings end, and they come back once it is right again. So a
+client keeps the credential, says that access has ended, and may try the same one again:
+
+- **By itself** one hour after the last try, plus a random 0 to 50%, and only for 14 days
+  after the first of these answers. It stores the time of that answer with the pairing,
+  so that a restart does not begin the 14 days anew.
+- **When a person opens the app or asks for it,** also after the 14 days, but at most once
+  a minute.
+- Only for a pairing that has had a live player watch, and never while a person is
+  entering a new code. An app on a phone tries only while it is in use, and never wakes up
+  for this.
+- Each try makes the whole check of the certificate first, and sends nothing to an address
+  with another key.
+- What the client says stays until a try works, and then goes. Any other answer than
+  success changes neither the text nor the 14 days.
+- A new pairing, or removing this one, ends the tries and deletes the stored time.
+
+A device that was really removed stays refused. These tries cost one connection an hour.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and
