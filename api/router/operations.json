@@ -1308,7 +1308,7 @@
      },
      "saved": {
       "$ref": "#/defs/word",
-      "description": "Left out: saved. not_on_disk: what is new holds now, and is gone after a restart."
+      "description": "Left out: saved. not_on_disk: something named here holds now, and is gone after a restart. still_saving: done, but after a power cut it could be as before."
      },
      "repeated": {
       "type": "boolean"
@@ -7510,6 +7510,10 @@
       }
      ]
     },
+"temporary": {
+ "type": "boolean",
+ "description": "It is gone after a restart."
+},
     "whole": {
      "const": true,
      "description": "In watch and changes: this entry replaces what you have."

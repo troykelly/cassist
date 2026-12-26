@@ -34,7 +34,7 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 | `buses` | `id`, `name`, `media`, `channels`, `createdBy`, `state`, `reason`, `revision` |
 | `outputs` | `id`, `name`, `kind`, `media`, `channels`, `available`, `connection`, `reason`, `listeners`, `members`, `volume`, `volumeUnread`, `can`, `delayMs`, `sync`, `syncInSeconds`, `exactSync`, `stillHeard`, `correctionMs`, `correctionRange`, `health`, `revision` |
 | `groups` | `id`, `name`, `outputs: [ids]`, `together`, `volume`, `createdBy`, `revision` |
-| `routes` | `id`, `from`, `to`, `media`, `gain`, `mute`, `fade`, `state`, `reason` |
+| `routes` | `id`, `from`, `to`, `media`, `gain`, `mute`, `fade`, `state`, `reason`, `temporary` |
 
 - `media` is `["audio"]` for now, so that video needs no new form later.
 - Input `state`: `stopped`, `playing`, `paused`, `failed` for a player, a `url` and an
@@ -496,15 +496,18 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     `not_reachable`. **The engine then works from memory, and settings are lost at its next start.**
     Music, volumes and routes go on. New routes, temporary inputs such as an announcement, and the
     player that a `playHere` needs are still made, with ids that need no disk. The answer then has
-    `saved: "not_on_disk"`, once for the whole list: it holds now, and is gone after a restart, also
-    if the disk works again before that. Such a player is `temporary`, but it is not removed while
-    the engine runs only because it has ended. A client says so once, and again only if saving has
-    worked in between, so once for each time that `settingsKept` is there: "This works now, but
-    Cassist could not save it. After a restart of Cassist it is gone." For an input that was asked
-    for as `temporary` it says nothing. No client can see it by the form of an `id`. Only lasting
-    set-up is refused with `settings_not_kept`: a `createInput` that is not temporary, `createBus`,
-    `createGroup`, and what section 13 changes. Every client says so as long as it lasts; it can
-    come and go while the engine runs.
+    `saved: "not_on_disk"`, one word for the whole list, and so has every later `apply` that names
+    such a thing, also after the disk works again. The route or the input itself has `temporary:
+    true`, so that every client sees it, also after a reload: it holds now, and is gone after a
+    restart, also if the disk works again before that. Such a player is `temporary`, but it is not
+    removed while the engine runs only because it has ended. A client says so once, and again only
+    if saving has worked in between, so once for each time that `settingsKept` is there: "This works
+    now, but Cassist could not save it. After a restart of Cassist it is gone." After that it only
+    shows quietly at the route: "Not saved. Gone after a restart of Cassist." For an input that was
+    asked for as `temporary`, and for its routes, it says nothing. No client can see it by the form
+    of an `id`. Only lasting set-up is refused with `settings_not_kept`: a `createInput` that is not
+    temporary, `createBus`, `createGroup`, and what section 13 changes. Every client says so as long
+    as it lasts; it can come and go while the engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
@@ -608,7 +611,11 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   doubt it is silent. A `mute: false` from before a `stop` begins nothing: in a stopped room it
   changes only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop`
   is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that
-  is saved; after that it is a success with the warning `not_saved_yet`.
+  is saved; after that it is a success with the warning `not_saved_yet`. **An `apply` waits in the
+  same way** if it makes live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute:
+  true` or a smaller `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for
+  the whole list: done, but after a power cut it could be as before. If both are true, `not_on_disk`
+  counts.
 
 ## 4. The aim for outputs
 

@@ -15,7 +15,7 @@ USUAL = {
     'outputs': {**SOUND, 'available': True, 'reason': None, 'listeners': None, 'members': None, 'volume': None, 'volumeUnread': False, 'can': [], 'delayMs': None,
                 'sync': None, 'syncInSeconds': None, 'exactSync': None, 'stillHeard': None, 'correctionMs': 0, 'correctionRange': None},
     'groups': {'outputs': [], 'together': False, 'volume': None, 'createdBy': None},
-    'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None},
+    'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None, 'temporary': False},
 }
 del USUAL['routes']['channels']  # A route has none.
 PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skipped': None, 'sleep': None}
