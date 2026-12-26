@@ -22,4 +22,4 @@ No account, no advertising, no tracking. The app sends your data only to your ow
 Good to know
 • The sound comes from the computer, not from the phone.
 • The app works only in your local network, not from outside.
-• A pairing ends after some time, usually 30 days. Then you pair again.
+• A pairing ends 90 days after this phone last used it. Then you pair again.
