@@ -345,9 +345,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     for each member, and the other way round; for live sound, a bus and an announcement, `stop` in
     one member then ends the route to the group, so all its rooms are silent, with the warning
     `whole_group`, and a client says so. If they are not known, and such a group plays now, but is
-    not itself the `output`: the warning `may_still_play`. An answer has one warning;
-    `may_still_play` goes before the others, then `still_silent_after_crash`, then `not_guarded_yet`
-    or `not_saved_yet`, and `age_missing` comes last.
+    not itself the `output`: the warning `may_still_play`. There is one warning in an answer of
+    `transport`, and one in each result of `apply`. If there could be more, the first of these
+    counts: `may_still_play`, `whole_group`, `still_silent_after_crash`, `members_unknown`,
+    `live_goes_on`, `not_guarded_yet`, `not_saved_yet`, `age_missing`.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
@@ -741,27 +742,27 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
   arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
   volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut,
-  what was not saved yet can be lost. After a power cut live sound can then come back by itself, as
-  loud as before; after a crash it stays silent (section 5), and is as loud as before for whoever
-  turns it on. A `mute: false` from before a `stop` begins nothing: in a stopped room it changes
-  only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop` is
-  carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that is
-  saved; after that it is a success with the warning `not_saved_yet`. **If the engine could not note
-  in memory either that something is not saved,** section 5 cannot help after a crash, and the word
-  is `not_guarded_yet` in place of `not_saved_yet`. **An `apply` waits in the same way** if it makes
-  live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller
-  `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for the whole list:
-  done, but not on the disk yet. After a crash or a power cut the change itself can be lost. After a
-  crash live sound stays silent all the same (section 5), unless the note in memory failed too;
-  whoever then turns it on hears it as it was before the change. If something in the list is
-  `not_on_disk`, `saved` says that. **If the note in memory failed, an `apply` has the warning
-  `not_guarded_yet` too, whatever `saved` says:** at the first result that made live sound quieter
-  and has no warning that goes before it. If each of them has one, it is missing: a known gap.
-  `not_saved_yet` never comes in an `apply`; `saved` says that. **`still_saving`, `not_saved_yet`
-  and `not_guarded_yet` speak of the moment of the answer.** No news says that it is saved now, and
-  a client does not ask for it: it shows the sentence only together with its message about this
-  change, and both go together. If saving does not work at all, `settingsKept` comes, and that is
-  news.
+  what was not saved yet can be lost. After a power cut live sound can then come back by itself, at
+  the level that was last saved. After a crash too, if the note in memory failed; otherwise it stays
+  silent (section 5) until somebody turns it on, and then has that level. A `mute: false` from
+  before a `stop` begins nothing: in a stopped room it changes only the mute. A `stop` in an `apply`
+  does the same when the list takes effect. **A `stop` is carried out at once, also if the disk is
+  slow.** Its answer waits at most 2 seconds until that is saved; after that it is a success with
+  the warning `not_saved_yet`. **If the engine could not note in memory either that something is not
+  saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
+  `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
+  `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
+  time, it has `saved: "still_saving"` for the whole list: done, but not on the disk yet. After a
+  crash or a power cut the change itself can be lost. After a crash live sound stays silent all the
+  same (section 5), unless the note in memory failed too; whoever then turns it on hears it as it
+  was last saved. If something in the list is `not_on_disk`, `saved` says that. **If the note in
+  memory failed, an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:** at the
+  first result that made live sound quieter and has no warning that goes before it. If each of them
+  has one, it is missing: a known gap. `not_saved_yet` never comes in an `apply`; `saved` says that.
+  **`still_saving`, `not_saved_yet` and `not_guarded_yet` speak of the moment of the answer.** No
+  news says that it is saved now, and a client does not ask for it: it shows the sentence only
+  together with its message about this change, and both go together. If saving does not work at all,
+  `settingsKept` comes, and that is news.
 
 ## 4. The aim for outputs
 

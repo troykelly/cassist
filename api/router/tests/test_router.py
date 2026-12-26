@@ -494,7 +494,7 @@ class Router(unittest.TestCase):
 
     def test_a_silence_that_a_crash_can_end_is_told_by_apply_too(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
-        for rule in ('an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:**', '`not_saved_yet` never comes in an `apply`', 'are as they were last SAVED', 'the change itself can be lost'):
+        for rule in ('an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:**', '`not_saved_yet` never comes in an `apply`', 'are as they were last SAVED', '`may_still_play`, `whole_group`, `still_silent_after_crash`, `members_unknown`, `live_goes_on`, `not_guarded_yet`, `not_saved_yet`, `age_missing`', 'the change itself can be lost'):
             self.assertIn(rule, text)
         warned = [case['body'] for case in EXAMPLES['apply']['answer']['valid'] if any((one.get('warning') or {}).get('code') == 'not_guarded_yet' for one in case['body']['results'])]
         self.assertEqual({one['saved'] for one in warned}, {'still_saving', 'not_on_disk'})

@@ -1378,7 +1378,7 @@
      },
      "saved": {
       "$ref": "#/defs/word",
-      "description": "Left out: saved. not_on_disk: something named here holds now, and is gone after a restart. still_saving: done, but not on the disk yet; after a crash or a power cut the change can be lost. If a crash alone can bring live sound back, a result has the warning not_guarded_yet."
+      "description": "Left out: saved. not_on_disk: something named here holds now, and is gone after a restart. still_saving: done, but not on the disk yet; after a crash or a power cut the change can be lost. If a crash alone can bring live sound back, also with not_on_disk, the first result that made it quieter and has no warning before it in rank says not_guarded_yet; if none has room, it is missing."
      },
      "repeated": {
       "type": "boolean"
