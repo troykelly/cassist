@@ -28,7 +28,18 @@ pub(in crate::lan_service) struct Fixture {
 
 impl Fixture {
     pub(in crate::lan_service) fn new() -> Self {
-        Self::with(&rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap())
+        Self::below(&std::env::temp_dir())
+    }
+
+    /// For a test in which a save has only about a second. On a busy disk, a single one can
+    /// take longer. In memory, it waits only for what the test itself holds.
+    fn in_memory() -> Self {
+        Self::below(std::path::Path::new("/dev/shm"))
+    }
+
+    fn below(parent: &std::path::Path) -> Self {
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        Self::with(&params, parent)
     }
 
     /// Its certificate is valid for ten days, and ended a year ago or begins in a year.
@@ -42,13 +53,13 @@ impl Fixture {
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         params.not_before = time(begins);
         params.not_after = time(begins + 10 * 24 * 60 * 60);
-        Self::with(&params)
+        Self::with(&params, &std::env::temp_dir())
     }
 
-    fn with(params: &rcgen::CertificateParams) -> Self {
+    fn with(params: &rcgen::CertificateParams, parent: &std::path::Path) -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
-        let path = std::env::temp_dir().join(format!(
+        let path = parent.join(format!(
             "cassist-synthetic-service-{:032x}",
             u128::from_ne_bytes(nonce)
         ));
@@ -1223,7 +1234,7 @@ fn the_address_of_a_device_is_forgotten_when_it_is_removed() {
 #[test]
 fn a_late_pairing_on_a_slow_disk_gets_its_answer() {
     let real = RealPlayer::new();
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let service = real.start(&fixture).unwrap();
     let grant = player(&service);
     let request = redeem_request(&service, &secret(&grant), 1);
@@ -1248,7 +1259,7 @@ fn a_late_pairing_on_a_slow_disk_gets_its_answer() {
 #[test]
 fn a_late_browser_on_a_slow_disk_gets_its_answer_and_is_known() {
     let real = RealPlayer::new();
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let service = real.start(&fixture).unwrap();
     let code = service.issue_browser_code(Permission::Control, false);
     let code = code.unwrap_or_else(|error| panic!("{error:?}")).code;
@@ -2148,7 +2159,7 @@ fn a_new_try_never_gets_the_result_of_one_that_has_ended() {
 /// Two others are being saved. A right code waits for its turn, and is not turned away.
 #[test]
 fn a_right_code_waits_for_its_turn_at_the_disk() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let service = fixture.start().unwrap();
     let grants = [player(&service), player(&service), player(&service)];
     let slots = &pairings(&service).redeems;
