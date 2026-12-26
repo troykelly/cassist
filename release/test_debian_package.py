@@ -330,9 +330,11 @@ class FileTests(unittest.TestCase):
         engine = SOURCE.parents[1] / "engine/src"
         known = {name for names in FILES.values() for name in names}
         found = set()
-        for path in ("local_player/identity.rs", "local_player/identity/restore.rs", "acme/store.rs",
-                     "local_player/audio/frames/cache.rs", "local_player/protocol.rs", "local_player/confirm.rs",
+        for path in ("guard/identity.rs", "guard/identity/restore.rs", "guard/confirm.rs", "acme/store.rs",
+                     "local_player/audio/frames/cache.rs", "local_player/protocol.rs",
                      "local_player/volume.rs", "local_player/backup/spool.rs"):
+            if not (engine / path).exists():  # Before the move to "guard".
+                path = path.replace("guard/", "local_player/")
             found |= {name for name in re.findall(r'(?m)^(?:pub\([a-z:]+\) )?const \w+: &str = "([a-z][a-z.-]*)";',
                                                   (engine / path).read_text())}
         self.assertGreaterEqual(len(found), 18)
