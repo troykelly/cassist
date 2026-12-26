@@ -479,7 +479,7 @@ class Router(unittest.TestCase):
         for word in ('a `route` for this pair', 'to a group with this room', 'a `crossfade` with the line as `in`', 'no `setRoute`', 'no `setRoutes`', 'no `setGroup`'):
             self.assertIn(word, rule)
         silent = [route for case in EXAMPLES['state']['answer']['valid'] for route in case['body'].get('routes', []) if route.get('reason') == 'silent_after_crash']
-        self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)])
+        self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)] * 2)
 
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():

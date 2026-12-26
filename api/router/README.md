@@ -77,8 +77,11 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   what is wrong although it may play. **`unknown`, if a kind can measure nothing, such as plain
   multicast; a client never shows that as good.** An output that nobody uses is `unknown` too,
   unless it was measured. More on request: `details` in section 3.
-- **A route sounds only if its `state` is `playing`.** With any other one, also one that a client
-  does not know, it is shown as silent, whatever its `reason` says or does not say.
+- **A route sounds only if its `state` is `playing` and `mute` is false.** With any other `state`,
+  also one that a client does not know, it is shown as silent, whatever its `reason` says or does
+  not say. `mute` changes no `state`: a muted route of something that plays is `playing` with `mute:
+  true`, and is shown as muted. A route from a bus into which nothing sounds is `waiting`, without a
+  `reason` of its own: the client finds the reason at the routes into that bus.
 - **Open words,** with those known today under `words` in operations.json (`[a-z][a-z0-9_]{0,63}`)
   in `kind`, `state`, `connection`, `reason`, `sync`, `can`, `code` and the `error` of `preparing`.
   A client shows a general text for one that it does not know.
@@ -700,7 +703,8 @@ longer *lead*). The design:
     else ends it: no `setRoute`, also not with `mute: false`, no `setRoutes`, no `setGroup`, no
     volume, no command for another line or room, and no further restart. After it, a route that
     somebody had muted is still muted, and a client says so. If the line goes into a bus, the pair
-    is line and bus, and it comes back in every room of that bus.
+    is line and bus, so the reason stands at that route and the button at the room sends it: the
+    line comes back in every room of that bus, and a client says so before the tap.
   - **No client sends a `route` by itself,** neither after a reconnect nor after a new
     `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
     wish of a person. An AI agent sends it only if the person asked for that sound in the
