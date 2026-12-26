@@ -360,6 +360,7 @@
  "output": {
   "request": {
    "valid": [
+    {"note": "A slider goes down: nobody gets louder by it", "body": {"id": "out-kitchen", "percent": 60, "onlyDown": true}},
     {"note": "A slider goes up", "body": {"id": "out-kitchen", "percent": 60, "expect": {"out-kitchen": "k-1"}}},
     {"note": "Volume of an output or a group", "body": {"id": "grp-1", "percent": 60}},
     {"note": "Play this output earlier", "body": {"id": "out-kitchen", "correctionMs": -120}},

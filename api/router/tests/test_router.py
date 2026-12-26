@@ -506,6 +506,17 @@ class Router(unittest.TestCase):
             if kinds == {('transport', 'stop')}:
                 self.assertNotIn('expect', case['body'], case['note'])
 
+    def test_a_step_down_makes_nobody_louder(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('has `onlyDown: true`:** it never makes any room louder', text)
+        self.assertIn('stays silent after it, unless the `route` itself', text)
+        for case in EXAMPLES['output']['request']['valid']:
+            self.assertFalse(case['body'].get('onlyDown') and 'expect' in case['body'], case['note'])
+        volume, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'setVolume']
+        self.assertIn('onlyDown', volume['properties'])
+        self.assertIn('hidden_part_missing', DOC['words']['field.error'])
+        self.assertNotIn('hidden_part_missing', DOC['words']['field.confirm'])  # Nobody can say yes to it.
+
     def test_a_secret_never_travels_without_its_destination(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         self.assertIn('**A secret never travels without its destination.**', text)

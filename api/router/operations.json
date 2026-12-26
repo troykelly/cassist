@@ -1336,6 +1336,9 @@
         },
         "mute": {
          "type": "boolean"
+        },
+        "reason": {
+         "$ref": "#/defs/word"
         }
        },
        "required": [
@@ -2172,16 +2175,20 @@
      "id": {
       "$ref": "#/defs/id"
      },
+     "onlyDown": {
+      "type": "boolean",
+      "description": "For a step down: no room gets louder by it, also if somebody turned it down meanwhile. Never with expect."
+     },
      "expect": {
       "type": "object",
       "additionalProperties": {
        "$ref": "#/defs/at"
       },
-      "maxProperties": 1,
+      "maxProperties": 400,
       "propertyNames": {
        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
       },
-      "description": "Only with percent, for a slider that goes up: this output or group and the revision that was shown when the finger went down."
+      "description": "Only with percent, for a slider that goes up: the revisions shown when the finger went down, of this output, or of the group and its outputs, and of the inputs shown there. Compared only if a room would get louder."
      },
      "percent": {
       "type": "integer",
@@ -6534,6 +6541,7 @@
    "secret_not_readable",
    "credentials_in_address",
    "no_passwords_yet",
+   "hidden_part_missing",
    "hidden_part",
    "locked",
    "wrong_type"
@@ -9115,6 +9123,10 @@
       },
       "output": {
        "$ref": "#/defs/idOrRef"
+      },
+      "onlyDown": {
+       "type": "boolean",
+       "description": "For a step down: no room gets louder by it."
       },
       "percent": {
        "type": "integer",
