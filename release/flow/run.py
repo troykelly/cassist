@@ -190,7 +190,7 @@ def make_record(state, git, version, commit, files, run, jobs, blockers):
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
     if None not in entry["formats"].values():  # The next release must be able to list it.
-        blockers.attempt(records.public_engines, [*approved_before(git, version), entry])
+        blockers.attempt(lambda: records.public_engines([*approved_before(git, version), entry]))
     if not blockers:  # Otherwise it only repeats what is known.
         blockers.attempt(records.parse, records.encode(entry))
         blockers.attempt(records.check_texts, entry)
