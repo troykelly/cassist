@@ -34,8 +34,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "local_player/disk.rs"]
-mod disk;
 #[path = "local_player/network.rs"]
 mod network;
 #[path = "local_player/source.rs"]
@@ -237,8 +235,8 @@ struct Fixture {
 impl Fixture {
     /// Prepares directories and stubs without starting a server.
     fn idle() -> Self {
-        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         use nix::sys::statvfs::{statvfs, FsFlags};
+        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let name = format!(
             "cassist-player-{}-{}",
             std::process::id(),
@@ -246,7 +244,7 @@ impl Fixture {
         );
         let mut private = fs::DirBuilder::new();
         private.mode(0o700);
-        // The stubs must run here. Unlike the backup, they can live in memory.
+        // The stubs can live in memory, but the mount must allow execution.
         let create = |parent: &Path| {
             if statvfs(parent).ok()?.flags().contains(FsFlags::ST_NOEXEC) {
                 return None;
@@ -270,7 +268,7 @@ impl Fixture {
             reports_fail: false,
             _serial: serial,
         };
-        // In memory, as with systemd: a backup needs that.
+        // In memory, as with systemd. TMPDIR can itself be /dev/shm.
         private.create(&fixture.runtime).unwrap();
         // As if somebody had set it. Only then does the output get the samples as they are.
         let own = fixture.runtime.join("cassist");
