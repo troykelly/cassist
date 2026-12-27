@@ -29,7 +29,6 @@ DIAGNOSTIC_UNITS = ('ConnectionRoutePolicy', 'DirectLocalSession', 'ForegroundLi
                     'LocalOrigin', 'PairingClient', 'QueueCommand', 'SelectionEvents', 'SessionWatch',
                     'SimulatedWorkspace', 'WatchJson', 'WatchSocket')
 DIAGNOSTIC_OWNERS = frozenset(NAMESPACE + name for name in DIAGNOSTIC_UNITS)
-SIMULATION_LAUNCHER = 'SimulationActivity.java'
 PKG = re.compile(rb'[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+')
 ANDROID = 'http://schemas.android.com/apk/res/android'
 SYNTHETIC = 'example.synthetic.diagnostic'
@@ -775,7 +774,7 @@ def make_system_image(work, core, jrt, jdk_version, invoke):
 def diagnostic_sources(root, tracked, read_blob):
     """Observe the shared inventory, but compile only the explicit diagnostic units."""
     directory = root / 'android/app/src/main/java' / NAMESPACE
-    expected = {directory / (unit + '.java') for unit in DIAGNOSTIC_UNITS} | {directory / SIMULATION_LAUNCHER}
+    expected = {directory / (unit + '.java') for unit in DIAGNOSTIC_UNITS}
     files = set(directory.iterdir())
     require(files == expected and tracked == {p.relative_to(root).as_posix() for p in expected},
             'unexpected Java source inventory')

@@ -68,21 +68,19 @@ class DebugApk(unittest.TestCase):
             source = root / 'android/app/src/main/java' / d.NAMESPACE
             source.mkdir(parents=True)
             inputs = {source / (name + '.java'): b'fixture' for name in d.DIAGNOSTIC_UNITS}
-            launcher = source / d.SIMULATION_LAUNCHER
             for path, data in inputs.items():
                 path.write_bytes(data)
-            launcher.write_bytes(b'not compiled')
-            tracked = {p.relative_to(root).as_posix() for p in (*inputs, launcher)}
+            tracked = {p.relative_to(root).as_posix() for p in inputs}
             snapshot = d.diagnostic_sources(root, tracked, lambda path: inputs[root / path])
             self.assertEqual(snapshot, {p.name: data for p, data in inputs.items()})
-            extra = source / 'Other.java'
+            extra = source / 'SimulationActivity.java'
             extra.write_bytes(b'not reviewed')
             with self.assertRaisesRegex(d.Refused, 'unexpected Java source inventory'):
                 d.diagnostic_sources(root, tracked | {extra.relative_to(root).as_posix()}, lambda _: b'fixture')
             extra.unlink()
             with self.assertRaisesRegex(d.Refused, 'diagnostic source differs from committed input'):
                 d.diagnostic_sources(root, tracked, lambda _: b'wrong')
-            for path in (launcher, next(iter(inputs))):
+            for path in inputs:
                 data = path.read_bytes()
                 path.unlink()
                 with self.assertRaisesRegex(d.Refused, 'unexpected Java source inventory'):

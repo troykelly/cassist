@@ -52,7 +52,7 @@ T = f'''N: android={d.ANDROID} (line=1)
 
 class SimulationTests(unittest.TestCase):
     def test_whole_word_up_uses_measured_native_label(self):
-        activity = Path(__file__).resolve().parents[2] / (s.JAVA + 'SimulationActivity.java')
+        activity = Path(__file__).resolve().parents[2] / s.LAUNCHER
         source = activity.read_text(encoding='utf-8')
         header = source.split('class SimulationHeader extends LinearLayout', 1)[1].split('private TextView modeLabel()', 1)[0]
         self.assertIn('label.getLineCount() > 2', header)
@@ -127,7 +127,7 @@ class SimulationTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             sim = s.Simulation()
             sim.root = Path(directory)
-            inputs = {s.MANIFEST: M, s.JAVA + 'SimulationActivity.java': b'public synthetic activity',
+            inputs = {s.MANIFEST: M, s.LAUNCHER: b'public synthetic activity',
                       s.JAVA + 'SimulatedWorkspace.java': b'public synthetic model'}
             for name, content in inputs.items():
                 path = sim.root / name

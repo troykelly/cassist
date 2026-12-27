@@ -363,7 +363,8 @@ jobs:
               control = json.loads(diagnostic.read_text(encoding='ascii'))
               manifest = 'android/app/src/main/AndroidManifest.xml'
               java = 'android/app/src/main/java/app/cassist/android/'
-              inputs = {manifest, java + 'SimulationActivity.java', java + 'SimulatedWorkspace.java'}
+              launcher = 'android/app/src/simulation/java/app/cassist/android/SimulationActivity.java'
+              inputs = {manifest, launcher, java + 'SimulatedWorkspace.java'}
               checked = {}
               for path in inputs:
                   data = subprocess.check_output(('/usr/bin/git', '-C', str(source), 'show', f'{sha}:{path}'),

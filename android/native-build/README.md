@@ -36,7 +36,9 @@ refuses before inspecting SDK locations unless the three exact reviewed public
 inputs are committed in a clean checkout: `SimulationActivity.java`,
 `SimulatedWorkspace.java`, and their real manifest. Their fixed SHA-256
 inventory is recorded in `simulation_apk.py`; update it only with independent
-review of changed UI sources. The two Java units are copied from checked bytes
+review of changed UI sources. The launcher lives under `app/src/simulation/java`,
+outside the Gradle player’s main and player source roots. The player JVM test
+rejects it on the app classpath. The two Java units are copied from checked bytes
 into private scratch with an isolated source path, never compiled alongside the
 live controller closure. The manifest derives from the reviewed source, adding
 only fixed package `example.synthetic.cassist.simulation`, versionCode 1,
