@@ -36,7 +36,9 @@ from wsproto import ConnectionType, WSConnection, events
 DOMAIN = "cassist"
 HANDLE = "synthetic-manager-volatile-handle"
 TITLE = "Synthetic Cassist manager fixture"
+APPROVAL_REQUIRED = "Cassist setup was not explicitly approved"
 AUTH_REQUIRED = "Fresh Cassist approval is required"
+VERIFICATION_FAILED = "Cassist verification failed"
 SOURCE = Path(__file__).resolve().parents[1]
 FIXTURE_FLOW = '''\
 from homeassistant.config_entries import ConfigFlow
@@ -72,16 +74,20 @@ class VolatileCredential(AbsentCredential):
 class CapabilityPeer(asyncio.Protocol):
     """Observe actual TLS plaintext events, including close before a reset."""
 
-    def __init__(self, test, token, hello, body):
+    def __init__(self, test, token, hello, body, *, denial=None, hold=False):
         self.test = test
         self.token = token
         self.hello = hello
         self.body = body
+        self.denial = denial
+        self.hold = hold
         self.wire = WSConnection(ConnectionType.SERVER)
         self.closed = asyncio.get_running_loop().create_future()
+        self.ready = asyncio.Event()
         self.requests = []
         self.close_code = None
         self.upgraded = False
+        self.extra_bytes = 0
         self.transport = None
         self.message = ""
 
@@ -89,6 +95,9 @@ class CapabilityPeer(asyncio.Protocol):
         self.transport = transport
 
     def data_received(self, data):
+        if self.upgraded and (self.denial is not None or self.hold):
+            self.extra_bytes += len(data)
+            return
         try:
             self.wire.receive_data(data)
             for event in self.wire.events():
@@ -108,10 +117,14 @@ class CapabilityPeer(asyncio.Protocol):
             test.assertTrue(headers.get(b"authorization") == f"Bearer {self.token}".encode("ascii"))
             test.assertFalse({b"cookie", b"origin", b"sec-websocket-extensions"} & headers.keys())
             self.upgraded = True
-            self.transport.write(
-                self.wire.send(events.AcceptConnection(subprotocol="cassist.app.v1"))
-                + self.wire.send(events.TextMessage(data=json.dumps(self.hello)))
-            )
+            if self.denial is not None:
+                self.transport.write(self.denial)
+            elif not self.hold:
+                self.transport.write(
+                    self.wire.send(events.AcceptConnection(subprotocol="cassist.app.v1"))
+                    + self.wire.send(events.TextMessage(data=json.dumps(self.hello)))
+                )
+            self.ready.set()
         elif isinstance(event, events.TextMessage):
             test.assertTrue(self.upgraded)
             test.assertFalse(self.requests)
@@ -183,7 +196,7 @@ class CoreManagerTest(unittest.TestCase):
             client = lifecycle.client
             self.assertEqual(Path(client.__file__).parent, integration.file_path)
             key = fixture["standard_key"]()
-            cert = fixture["leaf"](key, "127.0.0.1", False)
+            cert = fixture["leaf"](key, "127.0.0.1")
             context = fixture["server_context"](cert, key)
             pin = hashlib.sha256(key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).digest()
             features = {
@@ -195,9 +208,10 @@ class CoreManagerTest(unittest.TestCase):
                 "graphIds": [], "maxSessions": 32, "maxQueueEntries": 128, "features": features,
             }
             peers = []
+            response = {}
 
             def peer_factory():
-                peer = CapabilityPeer(self, fixture["TOKEN"], fixture["HELLO"], body)
+                peer = CapabilityPeer(self, fixture["TOKEN"], fixture["HELLO"], body, **response)
                 peers.append(peer)
                 return peer
 
@@ -209,7 +223,9 @@ class CoreManagerTest(unittest.TestCase):
                     origin, pin, fixture["TOKEN"], fixture["INSTANCE"], int(time.time()) + 3600,
                 ))
                 with patch.object(asyncio, "open_connection", wraps=asyncio.open_connection) as dial:
-                    entry_id = await self.exercise_approved_reload(hass, lifecycle, store, features, peers, dial)
+                    entry_id = await self.exercise_approved_reload(
+                        hass, lifecycle, store, features, peers, dial, response, fixture["UPGRADE_DENIAL"],
+                    )
                 return entry_id, (
                     fixture["TOKEN"], fixture["INSTANCE"], "fixture-target", fixture["b64"](pin),
                     f"https://127.0.0.1:{port}",
@@ -224,7 +240,7 @@ class CoreManagerTest(unittest.TestCase):
         finally:
             await hass.async_stop(force=True)
 
-    async def exercise_approved_reload(self, hass, lifecycle, store, features, peers, dial):
+    async def exercise_approved_reload(self, hass, lifecycle, store, features, peers, dial, response, denial):
         manager = hass.config_entries
         entry = ConfigEntry(
             data={}, discovery_keys=MappingProxyType({}), domain=DOMAIN, minor_version=1,
@@ -264,17 +280,112 @@ class CoreManagerTest(unittest.TestCase):
         await self.assert_inert(hass, entry)
         dial.assert_awaited_once()
 
-        # Expiry is deterministic, with no clock change, delay or reconnect.
-        store.record = replace(store.record, _expires=1)
+        # A pairing that is gone needs no reconnect. The date of one that is there decides nothing.
+        kept, store.record = store.record, None
         with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
             self.assertFalse(await manager.async_reload(entry.entry_id))
         self.assertEqual(store.loads, [HANDLE, HANDLE])
         dial.assert_awaited_once()
-        await self.assert_inert(hass, entry)
+        await self.assert_inert(hass, entry, AUTH_REQUIRED)
         dial.assert_called_once()
         self.assertEqual(len(peers), 1)
+        store.record = replace(kept, _expires=1)
+        await self.exercise_denial_and_cancellation(hass, lifecycle, entry, store, peers, dial, response, denial)
         store.record = None
         return entry.entry_id
+
+    async def exercise_denial_and_cancellation(self, hass, lifecycle, entry, store, peers, dial, response, denial):
+        manager = hass.config_entries
+        malformed = denial.replace(b'"status":401', b'"status":403')
+        self.assertNotEqual(malformed, denial)
+        # Observe Core's real reauth decision without installing a reauth step.
+        original = ConfigEntry.async_start_reauth_if_available
+        with patch.object(ConfigEntry, "async_start_reauth_if_available", autospec=True, side_effect=original) as reauth:
+            for raw, reason, auth_calls in (
+                (denial, AUTH_REQUIRED, 1),
+                (malformed, VERIFICATION_FAILED, 0),
+            ):
+                response["denial"] = raw
+                previous_dials = dial.await_count
+                reauth.reset_mock()
+                with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
+                    self.assertFalse(await manager.async_reload(entry.entry_id))
+                peer = peers[-1]
+                await asyncio.wait_for(asyncio.shield(peer.closed), 2)
+                self.assertTrue(peer.upgraded)
+                self.assertEqual(peer.requests, [])
+                self.assertEqual(peer.extra_bytes, 0)
+                self.assertIsNone(peer.close_code)
+                self.assertEqual(dial.await_count, previous_dials + 1)
+                self.assertEqual(reauth.call_count, auth_calls)
+                await self.assert_inert(hass, entry, reason)
+
+            response.clear()
+            previous_dials = dial.await_count
+            reauth.reset_mock()
+            with (
+                patch.object(store, "load", side_effect=RuntimeError("synthetic custody failure")),
+                lifecycle.explicit_entry_verification(hass, entry, HANDLE, store),
+            ):
+                self.assertFalse(await manager.async_reload(entry.entry_id))
+            await self.assert_inert(hass, entry, VERIFICATION_FAILED)
+            reauth.assert_not_called()
+            self.assertEqual(dial.await_count, previous_dials)
+
+            # Nor is a loaded but corrupt record evidence of a rejected bearer.
+            valid = store.record
+            store.record = replace(valid, _pin=b"corrupt")
+            with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
+                self.assertFalse(await manager.async_reload(entry.entry_id))
+            store.record = valid
+            await self.assert_inert(hass, entry, VERIFICATION_FAILED)
+            reauth.assert_not_called()
+            self.assertEqual(dial.await_count, previous_dials)
+
+            self.assertFalse(await manager.async_reload(entry.entry_id))
+            await self.assert_inert(hass, entry)
+            reauth.assert_not_called()
+            self.assertEqual(dial.await_count, previous_dials)
+
+            response["hold"] = True
+            peer_count = len(peers)
+
+            async def approved():
+                with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
+                    await manager.async_reload(entry.entry_id)
+
+            # Wait on an actual accepted Upgrade, not a timing-dependent sleep.
+            accepted = asyncio.Event()
+            original_peer = CapabilityPeer.connection_made
+
+            def connection_made(peer, transport):
+                original_peer(peer, transport)
+                accepted.set()
+
+            with patch.object(CapabilityPeer, "connection_made", connection_made):
+                task = asyncio.create_task(approved())
+                try:
+                    await asyncio.wait_for(accepted.wait(), 2)
+                    peer = peers[-1]
+                    await asyncio.wait_for(peer.ready.wait(), 2)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+            await asyncio.wait_for(asyncio.shield(peer.closed), 2)
+            self.assertEqual(len(peers), peer_count + 1)
+            self.assertEqual(peer.requests, [])
+            self.assertEqual(peer.extra_bytes, 0)
+            self.assertEqual(dial.await_count, previous_dials + 1)
+            self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+            self.assertFalse(hasattr(entry, "runtime_data"))
+            await self.assert_no_authority_surfaces(hass, entry)
+            reauth.assert_not_called()
+            self.assertTrue(await manager.async_unload(entry.entry_id))
+            self.assertFalse(await manager.async_reload(entry.entry_id))
+            await self.assert_inert(hass, entry)
+            reauth.assert_not_called()
+            self.assertEqual(dial.await_count, previous_dials + 1)
 
     @staticmethod
     def stage_component(config):
@@ -339,6 +450,7 @@ class CoreManagerTest(unittest.TestCase):
             with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
                 self.assertFalse(await manager.async_reload(entry.entry_id))
             self.assertEqual(store.loads, [HANDLE])
+            await self.assert_inert(hass, entry, AUTH_REQUIRED)
             self.assertFalse(await manager.async_reload(entry.entry_id))
             self.assertEqual(store.loads, [HANDLE])
             await self.assert_inert(hass, entry)
@@ -372,10 +484,10 @@ class CoreManagerTest(unittest.TestCase):
         finally:
             await hass.async_stop(force=True)
 
-    async def assert_inert(self, hass, entry):
+    async def assert_inert(self, hass, entry, reason=APPROVAL_REQUIRED):
         await self.assert_no_authority_surfaces(hass, entry)
         self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
-        self.assertEqual(entry.reason, AUTH_REQUIRED)
+        self.assertEqual(entry.reason, reason)
         self.assertFalse(hasattr(entry, "runtime_data"))
 
     async def assert_no_authority_surfaces(self, hass, entry):

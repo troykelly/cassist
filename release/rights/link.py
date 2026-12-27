@@ -2,7 +2,7 @@
 """Run the existing CI release link once and inspect its private output."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -19,9 +19,11 @@ import tempfile
 import time
 
 from release.rights.engine import RING, SOURCE, TARGETS
+from release.rights import _arm64_archive
+from release.rights.ha_client import ClientPreparationRefused, prepare
 
 CORE = "ring_core_0_17_14_"
-MAX_BINARY = 64 * 1024 * 1024
+MAX_BINARY = _arm64_archive.MAX_BINARY
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_RECEIPT = 16 * 1024 * 1024
 MAX_MEMBERS = 512
@@ -32,6 +34,14 @@ RUNTIME_TIMEOUT = 120
 CLEANUP_TIMEOUT = 3
 ACTIVATION_WITNESS = b"CASSIST_POST_LINK_ACTIVATION_OK\n"
 HA_CLIENT_WITNESS = rb"CASSIST_POST_LINK_HA_CUSTODY_OK ([0-9]{1,5})\n"
+PLAYER_TEST = "network::home_assistants_client_controls_the_running_player"
+# It contains more than a minute of silence on purpose.
+PLAYER_TIMEOUT = 200
+PLAYER_WITNESS = rb"CASSIST_PLAYER_LINK_HA_OK waited=([0-9]{1,2})\n"
+PLAYER_STOPPED = re.compile(rb"CASSIST_PLAYER_LINK_HA_STOPPED after=([a-z-]{1,20}) "
+                            rb"(?:ended|failed ([A-Za-z]{1,40})((?: [^ \n]{1,80}){0,40}))\n")
+PLAYER_FRAME = re.compile(rb" ([A-Za-z_]{1,40}\.py:[0-9]{1,5})(?= |$)")
+ARM64_LINUX = "aarch64-unknown-linux-gnu"
 
 
 class Refused(ValueError):
@@ -46,6 +56,10 @@ class ActivationReceiptRefused(Refused):
     pass
 
 
+class PlayerClientRefused(Refused):
+    """Its text has only fixed words, an error type, and names of files with lines."""
+
+
 @contextmanager
 def receipt_stage(label):
     try:
@@ -57,15 +71,16 @@ def receipt_stage(label):
 @contextmanager
 def private_build_directory(parent):
     directory = tempfile.mkdtemp(prefix="cassist-link-", dir=parent)
-    retain = False
     try:
         yield directory
     except CleanupUnconfirmed:
-        retain = True
-        raise
-    finally:
-        if not retain:
+        raise  # A live process may still use the directory.
+    except BaseException:
+        # Already refusing: a cleanup error must not replace the original cause.
+        with suppress(OSError):
             shutil.rmtree(directory)
+        raise
+    shutil.rmtree(directory)
 
 
 def require(ok):
@@ -119,15 +134,15 @@ def outputs(receipt, root, base, target):
     return executable, safe_path(out / f"lib{CORE}.a", out, (f"lib{CORE}.a",))
 
 
-def activation_harness(receipt, root, base, target, engine):
+def activation_harness(receipt, root, base, target, engine, name="lan_service", role="activation"):
     engine_id = f"{(root / 'engine').as_uri().replace('file:', 'path+file:', 1)}#cassist-engine@0.0.0"
-    with receipt_stage("activation Cargo receipt JSON"):
+    with receipt_stage(f"{role} Cargo receipt JSON"):
         require(0 < len(receipt) <= MAX_RECEIPT)
         events = [json.loads(line) for line in receipt.splitlines()]
         require(all(isinstance(event, dict) for event in events))
-    with receipt_stage("activation Cargo build-finished success"):
+    with receipt_stage(f"{role} Cargo build-finished success"):
         require([e.get("success") for e in events if e.get("reason") == "build-finished"] == [True])
-    with receipt_stage("activation Cargo executable inventory and package"):
+    with receipt_stage(f"{role} Cargo executable inventory and package"):
         executables = [e for e in events if e.get("reason") == "compiler-artifact" and
                        (e.get("executable") is not None or e.get("package_id") == engine_id and
                         e.get("target", {}).get("kind") in (["bin"], ["test"]))]
@@ -143,32 +158,32 @@ def activation_harness(receipt, root, base, target, engine):
                 spec["src_path"] == str(root / source))
         return event
 
-    with receipt_stage("activation Cargo normal engine role"):
+    with receipt_stage(f"{role} Cargo normal engine role"):
         binary = select("bin", "engine/src/main.rs", "cassist-engine")
-    with receipt_stage("activation Cargo normal engine path and filenames"):
+    with receipt_stage(f"{role} Cargo normal engine path and filenames"):
         require(binary["executable"] == str(engine) and binary["filenames"] == [str(engine)])
-    with receipt_stage("activation Cargo normal engine freshness"):
+    with receipt_stage(f"{role} Cargo normal engine freshness"):
         require(binary["fresh"] is True)
-    with receipt_stage("activation Cargo integration harness role"):
-        test = select("test", "engine/tests/lan_service.rs", "lan_service")
-    with receipt_stage("activation Cargo integration harness executable name"):
+    with receipt_stage(f"{role} Cargo integration harness role"):
+        test = select("test", f"engine/tests/{name}.rs", name)
+    with receipt_stage(f"{role} Cargo integration harness executable name"):
         require(isinstance(test["executable"], str))
-        match = re.fullmatch(r"lan_service-([0-9a-f]{16})", Path(test["executable"]).name)
+        match = re.fullmatch(re.escape(name) + r"-([0-9a-f]{16})", Path(test["executable"]).name)
         require(match is not None)
     # Cargo 1.100 stores tests under the package's hashed compilation unit.
     parts = (target, "release", "build", "cassist-engine", match[1], "out", match[0])
-    with receipt_stage("activation Cargo integration harness unit path"):
+    with receipt_stage(f"{role} Cargo integration harness unit path"):
         require(test["executable"] == str(base.joinpath(*parts)))
-    with receipt_stage("activation Cargo integration harness canonical file"):
+    with receipt_stage(f"{role} Cargo integration harness canonical file"):
         harness = safe_path(test["executable"], base, parts)
-    with receipt_stage("activation Cargo integration harness filenames"):
+    with receipt_stage(f"{role} Cargo integration harness filenames"):
         require(test["filenames"] == [str(harness)])
-    with receipt_stage("activation Cargo integration harness freshness"):
+    with receipt_stage(f"{role} Cargo integration harness freshness"):
         require(test["fresh"] is False)
     return harness
 
 
-def executable_snapshot(stream, path):
+def executable_identity(stream, path):
     def identity(info):
         require(stat.S_ISREG(info.st_mode) and bool(info.st_mode & stat.S_IXUSR) and
                 0 < info.st_size <= MAX_BINARY)
@@ -177,11 +192,32 @@ def executable_snapshot(stream, path):
     require(path.resolve(strict=True) == path)
     initial = identity(os.fstat(stream.fileno()))
     require(identity(path.lstat()) == initial)
+    return initial
+
+
+def executable_snapshot(stream, path):
+    initial = executable_identity(stream, path)
     stream.seek(0)
     data = stream.read(MAX_BINARY + 1)
-    require(len(data) == initial[3] and identity(os.fstat(stream.fileno())) == initial and
-            identity(path.lstat()) == initial)
+    require(len(data) == initial[3] and executable_identity(stream, path) == initial)
     return initial, hashlib.sha256(data).hexdigest()
+
+
+def read_arm64_executable(stream, path):
+    initial = executable_identity(stream, path)
+    # Cargo may hard-link its profile executable to another output in this
+    # private tree. Pin the observed link count rather than assume it is one.
+    require(initial[5] > 0 and os.fstat(stream.fileno()).st_uid == os.geteuid())
+    stream.seek(0)
+    data = bytearray(initial[3])  # The existing ELF inspection needs random access.
+    with memoryview(data) as view:
+        pos = 0
+        while pos < len(view):
+            count = stream.readinto(view[pos:pos + _arm64_archive.CHUNK])
+            require(count is not None and count > 0)
+            pos += count
+    require(not stream.read(1) and executable_identity(stream, path) == initial)
+    return data, initial
 
 
 def open_executable(path):
@@ -279,6 +315,38 @@ def run_activation(harness, private, ha_python=None, checkout=None):
     client_elapsed = run_runtime(command, private, env, deadline,
                                  lambda proc: collect_activation(proc, deadline, ha_python is not None))
     return int((time.monotonic() - start) * 1000), client_elapsed
+
+
+def player_pass(output):
+    match = re.fullmatch(rb"\s*running 1 test\n" + PLAYER_WITNESS +
+                         rb"\.\n+test result: ok\. 1 passed; 0 failed; 0 ignored; "
+                         rb"0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s\s*", output)
+    if match is None:
+        raise PlayerClientRefused(player_stopped(output))
+    return int(match.group(1))
+
+
+def player_stopped(output):
+    """Where the client stopped. Whatever else the output holds is never repeated."""
+    match = PLAYER_STOPPED.search(output)
+    if match is None:
+        return "no report from the client"
+    after, error, frames = match.groups()
+    if error is None:
+        return f"client ended after {after.decode()}"
+    lines = [frame.decode() for frame in PLAYER_FRAME.findall(frames)]
+    return " ".join([f"client failed after {after.decode()}: {error.decode()}", *lines[-6:]])
+
+
+def run_player(harness, private, ha_python):
+    start = time.monotonic()
+    deadline = start + PLAYER_TIMEOUT
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(private), "TMPDIR": str(private), "LANG": "C", "LC_ALL": "C",
+           "CASSIST_SYNTHETIC_HA_PYTHON": str(ha_python)}
+    # Ignored elsewhere, where Cargo reports that. Here it must run.
+    command = [str(harness), "--ignored", "--exact", PLAYER_TEST, "--test-threads=1", "--format=terse"]
+    waited = run_runtime(command, private, env, deadline, lambda proc: player_pass(collect_runtime(proc, deadline)))
+    return int((time.monotonic() - start) * 1000), waited
 
 
 def eligible_exec_pass(output):
@@ -492,12 +560,16 @@ def main():
     parser.add_argument("--native-ha-client", action="store_true", help="require the synthetic Python client through Linux Read custody on native CI")
     parser.add_argument("--native-eligible-exec", action="store_true",
                         help="require the separate synthetic selected-FD exec witness on native CI")
+    parser.add_argument("--native-player-client", action="store_true",
+                        help="require Home Assistant's player client against the running player on native CI")
     parser.add_argument("--commit")
     args = parser.parse_args()
     if args.native_ha_client and not args.native_activation:
         parser.error("--native-ha-client requires --native-activation")
     if args.native_eligible_exec and not args.native_ha_client:
         parser.error("--native-eligible-exec requires --native-activation and --native-ha-client")
+    if args.native_player_client and not args.native_ha_client:
+        parser.error("--native-player-client requires --native-activation and --native-ha-client")
     target = args.target
     stage = "private build directory"
     try:
@@ -508,6 +580,8 @@ def main():
         commit = git("rev-parse", "HEAD")
         require(re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", commit) is not None and
                 not git("status", "--porcelain"))
+        if target == ARM64_LINUX and os.environ.get("GITHUB_ACTIONS") == "true":
+            require(os.environ.get("GITHUB_SHA") == commit.decode("ascii"))
         if args.native_activation:
             stage = "exact native Linux activation inputs"
             require(native_inputs(target, args.commit, commit, sys.platform, os.uname().machine))
@@ -531,7 +605,11 @@ def main():
                 original = held.enter_context(open_executable(exe))
                 expected = executable_snapshot(original, exe)
             stage = "native executable header and dependencies"
-            binary = read_bytes(exe, MAX_BINARY)
+            if target == ARM64_LINUX:
+                original = held.enter_context(open_executable(exe))
+                binary, arm64_identity = read_arm64_executable(original, exe)
+            else:
+                binary = read_bytes(exe, MAX_BINARY)
             needed, identifier = native(binary, target)
             stage = "ring archive and object headers"
             archived = read_bytes(ar, MAX_ARCHIVE)
@@ -548,6 +626,16 @@ def main():
                         "ring_archive_sha256": hashlib.sha256(archived).hexdigest(), "ring_object_count": members,
                         "ring_ordered_object_hashes_sha256": digest, "ring_defined_symbol_count": symbols,
                         "declared_dynamic_library_count": needed}
+            if target == ARM64_LINUX:
+                stage = "private ARM64 archive and independent readback"
+                del binary, archived
+                require(executable_identity(original, exe) == arm64_identity)
+                size, archive_digest = _arm64_archive.verify_private_archive(
+                    base, original, arm64_identity[3], evidence["binary_sha256"])
+                require(executable_identity(original, exe) == arm64_identity and
+                        git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                evidence.update(private_archive_format=_arm64_archive.FORMAT,
+                                private_archive_size=size, private_archive_sha256=archive_digest)
             if args.native_activation:
                 stage = "original release executable identity"
                 require(expected[1] == evidence["binary_sha256"] and executable_snapshot(original, exe) == expected)
@@ -575,7 +663,6 @@ def main():
                     ha_python = None
                     if args.native_ha_client:
                         stage = "private native synthetic client wheels"
-                        from release.rights.ha_client import prepare
                         client_dir = private / "ha-client"
                         client_dir.mkdir(mode=0o700)
                         ha_python, prepare_ms = prepare(client_dir)
@@ -598,6 +685,31 @@ def main():
                         require(executable_snapshot(original, exe) == expected and
                                 executable_snapshot(test, harness) == expected_test and
                                 git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                if args.native_player_client:
+                    stage = "locked Cargo player harness compile"
+                    player_receipt = base / "cargo-player.jsonl"
+                    with player_receipt.open("xb") as stream:
+                        subprocess.run(["cargo", "test", "--locked", "--offline", "--release", "--target", target,
+                                        "--test", "local_player", "--no-run", "--message-format=json"],
+                                       stdout=stream, stderr=subprocess.DEVNULL, check=True, env=cargo_env,
+                                       stdin=subprocess.DEVNULL)
+                    stage = "read private player Cargo receipt"
+                    player = activation_harness(read_bytes(player_receipt, MAX_RECEIPT), root, base, target, exe,
+                                                "local_player", "player")
+                    with open_executable(player) as test:
+                        expected_test = executable_snapshot(test, player)
+                        stage = "executable and checkout continuity before the player client"
+                        require(executable_snapshot(original, exe) == expected and
+                                git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
+                        # A short name: the player's socket below it has at most 107 bytes for its path.
+                        player_dir = base / "p"
+                        player_dir.mkdir(mode=0o700)
+                        stage = "bounded synthetic player client"
+                        player_ms, player_waited = run_player(player, player_dir, ha_python)
+                        stage = "executable and checkout continuity after the player client"
+                        require(executable_snapshot(original, exe) == expected and
+                                executable_snapshot(test, player) == expected_test and
+                                git("rev-parse", "HEAD") == commit and not git("status", "--porcelain"))
                 evidence.update(scope="post-link-observation+synthetic-runtime", runtime_test=ACTIVATION_TEST,
                                 runtime_result="pass", runtime_exit_code=0, runtime_elapsed_ms=elapsed)
                 if args.native_ha_client:
@@ -607,12 +719,17 @@ def main():
                 if args.native_eligible_exec:
                     evidence.update(runtime_eligible_exec="pass", runtime_eligible_exec_profile="linux-eligible-execveat-v1",
                                     runtime_eligible_exec_elapsed_ms=eligible_ms)
+                if args.native_player_client:
+                    evidence.update(runtime_player_client="pass", runtime_player_client_profile="linux-player-link-v1",
+                                    runtime_player_client_elapsed_ms=player_ms, runtime_player_client_waited=player_waited)
             stage = "private build cleanup"
         print(json.dumps(evidence, sort_keys=True))
     except CleanupUnconfirmed:
         parser.exit(1, f"Post-link evidence refused for {target}: synthetic activation cleanup unconfirmed; runner disposal required\n")
     except ActivationReceiptRefused as exc:
         parser.exit(1, f"Post-link evidence refused for {target}: {exc}\n")
+    except (ClientPreparationRefused, PlayerClientRefused) as exc:
+        parser.exit(1, f"Post-link evidence refused for {target}: {stage}: {exc}\n")
     except (AttributeError, KeyError, TypeError, ValueError, OSError, struct.error, subprocess.SubprocessError):
         parser.exit(1, f"Post-link evidence refused for {target}: {stage}\n")
 

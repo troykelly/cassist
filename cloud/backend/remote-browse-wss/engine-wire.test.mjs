@@ -71,7 +71,12 @@ test('tickets increase within a socket lifetime; duplicates close without replay
 
 test('local owner denial, expiry, clock reversal and callback retention fail closed',async()=>{
   for (const work of [()=>false, (_b,send,c)=>{c.wall=binding.expires;return send(limits);},
-    (_b,send,c)=>{c.mono=2+5000;return send(limits);}, (_b,send,c)=>{c.mono=1;return send(limits);},
+    (_b,send,c)=>{c.mono=2+5000;c.wall=binding.expires;return send(limits);},
+    (_b,send,c)=>{c.mono=2+5000;c.wall=999;return send(limits);},
+    (_b,send,c,s)=>{c.mono=2+5000;s.readyState=3;return send(limits);},
+    (_b,send,c)=>{c.mono=2+5000;send(limits);return undefined;},
+    (_b,send,c)=>{c.mono=2+5000;send(limits);throw Error('synthetic owner fault');},
+    (_b,send,c)=>{c.mono=1;return send(limits);},
     (_b,send,_c,s)=>{s.readyState=3;return send(limits);}, (_b,send)=>Promise.resolve().then(()=>send(limits))]) {
     const f = fixture(work);
     assert.equal(f.peer.receive(request),false);
@@ -84,4 +89,21 @@ test('local owner denial, expiry, clock reversal and callback retention fail clo
   assert.deepEqual(f.sends,[result]);
   f.peer.close();
   assert.equal(f.peer.receive(request),false);
+});
+
+test('a read past only its own deadline is dropped, stays spent and keeps the leg for the next app',()=>{
+  let late = true;
+  const f = fixture((_b,send,c)=>{ if (late) c.mono+=1; return send(limits); });
+  for (const id of [1,2,3]) assert.equal(f.peer.receive(encodeEngineRead(binding,id,1)),false);
+  assert.deepEqual([f.sends,f.closes],[[],[]]);
+  late = false;
+  assert.equal(f.peer.receive(encodeEngineRead(binding,4,1)),true);
+  assert.deepEqual(f.sends,[encodeEngineResult(binding,4,limits)]);
+  late = true;
+  assert.equal(f.peer.receive(encodeEngineRead(binding,5,1)),false);
+  assert.deepEqual(f.closes,[]);
+  late = false;
+  assert.equal(f.peer.receive(encodeEngineRead(binding,5,1000)),false,'an expired ticket cannot be replayed');
+  assert.deepEqual(f.closes,[4008]);
+  assert.equal(f.sends.length,1);
 });

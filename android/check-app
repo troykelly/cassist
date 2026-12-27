@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Build the app, run lint and the JVM tests, and look at the finished APK.
+# Needs JDK 17 or later and ANDROID_HOME with platform 36 and build-tools 36.0.0.
+# On ARM Linux, CASSIST_AAPT2 names an aapt2 for ARM: the one in the SDK is for x86-64.
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK}"
+# Gradle's own published value for the 9.9.4 wrapper.
+printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
+    gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
+
+./gradlew --no-daemon --console=plain --dependency-verification=strict \
+    :app:checkLibraries :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+
+./check-apk app/build/outputs/apk/debug/app-debug.apk example.synthetic.cassist
+# A run without any test must not look like a good one.
+tests=$(cat app/build/test-results/testDebugUnitTest/*.xml |
+    awk -F'"' '/<testsuite /{ if ($5 != " skipped=" || $6 != 0) bad = 1; sum += $4 } END { print bad ? 0 : sum + 0 }')
+if [[ $tests -eq 0 ]]; then
+    echo 'No JVM test ran, or some were skipped' >&2
+    exit 1
+fi
+printf 'JVM tests: %s\nCASSIST_ANDROID_APP_OK\n' "$tests"

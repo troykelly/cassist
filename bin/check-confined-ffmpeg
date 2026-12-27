@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Run what depends on the processor: the attacks that the player's limits must refuse, and the
+# ignored tests that need a real ffmpeg. That must decode every type of file with the limits, and
+# the player must come up with it. Hosted CI runs this on each processor that the limits support.
+# It needs no privileges.
+set -euo pipefail
+
+fail() { printf 'Confined ffmpeg check failed: %s\n' "$1" >&2; exit 1; }
+
+[[ $# == 0 ]] || fail 'no arguments accepted'
+[[ $(uname -s) == Linux ]] || fail 'Linux required'
+case "$(uname -m)" in x86_64 | aarch64) ;; *) fail 'unsupported processor' ;; esac
+[[ $(id -u) != 0 ]] || fail 'run as a normal user'
+for tool in /usr/bin/ffmpeg /usr/bin/perl /usr/bin/python3; do
+  [[ -x $tool ]] || fail "missing: $tool"
+done
+version=$(/usr/bin/ffmpeg -version)
+printf '%s\n' "${version%%$'\n'*}"
+cd "$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/.."
+
+run() {
+  local name=${*: -1} output rc=0
+  output=$(timeout --kill-after=10s 5m cargo test --locked --package cassist-engine \
+    "${@:1:$#-1}" -- --exact "$name" --ignored --test-threads=1 2>&1) || rc=$?
+  printf '%s\n' "$output"
+  [[ $rc == 0 ]] || fail "$name exited with status $rc"
+  # A test that was renamed or removed must not look like a pass.
+  [[ $'\n'"$output" == *$'\n'"test result: ok. 1 passed; 0 failed; 0 ignored;"* ]] ||
+    fail "$name did not run exactly once"
+}
+
+# Everything that needs no ffmpeg. These attacks must be among it, and have passed. Only the
+# test with ffmpeg may be left out here: it comes below.
+refuses() {
+  local output rc=0 name summary=$'\n''test result: ok\. ([0-9]+) passed; 0 failed; 1 ignored;'
+  output=$(timeout --kill-after=10s 5m cargo test --locked --package cassist-engine \
+    --test confined_helper 2>&1) || rc=$?
+  printf '%s\n' "$output"
+  [[ $rc == 0 ]] || fail "the tests of the limits exited with status $rc"
+  for name in a_helper_cannot_do_what_opens_the_key the_same_script_can_do_harm_without_the_limits \
+    an_output_writes_only_messages_and_keeps_their_numbers a_probe_recognises_only_its_own_limits; do
+    [[ $'\n'"$output"$'\n' == *$'\n'"test $name ... ok"$'\n'* ]] || fail "$name did not run"
+  done
+  [[ $output =~ $summary ]] || fail 'the tests of the limits gave no clean result'
+  ((BASH_REMATCH[1] >= 13)) || fail "only ${BASH_REMATCH[1]} tests of the limits ran"
+}
+
+cargo test --locked --package cassist-engine --lib --test confined_helper --test local_player --no-run
+refuses
+run --test confined_helper real_ffmpeg_decodes_the_same_when_confined
+# A place in an MP3 is found without decoding up to it. Another ffmpeg could land elsewhere.
+run --lib local_player::audio::tests::real_ffmpeg_decodes_and_seeks_each_format
+run --lib local_player::audio::tests::real_ffmpeg_begins_at_an_indexed_frame
+run --test local_player network::a_device_controls_real_ffmpeg
+run --test local_player speakers::real_ffmpeg_reaches_the_network_unchanged
+printf 'Limits and confined ffmpeg check passed on %s\n' "$(uname -m)"

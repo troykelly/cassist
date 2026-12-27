@@ -1,0 +1,10 @@
+{
+  "tolerance_ms": 15,
+  "recovery_clicks": 4,
+  "rate_shift": [100000, 100000],
+  "steps": [
+    {"phase": "cold_start", "seconds": 60},
+    {"phase": "steady", "seconds": 120},
+    {"phase": "restart", "seconds": 120, "restart": 1}
+  ]
+}

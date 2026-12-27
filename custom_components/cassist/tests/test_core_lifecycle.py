@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from homeassistant import loader
 from homeassistant.config_entries import (
@@ -21,9 +21,11 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from custom_components import cassist
 from custom_components.cassist import client
 from custom_components.cassist._entry import (
+    APPROVAL_REQUIRED,
     AUTH_REQUIRED,
     DOMAIN,
     VERIFICATION_FAILED,
+    async_verify_entry,
     explicit_entry_verification,
 )
 
@@ -77,6 +79,13 @@ class CoreLifecycleTest(unittest.IsolatedAsyncioTestCase):
         async with self.entry.setup_lock:
             return await self.entry.async_unload(self.hass, integration=self.integration)
 
+    async def assert_unapproved(self, entry):
+        """Core sees only a reason string; check the hook's exact class too."""
+        with self.assertRaises(ConfigEntryError) as failure:
+            await cassist.async_setup_entry(self.hass, entry)
+        self.assertIs(type(failure.exception), ConfigEntryError)
+        self.assertEqual(str(failure.exception), APPROVAL_REQUIRED)
+
     async def test_load_and_unload_keep_only_snapshot_and_never_reuse_binding(self):
         with patch.object(client, "verify_capabilities", return_value=SNAPSHOT) as verify:
             with explicit_entry_verification(self.hass, self.entry, HANDLE, self.store):
@@ -90,7 +99,7 @@ class CoreLifecycleTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(hasattr(self.entry, "runtime_data"))
             with self.assertLogs(level="WARNING"):
                 await self.setup_entry(self.entry)
-            self.assertEqual(self.entry.reason, AUTH_REQUIRED)
+            self.assertEqual(self.entry.reason, APPROVAL_REQUIRED)
             verify.assert_awaited_once_with(HANDLE, self.store)
 
     async def test_native_entry_hooks_return_expected_success(self):
@@ -113,7 +122,8 @@ class CoreLifecycleTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertLogs(level="WARNING"):
                 await self.setup_entry(other)
-            self.assertEqual(other.reason, AUTH_REQUIRED)
+            self.assertEqual(other.reason, APPROVAL_REQUIRED)
+            await self.assert_unapproved(other)
             verify.assert_not_awaited()
             await self.setup_entry(self.entry)
         verify.assert_awaited_once_with(HANDLE, self.store)
@@ -137,21 +147,66 @@ class CoreLifecycleTest(unittest.IsolatedAsyncioTestCase):
             async def after_exit():
                 await scope_exited.wait()
                 await self.setup_entry(self.entry)
+                await self.assert_unapproved(self.entry)
 
             with (
                 self.assertLogs(level="WARNING"),
                 explicit_entry_verification(self.hass, self.entry, HANDLE, self.store),
             ):
                 await asyncio.create_task(self.setup_entry(self.entry))
-                self.assertEqual(self.entry.reason, AUTH_REQUIRED)
+                self.assertEqual(self.entry.reason, APPROVAL_REQUIRED)
+                await asyncio.create_task(self.assert_unapproved(self.entry))
                 verify.assert_not_awaited()
                 self.assertTrue(await self.unload_entry())
                 stale = asyncio.create_task(after_exit())
             scope_exited.set()
             with self.assertLogs(level="WARNING"):
                 await stale
-            self.assertEqual(self.entry.reason, AUTH_REQUIRED)
+            self.assertEqual(self.entry.reason, APPROVAL_REQUIRED)
             verify.assert_not_awaited()
+
+    async def test_spent_inherited_scope_permits_only_a_separate_approval(self):
+        fresh = "synthetic-fresh-handle"
+
+        async def refused_while_live():
+            with (
+                self.assertRaises(ValueError),
+                explicit_entry_verification(self.hass, self.new_entry(), fresh, self.store),
+            ):
+                self.fail("replaced a live inherited approval")
+
+        async def approve_own(ready):
+            await ready.wait()
+            entry = self.new_entry()
+            await self.assert_unapproved(entry)
+            before = verify.await_count
+            with explicit_entry_verification(self.hass, entry, fresh, self.store):
+                await self.assert_unapproved(self.entry)
+                await asyncio.create_task(self.assert_unapproved(entry))
+                with self.assertRaises(ConfigEntryError) as failure:
+                    await async_verify_entry(object(), entry)
+                self.assertEqual(str(failure.exception), APPROVAL_REQUIRED)
+                self.assertEqual(verify.await_count, before)
+                await self.setup_entry(entry)
+                await self.assert_unapproved(entry)
+            self.assertIs(entry.state, ConfigEntryState.LOADED)
+            await self.assert_unapproved(entry)
+
+        with patch.object(client, "verify_capabilities", return_value=SNAPSHOT) as verify:
+            used, exited = asyncio.Event(), asyncio.Event()
+            with explicit_entry_verification(self.hass, self.entry, HANDLE, self.store):
+                await asyncio.create_task(refused_while_live())
+                await self.setup_entry(self.entry)
+                used.set()
+                await asyncio.create_task(approve_own(used))
+            # Never used: leaving the scope is what spends this approval.
+            with explicit_entry_verification(self.hass, self.new_entry(), HANDLE, self.store):
+                later = asyncio.create_task(approve_own(exited))
+            exited.set()
+            await later
+        self.assertEqual(verify.await_args_list, [
+            call(HANDLE, self.store), call(fresh, self.store), call(fresh, self.store),
+        ])
 
     async def test_reauth_and_failed_setup_have_safe_reasons_without_retry_or_flow(self):
         for fault, reason, classified in (

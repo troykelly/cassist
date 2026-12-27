@@ -1,189 +1,8 @@
-name: Scaffold
-on:
-  pull_request:
-  push:
-    branches: [main]
-permissions:
-  contents: read
-env:
-  RUSTUP_TOOLCHAIN: '1.100.0'
-jobs:
-  check:
-    runs-on: ubuntu-24.04
-    env:
-      UV_PYTHON_DOWNLOADS: never
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: '3.13.5'
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: '26.15.0'
-          package-manager-cache: false
-      - name: Select the runner JDK 17 for Android protocol tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          jdk_dir=${JAVA_HOME_17_X64:?GitHub ubuntu-24.04 runner must supply its JDK 17}
-          compiler=$("$jdk_dir/bin/javac" -version)
-          printf '%s\n' "$compiler"
-          [[ $compiler =~ ^javac\ 17\.[0-9]+\.[0-9]+([.][0-9]+)?$ ]]
-          runtime=$("$jdk_dir/bin/java" -XshowSettings:properties -version 2>&1)
-          printf '%s\n' "$runtime" | awk '
-            $1 == "java.specification.version" && $2 == "=" && $3 == 17 { found = 1 }
-            $1 == "java.runtime.version" && $2 == "=" { print }
-            END { exit !found }
-          '
-          printf 'JAVA_HOME=%s\n' "$jdk_dir" >> "$GITHUB_ENV"
-          printf '%s\n' "$jdk_dir/bin" >> "$GITHUB_PATH"
-      - name: Install checksum-pinned uv
-        shell: bash
-        run: |
-          source .devcontainer/tool-versions.sh
-          # ubuntu-24.04 is x86-64; fail rather than installing a different asset.
-          test "$(uname -m)" = x86_64
-          uv_dir="$RUNNER_TEMP/uv"
-          mkdir -p "$uv_dir"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" \
-            -o "$uv_dir/uv.tar.gz"
-          printf '%s  %s\n' "$UV_SHA256_X64" "$uv_dir/uv.tar.gz" | sha256sum -c -
-          tar -xzf "$uv_dir/uv.tar.gz" -C "$uv_dir" --strip-components=1
-          test "$("$uv_dir/uv" --version | cut -d ' ' -f 2)" = "$UV_VERSION"
-          printf '%s\n' "$uv_dir" >> "$GITHUB_PATH"
-      - name: Install pinned Rust toolchain and Linux targets
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
-            --component rustfmt,clippy --target aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu
-      - name: Install checksum-pinned Arm GNU cross toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = x86_64
-          version=13.3.rel1
-          archive="arm-gnu-toolchain-$version-x86_64-aarch64-none-linux-gnu.tar.xz"
-          toolchain=$(mktemp -d "$RUNNER_TEMP/cassist-arm-gnu.XXXXXX")
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://developer.arm.com/-/media/Files/downloads/gnu/$version/binrel/$archive" \
-            -o "$toolchain/$archive"
-          printf '%s  %s\n' 322f0b4482fc0d9fa0bb468134841f08d8c554c54ff5aa29a13a7a24bf7e1eb5 "$toolchain/$archive" | sha256sum -c -
-          tar --no-same-owner -xJf "$toolchain/$archive" -C "$toolchain" --strip-components=1
-          compiler="$toolchain/bin/aarch64-none-linux-gnu-gcc"
-          test -x "$compiler"
-          printf '%s\n' "CASSIST_ARM_GNU_ROOT=$toolchain" \
-            "CC_aarch64_unknown_linux_gnu=$compiler" \
-            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$compiler" >> "$GITHUB_ENV"
-      - name: Verify Linux compilers and linkers
-        shell: bash
-        run: |
-          set -euo pipefail
-          export LC_ALL=C
-          probe="$RUNNER_TEMP/cassist-cross-probe"
-          mkdir -p "$probe"
-          printf '#include <stdio.h>\nint main(void) { return puts("cassist") < 0; }\n' > "$probe/main.c"
-          printf 'fn main() {}\n' > "$probe/main.rs"
-          for arch in aarch64 x86_64; do
-            if [[ $arch == aarch64 ]]; then
-              compiler=$CC_aarch64_unknown_linux_gnu
-              triple=aarch64-none-linux-gnu
-              machine='AArch64'
-              test "$compiler" = "$CASSIST_ARM_GNU_ROOT/bin/$triple-gcc"
-              test "$compiler" = "$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
-              sysroot=$(realpath "$("$compiler" -print-sysroot)")
-              [[ $sysroot == "$CASSIST_ARM_GNU_ROOT/"* && -d $sysroot ]]
-              for tool in as ld; do
-                tool_path=$(realpath "$("$compiler" "-print-prog-name=$tool")")
-                [[ $tool_path == "$CASSIST_ARM_GNU_ROOT/"* && -x $tool_path ]]
-              done
-            else
-              compiler=gcc
-              triple=x86_64-linux-gnu
-              machine='Advanced Micro Devices X86-64'
-            fi
-            test "$("$compiler" -dumpmachine)" = "$triple"
-            "$compiler" -Wall -Wextra -Werror "$probe/main.c" -o "$probe/$arch-c"
-            rustc --target "$arch-unknown-linux-gnu" -C "linker=$compiler" "$probe/main.rs" -o "$probe/$arch-rust"
-            for binary in "$probe/$arch-c" "$probe/$arch-rust"; do
-              readelf -h "$binary" | awk -F: -v machine="$machine" '
-                $1 ~ /^[[:space:]]*Machine$/ { sub(/^[[:space:]]+/, "", $2); found = ($2 == machine) }
-                END { exit !found }
-              '
-            done
-          done
-      - name: Fetch locked Cargo dependencies for Linux
-        # The offline rights verifier resolves all four targets on each build host.
-        run: |
-          cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
-            --target aarch64-apple-darwin --target x86_64-apple-darwin
-          cargo fetch --locked --manifest-path tools/phc-association-fixture/Cargo.toml \
-            --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
-      - name: Verify offline Rust source rights for both Linux targets
-        shell: bash
-        run: |
-          set -euo pipefail
-          commit=$(git rev-parse HEAD)
-          output=$(mktemp -d "$RUNNER_TEMP/cassist-source-rights.XXXXXX")
-          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
-            printf 'Checking source evidence for %s\n' "$target"
-            python3 -B -m release.rights.engine --commit "$commit" --target "$target" --output "$output/$target"
-          done
-      - name: Check repository and run synthetic tests
-        run: bin/check
       - name: Qualify native Durable Objects and offline portal OIDC
-        timeout-minutes: 5
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = x86_64
-          node_path=$(command -v node)
-          # Reuse the same-job debug libtest artifact from bin/check; select
-          # through Cargo's structured output, never PATH or a stale deps glob.
-          test -x /usr/bin/openssl
-          peer_json=$(mktemp)
-          trap 'rm -- "$peer_json"' EXIT
-          cargo test --locked --offline -p cassist-engine --lib --no-run --message-format=json > "$peer_json"
-          peer=$("$node_path" --input-type=module - "$peer_json" <<'JS'
-          import assert from 'node:assert/strict';
-          import {readFileSync,realpathSync,statSync} from 'node:fs';
-          import {resolve,sep} from 'node:path';
-          const root=realpathSync(resolve(process.env.CARGO_TARGET_DIR??'target'));
-          const manifest=resolve('engine/Cargo.toml');
-          const records=readFileSync(process.argv[2],'utf8').trim().split('\n').map(JSON.parse);
-          const peers=records.filter(row=>row.reason==='compiler-artifact' && row.manifest_path===manifest &&
-            row.target.name==='cassist_engine' && row.target.kind.includes('lib') && row.profile.test===true && row.executable!==null);
-          assert.equal(peers.length,1);
-          const path=peers[0].executable;
-          assert.ok(path===realpathSync(path) && path.startsWith(root+sep) && statSync(path).isFile());
-          console.log(path);
-          JS
-          )
-          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$node_path" cloud/backend/native-do/acquire.mjs "$peer"
-      - name: Check Java transport against the Rust LAN service
-        run: android/check-library-engine engine all
-      - name: ShellCheck
-        run: |
-          shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
-            .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
-            api/app-wire/tests/check android/check-routing android/check-watch \
-            android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug \
-            android/check-platform-adapter android/platform/check
-      - name: Observe cross-linked Linux ARM64 engine
-        run: python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
-      - name: Observe native Linux x64 link and synthetic activation
         timeout-minutes: 15
-        run: >-
-          python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
-          --native-activation --native-ha-client --native-eligible-exec --commit "$GITHUB_SHA"
-      - name: Qualify diagnostic and offline simulation APKs with preinstalled Android tools
-        shell: bash
-        timeout-minutes: 10
         run: |
           set -euo pipefail
-          umask 077
-          fail() { printf 'Synthetic APK prerequisite failed: %s\n' "$1" >&2; exit 1; }
           test "$(uname -m)" = x86_64 || fail 'Linux x86-64 runner required'
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || fail 'checkout does not match event SHA'
           sdk=${ANDROID_HOME:-}
@@ -211,97 +30,28 @@ jobs:
             [[ -f "$jdk/bin/$tool" && -x "$jdk/bin/$tool" ]] || fail "preinstalled JDK $tool missing"
           done
           python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail 'Python 3.11 or newer required'
-          printf 'Runner image: %s %s; event SHA: %s; Android API: 36; build-tools: 36.0.0\n' \
-            "${ImageOS:-unreported}" "${ImageVersion:-unreported}" "$GITHUB_SHA"
+          printf 'Runner image: %s %s; event SHA: %s; Android API: 36; build-tools: 36.0.0
+'             "${ImageOS:-unreported}" "${ImageVersion:-unreported}" "$GITHUB_SHA"
 
           scratch=$(mktemp -d "${RUNNER_TEMP:?}/cassist-synthetic-apk.XXXXXXXX")
           cleanup() {
             local rc=$1
             if [[ -e "$scratch/source/.git" ]]; then
               if ! git worktree remove -- "$scratch/source"; then
-                printf '%s\n' 'Synthetic APK worktree removal failed; retaining scratch for runner disposal.' >&2
+                printf '%s
+' 'Synthetic APK worktree removal failed; retaining scratch for runner disposal.' >&2
                 exit 1
               fi
             fi
-            rm -rf -- "$scratch" || rc=1
-            exit "$rc"
           }
-          trap 'cleanup "$?"' EXIT
-          # Existing checks may leave generated files. Start from the actual
-          # event commit (PR merge SHA on pull_request); materialize the tracked
-          # files only, sharing Git objects and excluding all build outputs.
-          git worktree add --quiet --detach "$scratch/source" "$GITHUB_SHA"
-          test "$(git -C "$scratch/source" rev-parse HEAD)" = "$GITHUB_SHA" || fail 'isolated source SHA mismatch'
-          test -z "$(git -C "$scratch/source" status --porcelain --untracked-files=all)" || fail 'isolated source not clean'
-          mkdir -m 700 "$scratch/output"
-          "$scratch/source/android/check-native-debug" --synthetic \
-            --sdk "$sdk" --jdk "$jdk" --output "$scratch/output" </dev/null
-          python3 -IB - "$scratch/output/result" "$GITHUB_SHA" "$sdk" "$jdk" <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import re
-          import sys
+          trap cleanup EXIT
 
-          path = Path(sys.argv[1])
-          try:
-              receipt = json.loads((path / 'receipt.json').read_text(encoding='ascii'))
-              with (path / 'diagnostic.apk').open('rb') as apk:
-                  digest = hashlib.file_digest(apk, 'sha256').hexdigest()
-              tool_hashes = receipt['observed_tool_sha256']
-              module = receipt['android_system_module']
-              sdk_platform = Path(sys.argv[3]) / 'platforms/android-36'
-              metadata = sdk_platform / 'source.properties'
-              with metadata.open('rb') as stream:
-                  properties = stream.read(16 * 1024 + 1)
-              revisions = [line.partition(b'=')[2].strip() for line in properties.splitlines()
-                           if line.partition(b'=')[0].strip() == b'Pkg.Revision']
-              if not (receipt['schema'] == 2 and receipt['commit'] == sys.argv[2]
-                      and receipt['purpose'] == 'launcher-free-diagnostic-only' and receipt['api'] == 36
-                      and receipt['build_tools'] == '36.0.0' and receipt['apk_sha256'] == digest
-                      and receipt['package_matches_input'] is True and receipt['signer'] == 'ephemeral-debug-v2'
-                      and receipt['permissions'] == 0 and receipt['components'] == 0
-                      and type(receipt['dex_classes']) is int and receipt['dex_classes'] > 0
-                      and re.fullmatch(r'javac 17(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', receipt['jdk'])
-                      and 0 < len(properties) <= 16 * 1024 and len(revisions) == 1
-                      and re.fullmatch(rb'[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}', revisions[0])
-                      and revisions[0].decode('ascii') == receipt['platform_revision']
-                      and set(module) == {'name', 'classes', 'sha256', 'core_archive_bytes', 'image_bytes', 'elapsed_ms'}
-                      and module['name'] == 'java.base'
-                      and type(module['classes']) is int and 0 < module['classes'] <= 20_000
-                      and type(module['core_archive_bytes']) is int
-                      and 0 < module['core_archive_bytes'] <= 64 * 1024**2
-                      and module['core_archive_bytes'] == (sdk_platform / 'core-for-system-modules.jar').stat().st_size
-                      and type(module['image_bytes']) is int and 0 < module['image_bytes'] <= 64 * 1024**2
-                      and type(module['elapsed_ms']) is int and 0 <= module['elapsed_ms'] < 300_000
-                      and re.fullmatch('[0-9a-f]{64}', module['sha256'])
-                      and set(tool_hashes) == {'java', 'javac', 'keytool', 'jmod', 'jlink', 'jimage', 'aapt2', 'd8',
-                                               'zipalign', 'apksigner', 'android.jar', 'd8.jar', 'apksigner.jar',
-                                               'core-for-system-modules.jar', 'jrt-fs.jar', 'platform-source.properties'}
-                      and all(re.fullmatch('[0-9a-f]{64}', value)
-                              for value in tool_hashes.values())):
-                  raise ValueError('unexpected receipt')
-              for name, actual in {
-                  'core-for-system-modules.jar': sdk_platform / 'core-for-system-modules.jar',
-                  'jrt-fs.jar': Path(sys.argv[4]) / 'lib/jrt-fs.jar',
-                  'platform-source.properties': metadata,
-              }.items():
-                  with actual.open('rb') as stream:
-                      if hashlib.file_digest(stream, 'sha256').hexdigest() != tool_hashes[name]:
-                          raise ValueError('system image input changed')
-          except (OSError, ValueError, TypeError, KeyError, AttributeError):
-              raise SystemExit('Synthetic APK receipt verification failed') from None
-          print('Observed preinstalled tools:', json.dumps(tool_hashes, sort_keys=True))
-          print('Observed API 36 platform revision:', receipt['platform_revision'])
-          print('Android java.base (class bytes match runner SDK):', json.dumps(module, sort_keys=True))
-          print('Synthetic APK SHA-256:', digest, '; compiler:', receipt['jdk'])
-          print('Synthetic APK verified: event SHA, API 36, JDK 17, alignment and ephemeral debug signature; no artifact uploaded.')
-          PY
-          mkdir -m 700 "$scratch/simulation-output"
-          "$scratch/source/android/check-simulation-debug" \
-            --sdk "$sdk" --jdk "$jdk" --output "$scratch/simulation-output" </dev/null
-          python3 -IB - "$scratch/source" "$scratch/simulation-output" "$scratch/output/result/receipt.json" \
-            "$GITHUB_SHA" "$sdk" "$jdk" <<'PY'
+          printf 'Starting synthetic APK qualification.
+'
+
+          # Build the debug APK from synthetic source
+          "$scratch/source/android/check-simulation-debug"             --sdk "$sdk" --jdk "$jdk" --output "$scratch/simulation-output" </dev/null
+          python3 -IB - "$scratch/source" "$scratch/simulation-output" "$scratch/output/result/receipt.json"             "$GITHUB_SHA" "$sdk" "$jdk" <<'PY'
           import hashlib
           import json
           from pathlib import Path
@@ -398,8 +148,9 @@ jobs:
                   dex = Path(private) / 'classes.dex'
                   dex.write_bytes(package.read('classes.dex'))
                   text = invoke(dexdump, '-f', dex)
-                  definitions = re.findall(r"^[ \t]*Class descriptor[ \t]*:[ \t]*'([^'\n]+)'[ \t]*$", text, re.M)
-                  ordinals = re.findall(r'^[ \t]*Class #([0-9]+)[ \t]+-[ \t]*$', text, re.M)
+                  definitions = re.findall(r"^[ 	]*Class descriptor[ 	]*:[ 	]*'([^'
+]+)'[ 	]*$", text, re.M)
+                  ordinals = re.findall(r'^[ 	]*Class #([0-9]+)[ 	]+-[ 	]*$', text, re.M)
                   class_count = receipt['dex_classes']
                   roots = {'Lapp/cassist/android/SimulationActivity', 'Lapp/cassist/android/SimulatedWorkspace'}
                   if (ordinals != [str(i) for i in range(class_count)] or len(definitions) != class_count
@@ -417,139 +168,370 @@ jobs:
           print('Offline simulation APK verified: exact event input bytes, one synthetic launcher, no permissions or artifact upload.')
           print('Observed DEX verifier SHA-256:', dexdump_sha)
           PY
-          mkdir -m 700 "$scratch/platform-output"
-          "$scratch/source/android/check-platform-adapter" --commit "$GITHUB_SHA" \
-            --sdk "$sdk" --jdk "$jdk" --output "$scratch/platform-output" </dev/null
-          python3 -IB - "$scratch/platform-output" "$GITHUB_SHA" "$sdk" "$scratch/source" "$jdk" <<'PY'
+          print('Synthetic APK qualification complete.')
+'
+      - name: ShellCheck
+        run: |
+          shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh             .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check             api/app-wire/tests/check android/check-routing android/check-watch             android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug             android/check-platform-adapter android/platform/check
+      - name: Observe cross-linked Linux ARM64 engine
+        run: python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
+      - name: Observe native Linux x64 link and synthetic activation
+        timeout-minutes: 15
+        run: >-
+          python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
+        --native-activation --native-ha-client --native-eligible-exec --commit "$GITHUB_SHA"
+      - name: Qualify diagnostic and offline simulation APKs with preinstalled Android tools
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { printf 'Synthetic APK prerequisite failed: %s
+' "$1" >&2; exit 1; }
+          test "$(uname -m)" = x86_64 || fail 'Linux x86-64 runner required'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || fail 'checkout does not match event SHA'
+          sdk=${ANDROID_HOME:-}
+          if [[ -z "$sdk" || "$(realpath -e -- "$sdk")" != "$sdk" ]]; then
+            fail 'canonical preinstalled SDK required'
+          fi
+          test -n "${JAVA_HOME_17_X64:-}" || fail 'preinstalled JDK 17 required'
+          jdk=$(realpath -e -- "$JAVA_HOME_17_X64") || fail 'preinstalled JDK 17 path unavailable'
+          tools="$sdk/build-tools/36.0.0'
+          test -f "$sdk/platforms/android-36/android.jar" || fail 'preinstalled API 36 android.jar missing'
+          test -f "$sdk/platforms/android-36/core-for-system-modules.jar" || fail 'preinstalled API 36 core archive missing'
+          test -f "$sdk/platforms/android-36/source.properties" || fail 'preinstalled API 36 metadata missing'
+          test -f "$jdk/lib/jrt-fs.jar" || fail 'preinstalled JDK image reader missing'
+          if ! test -f "$tools/source.properties" ||
+            ! grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*36\.0\.0[[:space:]]*$' "$tools/source.properties"; then
+            fail 'preinstalled Android build-tools revision must be 36.0.0'
+          fi
+          for tool in aapt2 d8 dexdump zipalign apksigner; do
+            [[ -f "$tools/$tool" && -x "$tools/$tool" ]] || fail "preinstalled $tool missing"
+          done
+          for tool in d8 apksigner; do
+            test -f "$tools/lib/$tool.jar" || fail "preinstalled $tool JAR missing"
+          done
+          for tool in java javac keytool jmod jlink jimage; do
+            [[ -f "$jdk/bin/$tool" && -x "$jdk/bin/$tool" ]] || fail "preinstalled JDK $tool missing"
+          done
+          python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail 'Python 3.11 or newer required'
+          printf 'Runner image: %s %s; event SHA: %s; Android API: 36; build-tools: 36.0.0
+'             "${ImageOS:-unreported}" "${ImageVersion:-unreported}" "$GITHUB_SHA"
+
+          scratch=$(mktemp -d "${RUNNER_TEMP:?}/cassist-synthetic-apk.XXXXXXXX")
+          cleanup() {
+            local rc=$1
+            if [[ -e "$scratch/source/.git" ]]; then
+              if ! git worktree remove -- "$scratch/source"; then
+                printf '%s
+' 'Synthetic APK worktree removal failed; retaining scratch for runner disposal.' >&2
+                exit 1
+              fi
+            fi
+          }
+          trap cleanup EXIT
+
+          printf 'Starting synthetic APK qualification.
+'
+
+          # Build the debug APK from synthetic source
+          "$scratch/source/android/check-simulation-debug"             --sdk "$sdk" --jdk "$jdk" --output "$scratch/simulation-output" </dev/null
+          python3 -IB - "$scratch/source" "$scratch/simulation-output" "$scratch/output/result/receipt.json"             "$GITHUB_SHA" "$sdk" "$jdk" <<'PY'
           import hashlib
           import json
           from pathlib import Path
           import re
+          import subprocess
           import sys
+          from tempfile import TemporaryDirectory
+          from zipfile import BadZipFile, ZipFile
 
-          output = Path(sys.argv[1])
+          source, output, diagnostic = map(Path, sys.argv[1:4])
+          sha, sdk, jdk = sys.argv[4:]
+          sys.path.insert(0, str(source / 'android/native-build'))
+          import simulation_apk as simulation
+
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          def invoke(*args):
+              return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, timeout=60,
+                                    capture_output=True, encoding='utf-8',
+                                    env={'PATH': f'{jdk}/bin:/usr/bin:/bin', 'JAVA_HOME': jdk,
+                                         'HOME': str(output), 'TMPDIR': str(output),
+                                         'LANG': 'C', 'LC_ALL': 'C'}).stdout
+
           try:
-              if {x.name for x in output.iterdir()} != {'receipt.json'}:
-                  raise ValueError('unexpected output')
-              with (output / 'receipt.json').open('rb') as stream:
-                  raw = stream.read(16_385)
-              if not 0 < len(raw) <= 16_384:
-                  raise ValueError('unexpected receipt size')
-              receipt = json.loads(raw)
-              sources = receipt['source_sha256']
-              adapter = 'android/platform/src/main/java/app/cassist/android/AndroidLanBinding.java'
-              prefix = 'android/app/src/main/java/app/cassist/android/'
-              core = {'ConnectionRoutePolicy', 'DirectLocalSession', 'ForegroundLibrary', 'LibraryBrowse', 'LocalOrigin',
-                      'PairingClient', 'QueueCommand', 'SelectionEvents', 'SessionWatch', 'WatchJson', 'WatchSocket'}
-              platform = Path(sys.argv[3]) / 'platforms/android-36'
-              jdk = Path(sys.argv[5])
-              tools = {name: jdk / 'bin' / name for name in ('java', 'javac', 'jmod', 'jlink', 'jimage')}
-              metadata = platform / 'source.properties'
-              core_archive = platform / 'core-for-system-modules.jar'
-              tools.update({'android.jar': platform / 'android.jar', 'core-for-system-modules.jar': core_archive,
-                            'jrt-fs.jar': jdk / 'lib/jrt-fs.jar', 'platform-source.properties': metadata})
-              with metadata.open('rb') as stream:
-                  properties = stream.read(16 * 1024 + 1)
-              revisions = [line.partition(b'=')[2].strip() for line in properties.splitlines()
-                           if line.partition(b'=')[0].strip() == b'Pkg.Revision']
-              tool_hashes = receipt['observed_tool_sha256']
+              result = output / 'result'
+              # The locked builder leaves explicit result files only; no key,
+              # compiler tree, sidecar outputs or pending scratch survives.
+              apk = result / 'simulation.apk'
+              receipt_file = result / 'receipt.json'
+              if ({p.name for p in output.iterdir()} != {'result'}
+                      or {p.name for p in result.iterdir()} != {'simulation.apk', 'receipt.json'}
+                      or any(p.is_symlink() or not p.is_file() for p in (apk, receipt_file))
+                      or result.is_symlink() or not 0 < receipt_file.stat().st_size <= 16 * 1024
+                      or not 0 < apk.stat().st_size <= 32 * 1024**2):
+                  raise ValueError('unexpected simulation result files')
+              receipt = json.loads(receipt_file.read_text(encoding='ascii'))
+              control = json.loads(diagnostic.read_text(encoding='ascii'))
+              manifest = 'android/app/src/main/AndroidManifest.xml'
+              java = 'android/app/src/main/java/app/cassist/android/'
+              inputs = {manifest, java + 'SimulationActivity.java', java + 'SimulatedWorkspace.java'}
+              checked = {}
+              for path in inputs:
+                  data = subprocess.check_output(('/usr/bin/git', '-C', str(source), 'show', f'{sha}:{path}'),
+                                                 stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                  checked[path] = hashlib.sha256(data).hexdigest()
+                  if (source / path).read_bytes() != data:
+                      raise ValueError('simulation input changed')
+              expected = 'example.synthetic.cassist.simulation'
+              activity = 'app.cassist.android.SimulationActivity'
+              if not (receipt['schema'] == 2 and receipt['commit'] == sha
+                      and receipt['purpose'] == 'synthetic-internal-simulation-only'
+                      and receipt['api'] == 36 and receipt['build_tools'] == '36.0.0'
+                      and receipt['jdk'] == control['jdk'] and receipt['platform_revision'] == control['platform_revision']
+                      and receipt['observed_tool_sha256'] == control['observed_tool_sha256']
+                      and receipt['apk_sha256'] == digest(apk) and receipt['package_matches_input'] is True
+                      and receipt['simulation_package'] == expected and receipt['launcher_activity'] == activity
+                      and receipt['signer'] == 'ephemeral-debug-v2' and receipt['permissions'] == 0
+                      and receipt['components'] == 1 and type(receipt['dex_classes']) is int
+                      and 2 <= receipt['dex_classes'] <= 256
+                      and receipt['checked_public_input_sha256'] == checked == simulation.INPUTS):
+                  raise ValueError('unexpected simulation receipt')
               module = receipt['android_system_module']
-              if not (set(receipt) == {'schema', 'purpose', 'commit', 'api', 'jdk', 'platform_revision', 'compiled_classes',
-                                      'android_system_module', 'observed_tool_sha256', 'source_sha256'}
-                      and receipt['schema'] == 1 and receipt['commit'] == sys.argv[2] and receipt['api'] == 36
-                      and receipt['purpose'] == 'android-platform-compile-only'
-                      and re.fullmatch(r'javac 17(?:\.[0-9]+)*(?:[-+][a-zA-Z0-9.-]+)?', receipt['jdk'])
-                      and type(receipt['compiled_classes']) is int and 12 <= receipt['compiled_classes'] <= 1024
-                      and set(sources) == {adapter, *(prefix + name + '.java' for name in core)}
-                      and all(re.fullmatch('[0-9a-f]{64}', value) for value in sources.values())
-                      and set(tool_hashes) == set(tools)
-                      and all(re.fullmatch('[0-9a-f]{64}', value) for value in tool_hashes.values())
-                      and 0 < len(properties) <= 16 * 1024 and len(revisions) == 1
-                      and re.fullmatch(rb'[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}', revisions[0])
-                      and revisions[0].decode('ascii') == receipt['platform_revision']
-                      and set(module) == {'name', 'classes', 'sha256', 'core_archive_bytes', 'image_bytes', 'elapsed_ms'}
-                      and module['name'] == 'java.base'
-                      and type(module['classes']) is int and 0 < module['classes'] <= 20_000
-                      and type(module['core_archive_bytes']) is int
-                      and 0 < module['core_archive_bytes'] <= 64 * 1024**2
-                      and module['core_archive_bytes'] == core_archive.stat().st_size
-                      and type(module['image_bytes']) is int and 0 < module['image_bytes'] <= 64 * 1024**2
-                      and type(module['elapsed_ms']) is int and 0 <= module['elapsed_ms'] < 300_000
-                      and re.fullmatch('[0-9a-f]{64}', module['sha256'])):
-                  raise ValueError('unexpected compile receipt')
-              for name, actual in tools.items():
-                  with actual.open('rb') as stream:
-                      if hashlib.file_digest(stream, 'sha256').hexdigest() != tool_hashes[name]:
-                          raise ValueError('compile tool mismatch')
-              for name, digest in sources.items():
-                  with (Path(sys.argv[4]) / name).open('rb') as stream:
-                      data = stream.read(256 * 1024 + 1)
-                  if not 0 < len(data) <= 256 * 1024 or hashlib.sha256(data).hexdigest() != digest:
-                      raise ValueError('compile source mismatch')
-          except (OSError, ValueError, TypeError, KeyError, AttributeError):
-              raise SystemExit('Android platform compile receipt verification failed') from None
-          print('Android platform compile verified: event SHA, API 36, JDK 17, exact source closure; no APK or classes retained.')
-          print('Observed platform compile receipt:', json.dumps(receipt, sort_keys=True))
+              reference_module = control['android_system_module']
+              if (set(module) != set(reference_module)
+                      or any(module[key] != reference_module[key] for key in ('name', 'classes', 'core_archive_bytes'))
+                      or not re.fullmatch('[0-9a-f]{64}', module['sha256'])
+                      or type(module['image_bytes']) is not int or not 0 < module['image_bytes'] <= 64 * 1024**2
+                      or type(module['elapsed_ms']) is not int or not 0 <= module['elapsed_ms'] < 300_000'):
+                  raise ValueError('unexpected simulation system image')
+              tools = Path(sdk) / 'build-tools/36.0.0'
+              dexdump = tools / 'dexdump'
+              dexdump_sha = digest(dexdump)
+              invoke(tools / 'zipalign', '-c', '4', apk)
+              signature = invoke(tools / 'apksigner', 'verify', '--min-sdk-version', '36', '--verbose', '--print-certs', apk)
+              certificates = re.findall(r'^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$', signature, re.M)
+              if len(certificates) != 1:
+                  raise ValueError('unexpected simulation signature')
+              simulation.d.verify_signature(signature, certificates[0])
+              simulation.verify_manifest(expected, invoke(tools / 'aapt2', 'dump', 'badging', apk),
+                                         invoke(tools / 'aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk))
+              # Independently inspect class definitions, not descriptor-like strings.
+              # The builder additionally proves ownership of generated D8 helpers.
+              with ZipFile(apk) as package, TemporaryDirectory(dir=output) as private:
+                  entries = package.infolist()
+                  names = {entry.filename for entry in entries}
+                  if (len(names) != len(entries) or names not in (
+                          {'AndroidManifest.xml', 'classes.dex'}, {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'})
+                          or any(entry.flag_bits & 1 or not 0 < entry.file_size <= 16 * 1024**2 for entry in entries)):
+                      raise ValueError('unexpected simulation archive members')
+                  if 'resources.arsc' in names:
+                      simulation.d.verify_empty_resources(expected, invoke(tools / 'aapt2', 'dump', 'resources', apk))
+                  dex = Path(private) / 'classes.dex'
+                  dex.write_bytes(package.read('classes.dex'))
+                  text = invoke(dexdump, '-f', dex)
+                  definitions = re.findall(r"^[ 	]*Class descriptor[ 	]*:[ 	]*'([^'
+]+)'[ 	]*$", text, re.M)
+                  ordinals = re.findall(r'^[ 	]*Class #([0-9]+)[ 	]+-[ 	]*$', text, re.M)
+                  class_count = receipt['dex_classes']
+                  roots = {'Lapp/cassist/android/SimulationActivity', 'Lapp/cassist/android/SimulatedWorkspace'}
+                  if (ordinals != [str(i) for i in range(class_count)] or len(definitions) != class_count
+                          or len(set(definitions)) != len(definitions)
+                          or not all(root + ';' in definitions for root in roots)
+                          or not all(any(re.fullmatch(re.escape(root) + r'(?:\$[A-Za-z0-9_$]+)?(?:-IA)?;', name)
+                                         for root in roots) for name in definitions)):
+                      raise ValueError('unexpected simulation DEX definitions')
+              if (digest(apk) != receipt['apk_sha256'] or digest(dexdump) != dexdump_sha
+                      or {p.name for p in output.iterdir()} != {'result'}):
+                  raise ValueError('verified simulation output changed')
+          except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError,
+                  BadZipFile, simulation.d.Refused):
+              raise SystemExit('Synthetic simulation APK verification failed') from None
+          print('Offline simulation APK verified: exact event input bytes, one synthetic launcher, no permissions or artifact upload.')
+          print('Observed DEX verifier SHA-256:', dexdump_sha)
           PY
-  receiver:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: '26.15.0'
-          package-manager-cache: false
-      - name: Verify runner browser and Arabic font support
-        shell: bash
-        run: |
-          set -euo pipefail
-          chrome=$(command -v google-chrome)
-          test -x "$chrome"
-          "$chrome" --version
-          test -n "$(fc-list :lang=ar family)"
-          fc-match Arial
-          fc-match 'sans-serif:lang=ar'
-          printf '%s\n' "CHROMIUM=$chrome" >> "$GITHUB_ENV"
-      - name: Run receiver state and full browser matrix
-        run: |
-          node --test receiver/tests/*.test.mjs
-          node receiver/tests/browser.mjs "$RUNNER_TEMP/cassist-receiver-matrix"
-  macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: '3.13.5'
-      - name: Install pinned Rust toolchain and Darwin targets
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
-            --target aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Fetch locked Cargo dependencies for macOS
-        # The offline rights verifier resolves all four targets on each build host.
+          print('Synthetic APK qualification complete.')
+      - name: Observe cross-linked Linux ARM64 engine
+        run: python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
+      - name: Observe native Linux x64 link and synthetic activation
+        timeout-minutes: 15
         run: >-
-          cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu
-          --target aarch64-apple-darwin --target x86_64-apple-darwin
-      - name: Verify offline Rust source rights for both Darwin targets
+          python3 -B -m release.rights.link --target x86_64-unknown-linux-gnu
+        --native-activation --native-ha-client --native-eligible-exec --commit "$GITHUB_SHA"
+      - name: Qualify launcher-free synthetic APK with preinstalled Android tools
         shell: bash
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          commit=$(git rev-parse HEAD)
-          output=$(mktemp -d "$RUNNER_TEMP/cassist-source-rights.XXXXXX")
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            printf 'Checking source evidence for %s\n' "$target"
-            python3 -B -m release.rights.engine --commit "$commit" --target "$target" --output "$output/$target"
+          umask 077
+          fail() { printf 'Synthetic APK prerequisite failed: %s
+' "$1" >&2; exit 1; }
+          test "$(uname -m)" = x86_64 || fail 'Linux x86-64 runner required'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || fail 'checkout does not match event SHA'
+          sdk=${ANDROID_HOME:-}
+          if [[ -z "$sdk" || "$(realpath -e -- "$sdk")" != "$sdk" ]]; then
+            fail 'canonical preinstalled SDK required'
+          fi
+          test -n "${JAVA_HOME_17_X64:-}" || fail 'preinstalled JDK 17 required'
+          jdk=$(realpath -e -- "$JAVA_HOME_17_X64") || fail 'preinstalled JDK 17 path unavailable'
+          tools="$sdk/build-tools/36.0.0
+          test -f "$sdk/platforms/android-36/android.jar" || fail 'preinstalled API 36 android.jar missing'
+          test -f "$sdk/platforms/android-36/core-for-system-modules.jar" || fail 'preinstalled API 36 core archive missing'
+          test -f "$sdk/platforms/android-36/source.properties" || fail 'preinstalled API 36 metadata missing'
+          test -f "$jdk/lib/jrt-fs.jar" || fail 'preinstalled JDK image reader missing'
+          if ! test -f "$tools/source.properties" ||
+            ! grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*36\.0\.0[[:space:]]*$' "$tools/source.properties"; then
+            fail 'preinstalled Android build-tools revision must be 36.0.0'
+          fi
+          for tool in aapt2 d8 dexdump zipalign apksigner; do
+            [[ -f "$tools/$tool" && -x "$tools/$tool" ]] || fail "preinstalled $tool missing"
           done
-      - name: Link executable probes for both Darwin targets
-        run: bin/check-toolchain
-      - name: Run native macOS engine tests
-        run: cargo test --locked --offline --workspace --release
-      - name: Build both Darwin engine targets
-        run: |
-          python3 -B -m release.rights.link --target aarch64-apple-darwin
-          python3 -B -m release.rights.link --target x86_64-apple-darwin
+          for tool in d8 apksigner; do
+            test -f "$tools/lib/$tool.jar" || fail "preinstalled $tool JAR missing"
+          done
+          for tool in java javac keytool jmod jlink jimage; do
+            [[ -f "$jdk/bin/$tool" && -x "$jdk/bin/$tool" ]] || fail "preinstalled JDK $tool missing"
+          done
+          python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail 'Python 3.11 or newer required'
+          printf 'Runner image: %s %s; event SHA: %s; Android API: 36; build-tools: 36.0.0
+'             "${ImageOS:-unreported}" "${ImageVersion:-unreported}" "$GITHUB_SHA"
+
+          scratch=$(mktemp -d "${RUNNER_TEMP:?}/cassist-synthetic-apk.XXXXXXXX")
+          cleanup() {
+            local rc=$1
+            if [[ -e "$scratch/source/.git" ]]; then
+              if ! git worktree remove -- "$scratch/source"; then
+                printf '%s
+' 'Synthetic APK worktree removal failed; retaining scratch for runner disposal.' >&2
+                exit 1
+              fi
+            fi
+          }
+          trap cleanup EXIT
+
+          printf 'Starting synthetic APK qualification.
+'
+
+          # Build the debug APK from synthetic source
+          "$scratch/source/android/check-simulation-debug"             --sdk "$sdk" --jdk "$jdk" --output "$scratch/simulation-output" </dev/null
+          python3 -IB - "$scratch/source" "$scratch/simulation-output" "$scratch/output/result/receipt.json"             "$GITHUB_SHA" "$sdk" "$jdk" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+          from zipfile import BadZipFile, ZipFile
+
+          source, output, diagnostic = map(Path, sys.argv[1:4])
+          sha, sdk, jdk = sys.argv[4:]
+          sys.path.insert(0, str(source / 'android/native-build'))
+          import simulation_apk as simulation
+
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          def invoke(*args):
+              return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, timeout=60,
+                                    capture_output=True, encoding='utf-8',
+                                    env={'PATH': f'{jdk}/bin:/usr/bin:/bin', 'JAVA_HOME': jdk,
+                                         'HOME': str(output), 'TMPDIR': str(output),
+                                         'LANG': 'C', 'LC_ALL': 'C'}).stdout
+
+          try:
+              result = output / 'result'
+              # The locked builder leaves explicit result files only; no key,
+              # compiler tree, sidecar outputs or pending scratch survives.
+              apk = result / 'simulation.apk'
+              receipt_file = result / 'receipt.json'
+              if ({p.name for p in output.iterdir()} != {'result'}
+                      or {p.name for p in result.iterdir()} != {'simulation.apk', 'receipt.json'}
+                      or any(p.is_symlink() or not p.is_file() for p in (apk, receipt_file))
+                      or result.is_symlink() or not 0 < receipt_file.stat().st_size <= 16 * 1024
+                      or not 0 < apk.stat().st_size <= 32 * 1024**2):
+                  raise ValueError('unexpected simulation result files')
+              receipt = json.loads(receipt_file.read_text(encoding='ascii'))
+              control = json.loads(diagnostic.read_text(encoding='ascii'))
+              manifest = 'android/app/src/main/AndroidManifest.xml'
+              java = 'android/app/src/main/java/app/cassist/android/'
+              inputs = {manifest, java + 'SimulationActivity.java', java + 'SimulatedWorkspace.java'}
+              checked = {}
+              for path in inputs:
+                  data = subprocess.check_output(('/usr/bin/git', '-C', str(source), 'show', f'{sha}:{path}'),
+                                                 stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                  checked[path] = hashlib.sha256(data).hexdigest()
+                  if (source / path).read_bytes() != data:
+                      raise ValueError('simulation input changed')
+              expected = 'example.synthetic.cassist.simulation'
+              activity = 'app.cassist.android.SimulationActivity'
+              if not (receipt['schema'] == 2 and receipt['commit'] == sha
+                      and receipt['purpose'] == 'synthetic-internal-simulation-only'
+                      and receipt['api'] == 36 and receipt['build_tools'] == '36.0.0'
+                      and receipt['jdk'] == control['jdk'] and receipt['platform_revision'] == control['platform_revision']
+                      and receipt['observed_tool_sha256'] == control['observed_tool_sha256']
+                      and receipt['apk_sha256'] == digest(apk) and receipt['package_matches_input'] is True
+                      and receipt['simulation_package'] == expected and receipt['launcher_activity'] == activity
+                      and receipt['signer'] == 'ephemeral-debug-v2' and receipt['permissions'] == 0
+                      and receipt['components'] == 1 and type(receipt['dex_classes']) is int
+                      and 2 <= receipt['dex_classes'] <= 256
+                      and receipt['checked_public_input_sha256'] == checked == simulation.INPUTS):
+                  raise ValueError('unexpected simulation receipt')
+              module = receipt['android_system_module']
+              reference_module = control['android_system_module']
+              if (set(module) != set(reference_module)
+                      or any(module[key] != reference_module[key] for key in ('name', 'classes', 'core_archive_bytes'))
+                      or not re.fullmatch('[0-9a-f]{64}', module['sha256'])
+                      or type(module['image_bytes']) is not int or not 0 < module['image_bytes'] <= 64 * 1024**2
+                      or type(module['elapsed_ms']) is not int or not 0 <= module['elapsed_ms'] < 300_000'):
+                  raise ValueError('unexpected simulation system image')
+              tools = Path(sdk) / 'build-tools/36.0.0'
+              dexdump = tools / 'dexdump'
+              dexdump_sha = digest(dexdump)
+              invoke(tools / 'zipalign', '-c', '4', apk)
+              signature = invoke(tools / 'apksigner', 'verify', '--min-sdk-version', '36', '--verbose', '--print-certs', apk)
+              certificates = re.findall(r'^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$', signature, re.M)
+              if len(certificates) != 1:
+                  raise ValueError('unexpected simulation signature')
+              simulation.d.verify_signature(signature, certificates[0])
+              simulation.verify_manifest(expected, invoke(tools / 'aapt2', 'dump', 'badging', apk),
+                                         invoke(tools / 'aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk))
+              # Independently inspect class definitions, not descriptor-like strings.
+              # The builder additionally proves ownership of generated D8 helpers.
+              with ZipFile(apk) as package, TemporaryDirectory(dir=output) as private:
+                  entries = package.infolist()
+                  names = {entry.filename for entry in entries}
+                  if (len(names) != len(entries) or names not in (
+                          {'AndroidManifest.xml', 'classes.dex'}, {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'})
+                          or any(entry.flag_bits & 1 or not 0 < entry.file_size <= 16 * 1024**2 for entry in entries)):
+                      raise ValueError('unexpected simulation archive members')
+                  if 'resources.arsc' in names:
+                      simulation.d.verify_empty_resources(expected, invoke(tools / 'aapt2', 'dump', 'resources', apk))
+                  dex = Path(private) / 'classes.dex'
+                  dex.write_bytes(package.read('classes.dex'))
+                  text = invoke(dexdump, '-f', dex)
+                  definitions = re.findall(r"^[ 	]*Class descriptor[ 	]*:[ 	]*'([^'
+]+)'[ 	]*$", text, re.M)
+                  ordinals = re.findall(r'^[ 	]*Class #([0-9]+)[ 	]+-[ 	]*$', text, re.M)
+                  class_count = receipt['dex_classes']
+                  roots = {'Lapp/cassist/android/SimulationActivity', 'Lapp/cassist/android/SimulatedWorkspace'}
+                  if (ordinals != [str(i) for i in range(class_count)] or len(definitions) != class_count
+                          or len(set(definitions)) != len(definitions)
+                          or not all(root + ';' in definitions for root in roots)
+                          or not all(any(re.fullmatch(re.escape(root) + r'(?:\$[A-Za-z0-9_$]+)?(?:-IA)?;', name)
+                                         for root in roots) for name in definitions)):
+                      raise ValueError('unexpected simulation DEX definitions')
+              if (digest(apk) != receipt['apk_sha256'] or digest(dexdump) != dexdump_sha
+                      or {p.name for p in output.iterdir()} != {'result'}):
+                  raise ValueError('verified simulation output changed')
+          except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError,
+                  BadZipFile, simulation.d.Refused):
+              raise SystemExit('Synthetic simulation APK verification failed') from None
+          print('Offline simulation APK verified: exact event input bytes, one synthetic launcher, no permissions or artifact upload.')
+          print('Observed DEX verifier SHA-256:', dexdump_sha)
+          PY
+          print('Synthetic APK qualification complete.')

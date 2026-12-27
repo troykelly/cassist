@@ -28,6 +28,8 @@ rustc-ice-*.txt
 .dev.vars*
 .worktrees/
 /graphify-out/
+# Gradle merges this folder into the app, so Git must show it.
+!/android/app/src/debug/
 .wrangler/
 .venv*/
 .ha/

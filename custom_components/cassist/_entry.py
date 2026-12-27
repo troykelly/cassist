@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 DOMAIN = "cassist"
+APPROVAL_REQUIRED = "Cassist setup was not explicitly approved"
 AUTH_REQUIRED = "Fresh Cassist approval is required"
 VERIFICATION_FAILED = "Cassist verification failed"
 # Core 2026.10 requires boolean success; 2026.11 switches entry hooks to
@@ -43,9 +44,14 @@ def explicit_entry_verification(
     The caller supplies protected volatile storage. This neither issues nor
     redeems a grant. Keep entry data/options empty and do not persist the
     handle. Setup must be directly awaited on the same task; component
-    bootstrap and child tasks are not approval paths.
+    bootstrap and child tasks are not approval paths. A task that inherited a
+    spent approval may open its own; one that inherited a live approval may not.
     """
-    if entry.domain != DOMAIN or type(handle) is not str or not 1 <= len(handle) <= 256 or _APPROVAL.get() is not None:
+    inherited = _APPROVAL.get()
+    if (
+        entry.domain != DOMAIN or type(handle) is not str or not 1 <= len(handle) <= 256
+        or (inherited is not None and inherited.binding is not None)
+    ):
         raise ValueError("Invalid Cassist verification scope")
     owner = asyncio.current_task()
     if owner is None:
@@ -66,11 +72,11 @@ async def async_verify_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         raise ConfigEntryError(VERIFICATION_FAILED)
     approval = _APPROVAL.get()
     if approval is None or approval.binding is None:
-        raise ConfigEntryAuthFailed(AUTH_REQUIRED)
+        raise ConfigEntryError(APPROVAL_REQUIRED)
     authorized_hass, authorized_entry, owner, handle, store = approval.binding
     if authorized_hass is not hass or authorized_entry is not entry or owner is not asyncio.current_task():
         del handle, store
-        raise ConfigEntryAuthFailed(AUTH_REQUIRED)
+        raise ConfigEntryError(APPROVAL_REQUIRED)
     approval.binding = None
     del authorized_hass, authorized_entry, owner
     error = None

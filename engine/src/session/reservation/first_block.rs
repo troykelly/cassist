@@ -265,7 +265,10 @@ pub(super) fn render_direct(
     };
     let input = [processing::Input {
         binding: source.binding,
-        epoch: source.anchor.epoch,
+        epoch: render
+            .effective_anchor(source.binding)
+            .ok_or(FirstBlockError::Block)?
+            .epoch,
         start_frame: first.start_frame,
         samples: first.samples,
     }];

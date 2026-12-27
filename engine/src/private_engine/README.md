@@ -43,7 +43,12 @@ revocation fence, so a forward clock change cannot authorize a late send.
   HTTP head framing and WebSocket byte budgets are independent: read-ahead is
   counted on the WebSocket side at its original read timestamp. A five-second
   assembly bound applies from the first byte read; after decoding, the shorter
-  request deadline is measured from that same first-byte time. The relay has
+  request deadline is measured from that same first-byte time. A read already
+  past that deadline is dropped, its ticket stays spent and the leg continues.
+  This is decided once, under the revocation fence, directly before the reply
+  is queued. A queued frame cannot be recalled from the WebSocket and TLS
+  buffers, so it then has its own five-second bound, capped by the grant; if it
+  cannot finish, the leg ends and no other frame follows. The relay has
   its own unchanged authoritative end-to-end monotonic deadline.
 - Verify a real Rust client through the mandatory existing native workerd lane
   using a scoped fixture executable, explicit loopback address, ephemeral test

@@ -98,7 +98,7 @@ class Stage:
         gate.require(fingerprint(os.fstat(self.fd)) == self.root, "stage directory changed")
 
 
-def verify(stage_dir, inventory, exists, commit, phase, manifest_pin, evidence_pin):
+def verify(stage_dir, inventory, exists, commit, phase, manifest_pin, evidence_pin, *, released):
     """Verify a quiescent stage against trusted pins and an exact candidate tree."""
     with open_stage(stage_dir) as fd:
         stage = Stage(fd)
@@ -114,7 +114,7 @@ def verify(stage_dir, inventory, exists, commit, phase, manifest_pin, evidence_p
             return True
 
         manifest = gate.validate(inventory, manifest_bytes, evidence_bytes, manifest_pin,
-                                 commit, phase, exists, check_record)
+                                 commit, phase, exists, check_record, released=released)
         buffer = memoryview(bytearray(CHUNK_BYTES))
         for target, row in sorted(manifest["targets"].items()):
             for field in gate.MANIFEST_FIELDS[:-1]:
@@ -136,10 +136,13 @@ def main(argv=None):
     parser.add_argument("--commit", required=True, help="trusted candidate commit SHA")
     parser.add_argument("--manifest-sha256", required=True, help="independently persisted manifest pin")
     parser.add_argument("--evidence-sha256", required=True, help="trusted pin for this exact evidence index")
+    parser.add_argument("--released", required=True, nargs="*", metavar="TARGET",
+                        help="every target of every earlier release; give the option without names for the first")
     args = parser.parse_args(argv)
     try:
         inventory, exists = gate.candidate(args.commit)
-        verify(args.stage, inventory, exists, args.commit, args.phase, args.manifest_sha256, args.evidence_sha256)
+        verify(args.stage, inventory, exists, args.commit, args.phase, args.manifest_sha256, args.evidence_sha256,
+               released=frozenset(args.released))
     except gate.Invalid as err:
         print(f"Stage refused: {err}", file=sys.stderr)
         return 1

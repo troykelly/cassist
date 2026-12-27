@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# ShellCheck for every shell script that Git knows, found by its first line or by `.sh`, so that
+# no list can forget one. bin/check and the workflow both call this. Versions 0.9.0 (GitHub's
+# computer) and 0.10.0 (Debian 13) said the same on 24 December 2026.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if ! command -v shellcheck >/dev/null; then
+  echo '**** ShellCheck is missing: install the package shellcheck. The shell scripts are NOT checked. ****' >&2
+  exit 1
+fi
+names=.devcontainer/tool-versions.sh # Only read by others, so its names look unused.
+scripts=()
+while IFS= read -r -d '' path; do
+  # Gradle writes gradlew.
+  [[ $path != android/gradlew && $path != "$names" && -f $path && ! -L $path ]] || continue
+  first=
+  IFS= read -r first 2>/dev/null < "$path" || true
+  if [[ $path = *.sh || $first =~ ^'#!'.*[/\ ](ba|da)?sh([[:space:]]|$) ]]; then scripts+=("$path"); fi
+done < <(git ls-files -z)
+wait $! || { echo 'Git could not list the files' >&2; exit 1; }
+(( ${#scripts[@]} >= 20 )) || { echo "Only ${#scripts[@]} shell scripts found: the search is broken" >&2; exit 1; }
+# Nobody's own settings may switch a rule off.
+unset SHELLCHECK_OPTS
+shellcheck --norc -x -- "${scripts[@]}"
+shellcheck --norc -x -e SC2034 -- "$names"
+printf 'ShellCheck %s: %s scripts, no findings\n' "$(shellcheck --version | sed -n 's/^version: //p')" "$(( ${#scripts[@]} + 1 ))"

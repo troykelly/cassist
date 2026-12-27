@@ -15,8 +15,14 @@ final class LocalOrigin {
 
     URI uri() { return uri; }
     String host() { return uri.getHost(); }
+    /** Null if the host is a name. */
+    InetAddress literal() { return literal; }
     String authority() { return uri.getRawAuthority(); }
     int port() { return uri.getPort() == -1 ? 443 : uri.getPort(); }
+
+    /** Its text is canonical, so the same address is the same origin. */
+    @Override public boolean equals(Object other) { return other instanceof LocalOrigin one && uri.toString().equals(one.uri.toString()); }
+    @Override public int hashCode() { return uri.toString().hashCode(); }
 
     static LocalOrigin parse(URI uri) {
         if (uri == null) throw invalid();
@@ -77,7 +83,8 @@ final class LocalOrigin {
         return !scoped && (v6.isLoopbackAddress() || (a & 254) == 252);
     }
 
-    private static String ipv6(byte[] bytes) {
+    /** As RFC 5952 writes it. */
+    static String ipv6(byte[] bytes) {
         int[] groups = new int[8];
         int start = -1, longest = 1;
         for (int i = 0; i < groups.length; i++) groups[i] = ((bytes[2*i] & 255) << 8) | (bytes[2*i+1] & 255);

@@ -246,7 +246,8 @@ fn coordinates(layout: Layout<'_>, position: Position) -> Result<Coordinates, Er
 pub struct Client {
     base: Url,
     rule: OriginRule,
-    tls: HttpsTrust,
+    /// `None` if the owner agreed to plain HTTP.
+    tls: Option<HttpsTrust>,
     headers: PrivateHeaders,
     wait: Duration,
     active: Semaphore,
@@ -266,12 +267,40 @@ impl Client {
         wait: Duration,
     ) -> Result<Self, Error> {
         let url = url_source::parse_absolute(base).map_err(|_| Error::Configuration)?;
+        if url.scheme() != "https" {
+            return Err(Error::Configuration);
+        }
+        Self::build(base, url, rule, Some(tls), bearer, wait)
+    }
+
+    /// The same without encryption: everybody on the way can read the key and what is
+    /// played. Only for an owner who agreed to that, and only for a private address.
+    pub fn authorize_plain_http(
+        base: &str,
+        rule: OriginRule,
+        bearer: &str,
+        wait: Duration,
+    ) -> Result<Self, Error> {
+        let url = url_source::parse_absolute(base).map_err(|_| Error::Configuration)?;
+        if url.scheme() != "http" || !rule.allows_plain_http() {
+            return Err(Error::Configuration);
+        }
+        Self::build(base, url, rule, None, bearer, wait)
+    }
+
+    fn build(
+        base: &str,
+        url: Url,
+        rule: OriginRule,
+        tls: Option<HttpsTrust>,
+        bearer: &str,
+        wait: Duration,
+    ) -> Result<Self, Error> {
         let path = base
             .split_once("://")
             .and_then(|(_, authority)| authority.find('/').map(|split| &authority[split..]))
             .unwrap_or("/");
-        if url.scheme() != "https"
-            || rule.destination(&url).is_none()
+        if rule.destination(&url).is_none()
             || url.query().is_some()
             || url.path() != path
             || path.len() > 512
@@ -324,7 +353,7 @@ impl Client {
         let (status, body) = url_source::provider_json(
             &url,
             &self.rule,
-            &self.tls,
+            self.tls.as_ref(),
             &self.headers,
             patch,
             self.wait,
@@ -421,6 +450,59 @@ impl Client {
         wire::selection(&bytes, target, rate)
     }
 
+    /// The original files of a target, in playing order. Unlike `select`, this
+    /// needs neither usable chapters nor a usable position.
+    pub async fn originals(&self, target: Target) -> Result<Originals<'_>, Error> {
+        self.list_originals(target, false).await
+    }
+
+    /// The same, with the place at which the account stopped, if there is a usable one.
+    pub async fn resumable(&self, target: Target) -> Result<Originals<'_>, Error> {
+        self.list_originals(target, true).await
+    }
+
+    async fn list_originals(&self, target: Target, resume: bool) -> Result<Originals<'_>, Error> {
+        check_target(&target)?;
+        let _permit = self.acquire()?;
+        let path = format!("items/{}", target.item.as_str());
+        let mut url = self.endpoint(&path, Some("expanded=1"));
+        if resume {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("include", "progress");
+            if let Some(episode) = &target.episode {
+                query.append_pair("episode", episode.as_str());
+            }
+        }
+        let bytes = self.request(url, None).await?;
+        let wire::Files {
+            tracks,
+            bytes,
+            start,
+            title,
+        } = wire::originals(&bytes, &target)?;
+        Ok(Originals {
+            tracks,
+            bytes,
+            start,
+            title,
+            client: self,
+            target,
+        })
+    }
+
+    /// Follows no redirect, and ignores every URL that the provider names.
+    fn file(&self, target: &Target, id: &Id, limits: Limits) -> Result<HttpSource, Error> {
+        let path = format!("items/{}/file/{}", target.item.as_str(), id.as_str());
+        let (url, headers) = (self.endpoint(&path, None), self.headers.clone());
+        let rule = self.rule.clone();
+        let Some(tls) = self.tls.clone() else {
+            let source = HttpSource::authorize_in_the_clear(url.as_str(), rule, headers, limits);
+            return Ok(source?);
+        };
+        let source = HttpSource::authorize(url.as_str(), vec![rule], Some(tls), headers, limits)?;
+        Ok(source.without_redirects())
+    }
+
     /// Resolve a queued target just before playback. A finished cursor is not
     /// restarted implicitly; use the reconciler's checkpoint to report it.
     pub async fn select(&self, target: Target, rate: NonZeroU32) -> Result<Selection<'_>, Error> {
@@ -434,6 +516,51 @@ impl Client {
             baseline,
             started: false,
         })
+    }
+}
+
+/// Files to copy, with no position and no progress.
+pub struct Originals<'a> {
+    client: &'a Client,
+    target: Target,
+    tracks: Vec<Track>,
+    bytes: Option<u64>,
+    start: Option<Start>,
+    title: Option<String>,
+}
+
+/// A place in one of the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// Counted from 0.
+    pub file: usize,
+    pub milliseconds: u64,
+}
+
+impl Originals<'_> {
+    /// Where the account stopped. `None` at the beginning, after the end, and if this
+    /// was not asked for or cannot be told.
+    pub fn start(&self) -> Option<Start> {
+        self.start
+    }
+
+    /// Of the book or the episode.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// What the server says, which nobody has checked.
+    pub fn bytes(&self) -> Option<u64> {
+        self.bytes
+    }
+
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    pub fn source(&self, index: usize, limits: Limits) -> Result<HttpSource, Error> {
+        let track = self.tracks.get(index).ok_or(Error::Unplayable)?;
+        self.client.file(&self.target, &track.id, limits)
     }
 }
 
@@ -465,20 +592,7 @@ impl Selection<'_> {
     /// owner must revoke/drop the grant on source teardown.
     pub fn track_source(&self, index: usize, limits: Limits) -> Result<HttpSource, Error> {
         let track = self.meta.tracks.get(index).ok_or(Error::Unplayable)?;
-        let path = format!(
-            "items/{}/file/{}",
-            self.target.item.as_str(),
-            track.id.as_str()
-        );
-        let url = self.client.endpoint(&path, None);
-        Ok(HttpSource::authorize(
-            url.as_str(),
-            vec![self.client.rule.clone()],
-            Some(self.client.tls.clone()),
-            self.client.headers.clone(),
-            limits,
-        )?
-        .without_redirects())
+        self.client.file(&self.target, &track.id, limits)
     }
 
     /// Start one reconciler for this selection. The exclusive borrow prevents

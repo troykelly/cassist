@@ -1,22 +1,154 @@
 # Local pairing and controller authority
 
-`cassist_engine::lan` is the in-process trust and authorization core for [Local HTTP control v1](../api/v1/README.md). It is not a listener or an administration UI. It has no application network, storage, account, telemetry, or entitlement dependency and does not allocate or call into playback. Revoking a controller removes authority without mutating a session or stopping its output.
+`cassist_engine::lan` is the in-process trust and authorization core for [Local HTTP control v1](../api/v1/README.md). It is not a listener or an administration UI. Except for the optional store of player controllers described below, it has no storage. It has no application network, account, telemetry, or entitlement dependency and does not allocate or call into playback. Revoking a controller removes authority without mutating a session or stopping its output.
 
 ## Handoff, receipt, and expiry
 
-Run exactly one `LanAuthority` for the process's local engine identity and bind it to exactly one configured origin/key; replacing the engine identity, origin, or key must invalidate the authority. Only trusted local administration may issue a grant, see its administration identifier, alter controller ACLs, share a session, or revoke a grant/controller. The trusted handoff must independently authenticate the grant, origin and TLS SPKI fingerprint as one envelope. Discovery provides none of that trust. Only the TLS-verified local pairing route may hand the two canonical secrets to `redeem`; there is no public mint/revoke path and no plaintext or anonymous fallback.
+Run exactly one `LanAuthority` for the process's local engine identity and bind it to exactly one configured origin/key; replacing the engine identity, origin, or key must invalidate the authority. One exception: stored player controllers belong to the key alone, so a start with another origin and exactly the same key keeps them. A client still sends its bearer only where that key and the address that it connects to both verify, so nobody without that key can receive it. Only trusted local administration may issue a grant, see its administration identifier, alter controller ACLs, share a session, or revoke a grant/controller. The trusted handoff must independently authenticate the grant, origin and TLS SPKI fingerprint as one envelope. Discovery provides none of that trust. Only the TLS-verified local pairing route may hand the two canonical secrets to `redeem`; there is no public mint/revoke path and no plaintext or anonymous fallback.
 
-The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. A process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
+The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. Without the store, a process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
 
-The engine supplies system and monotonic clocks, not client timestamps. The Unix expiry uses whole seconds and is at most 30 days ahead at first commit; a monotonic deadline independently bounds use. A rollback below the Unix high-water mark blocks new credentials until the clock catches up and cannot restore old ones. Sample clocks after acquiring the lock. Invalid clock samples fail closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
+The engine supplies its clocks, not client timestamps. A credential ends once 90 days have passed since its last [use](#a-use-moves-the-end), by a count that no wall clock can speed up or turn back: see [The time that counts](#the-time-that-counts). The Unix expiry in the receipt is only an estimate, the wall clock at first commit plus 90 days, at least 1. No client may decide by it. A monotonic deadline bounds use as well. Sample clocks after acquiring the lock. A monotonic sample that goes back fails closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
 
 ## Scope and integration
 
-The local listener's one-second watchdog still samples both clocks under the authority lock. When clock and TLS identity are valid and neither a record nor a WebSocket invalidation is due, it does not walk the record, output, or socket tables. Expiry hints can be stale only in the early direction; a due pass refreshes them. Controller expiry observed by a request remains pending for socket invalidation until the registry is swept. The separate one-shot pending-output deadline, immediate trusted revocation, and ownership of already committed playback are unchanged. Registration reclaims dead or drained output slots before allocating one, so idle reclamation is not needed for capacity. This reduces scanning, not timer wakeups; no timing or hardware gain is implied.
+The local listener's one-second watchdog still samples both clocks under the authority lock. When neither a record nor a WebSocket invalidation is due, it does not walk the record, output, or socket tables. Expiry hints can be stale only in the early direction; a due pass refreshes them. Controller expiry observed by a request remains pending for socket invalidation until the registry is swept. The separate one-shot pending-output deadline, immediate trusted revocation, and ownership of already committed playback are unchanged. Registration reclaims dead or drained output slots before allocating one, so idle reclamation is not needed for capacity. This reduces scanning, not timer wakeups; no timing or hardware gain is implied.
 
 The handler must derive target, source and graph references from authoritative engine state, not from the caller's asserted ACL. Require complete visibility before disclosing a resource; an invisible resource returns `404` whereas a visible resource without write permission returns `403`. Translate absent, malformed (for Bearer), unknown, expired and revoked credentials to `401` without echoing credentials. Sessions are readable by the owner or an explicit read-only share; a writer must currently be the owner and have `control`. Graph writes require explicit edit grants over the target and effective graph dependencies, and must separately prove the edit cannot affect someone else's live output. Unknown effect is not an empty scope and must fail closed. The same control-plane lock covers ACL/revocation, complete resource read or commit, and replay receipt disclosure. `Authorized` is a result, not a reusable capability. In particular, a write replay must supply both the submitted and the original operation's resource references and recheck them before exposing success or a diagnostic.
 
-The [local transport](lan-service.md) provides an explicitly configured HTTPS listener for pairing and capability reads. Still required before exposing the full API: authenticated local operator administration/handoff, session/output/graph handler integration (including ACL derivation, atomic commit, and normal write idempotency), protected client credential storage, and an explicit persistent-state, rotation and restart design if credentials are to survive a restart. In-memory restart intentionally invalidates every grant, receipt and controller. Validate against real clients (TLS, reconnect, no opt-out traffic) before claiming v1 conformance.
+The [local transport](lan-service.md) provides an explicitly configured HTTPS listener for pairing and capability reads. Still required before exposing the full API: authenticated local operator administration/handoff, session/output/graph handler integration (including ACL derivation, atomic commit, and normal write idempotency), protected client credential storage, and an explicit persistent-state, rotation and restart design if credentials are to survive a restart. Restarting a memory-only authority intentionally invalidates every grant, receipt and controller. Validate against real clients (TLS, reconnect, no opt-out traffic) before claiming v1 conformance.
+
+## Stored controller records
+
+On Linux, `PairingStore::open` starts an authority whose player controllers survive a restart. Every other constructor stays memory-only. `LocalService::bind_with_pairings` and `start_with_pairings` use it: see [Stored player pairings](lan-service.md#stored-player-pairings). The [local player](../docs/local-player.md#pairing-devices) starts that service if its owner turns network control on.
+
+Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
+
+A start drops records that have ended, keeps the last use of the others, and saves once before it succeeds. Grants and receipts are never stored. No clock stops a start.
+
+To reset, drop the running store and its authority, then call `PairingStore::reset`. If that fails, call it again, never `open`: the old content may still be there.
+
+The file has the format 4 (`lan/persist.rs`). It holds the passed time, the clock that belongs to it, the next number and whether anybody was ever paired; for each controller its last use in passed time, and two dates only to show. A file of an earlier format is refused as `pairing_store_old_version` and stays as it is, a later one as `pairing_store_unsupported_version`. None of the earlier ones was ever published.
+
+A record also has `outputs`. This version knows only `all`. It keeps a list as it is, gives such a controller no access, and answers `503` with `/problems/no_access_now` and `limit_unknown`, never `401`: the credential is good, and a later version can read the list.
+
+### A use moves the end
+
+A controller ends once 90 days of counted time have passed since its last use. A use is a bearer that `authenticate` has accepted, or an open connection: the service counts those once an hour, for a client that watches and says nothing. A refused bearer, a replayed receipt and the owner's list are no use.
+
+A use notes the present count, in memory. The save that runs once a day anyway takes all of them along, so devices that are used at least every few days cause no more writes than none. Only if the stored use of a controller is seven days behind, a use makes a save due by itself. That is for a player that loses its power every evening, which never gets to the daily one. There is no write for each request.
+
+- A use is counted in the same step that found the bearer valid, under the same lock as a revocation. So a use never brings back a removed or expired controller.
+- A use that was not saved before a power cut is forgotten: up to about a week of them. The controller then ends earlier, never later.
+- The date of the last use is only to show. It is there only if the clock was believed at that moment, and is no evidence of who used the bearer.
+- A stolen bearer stays valid for as long as somebody uses it. Only removal ends it.
+- An app socket keeps the deadline that it had when it opened, so it closes after at most 90 days. The client connects again.
+
+### The time that counts
+
+`lan/life.rs` counts how much time has passed. The count only grows:
+
+- by the time awake (`CLOCK_MONOTONIC`);
+- by each sleep of the computer, at most 7 days of it (`CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`). A running service means to look every second, so normally each sleep has its own 7 days. All sleeps without a look between them share one: after a very short wake, while the look is held up, or while the service is stopped in a living process. Then less time counts, never more;
+- by the time that the player was off, at most 7 days of it, once in each process: at the first clock that is believed, compared with the clock that was saved.
+
+`clock.rs` believes a clock once it has gone on for ten minutes without a jump of more than an hour. A clock from before the date of the build, from before 1970 or from after 2100 was never set. Every new pairing works all the same, and lives as long as any other.
+
+The count, the clock and all uses go to the disk in one save: with every save, at least daily, hourly while no clock is believed, and at once when the first one is. After a sleep, the count grows first, whoever has ended goes, and only then an open connection counts as a use. A service that starts again in the same process goes on with the same count.
+
+What remains:
+
+- A year off counts as 7 days. So a lost device can still get in after a long time off. Removing it is the remedy.
+- About 13 starts with a time off of 7 days or more each, by the clock, end a controller that is not used meanwhile. So does a clock that is wrong in another way at each start. The same holds for sleeps: where the processor's clock stops, Linux takes the length of a sleep from the hardware clock. If that is far wrong each time, 13 sleeps between two uses end a pairing, even of a device that is used every day.
+- A power cut loses what has passed since the last save. The next start counts it if the clock is right.
+- An older copy of the store brings back whoever was removed since. Nothing on the disk shows that. If the clock says that the player was off for more than 7 days, `was_off_since` tells the owner for 30 days of counted time.
+- Whether the pause of a virtual machine counts was not tried.
+
+### The list of paired controllers
+
+`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, date of pairing and of the last use, how much time without a use is left, why it has no access if that is so, whether it is a browser and at which address, what it says it is, who made its code, and whether it was ever used, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
+
+The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Numbers start again from an earlier point, so that an old number can then mean another device, after a reset, if `controllers.json` was deleted, in a new or empty directory, and if an older copy of the store was restored.
+
+The name is what the client calls itself when it pairs. It comes from outside, so it is only text to show, and never decides anything. It can be empty, and two clients can have the same one. It never makes a pairing fail: control and text-direction characters are taken out, and it is cut to 128 bytes at a whole character. The same holds for `claims`, what the client says it is.
+
+This is version 3 of the store. For each controller it also holds the right (`view`, `control` or `setup`), `outputs` (always `all`), the address of a browser, `claims`, who made the code, whether the token was ever used, and `movedAt`, when a browser moved to another address. This version cannot move one: it always writes null there, and takes any other value for damage. The first use costs one more save, once in the life of a pairing. A file of version 1 or 2 is refused as `pairing_store_unsupported_version`, left as it is, and not converted, because neither was ever published. A word in the file that this version does not know is damage: no right is ever guessed.
+
+### Browsers
+
+A person types a short code into a browser: 8 of 32 characters that are hard to confuse, so 40 random bits. It lives five minutes and works once; a newer one ends it, and so does a restart. The engine derives an ordinary grant from it with HMAC-SHA-256 under a key that it makes at each start, and keeps only the digest of that grant. So the receipt, the 60 seconds for a lost answer and the save are those of every other pairing. Nobody can redeem such a grant at `/v1/pairing`.
+
+Wrong tries do not end a code, or any device at home could prevent every pairing. Instead the authority takes at most 4 tries a second from one address and 32 over all connections from the network, and as many again from this computer itself. Somebody who tries all the time finds a living code in one of about 114 million cases. One device at home cannot use up the tries of the others. One that takes many addresses, which is easy with IPv6, can; then no other device can pair a browser while it does that, but a browser on this computer still can. A try over the limit is answered with `429`, says nothing about the code and does not use it up. A browser that repeats its request because the answer was lost, with the same code and nonce and within the 60 seconds, gets its pairing before any limit is looked at. Without the nonce, which only that browser knows, nobody learns more by that. **A `429` to a pairing request, also at `/v1/pairing`, says only that this try did nothing.** An earlier one with the same code and nonce may still be waiting for the disk, or may have worked more than 60 seconds ago. So a client keeps both and asks again. A connection counts as from this computer if it comes from loopback or from the address that it was made to. That can also be somebody else: another user of this computer, a program in a container that shares its network, or whoever comes through a proxy or an SSH forwarding on it. So it only decides whose tries are counted together, and never gives a right.
+
+The token of a browser is accepted only as a cookie, only under `/v1/browser/`, and only at the host at which it was paired, on any port of it, since a cookie belongs to all ports of a host and the owner can change ours; the token of any other client only in `Authorization`. Both hold after a restart too, and a refused token does not count as used.
+
+A browser session is only as safe as the other HTTPS services at the same host, on any port, for example Home Assistant itself if it uses HTTPS. The browser sends them our cookie when it opens them, and their program can then use it here like the browser itself. They can also delete it, or replace it with a session of their own that is really paired here. Nothing in the engine prevents that, and neither does the `__Host-` prefix. A name that is used for Cassist alone does, as long as nobody opens another service by that name. Once the owner has set up such a name and the page can move the browser there, which is not built yet, the cookie at the old address ends with that move, so this gap is closed for that browser. What the parts do protect against: the exact `Origin`, against a foreign page in the person's browser, also one on another port; the exact `Host`, against DNS rebinding; the random value, against guessed and invented sessions; the `__Host-` prefix, against other names such as a sister subdomain, and against plain HTTP. Two engines at one host share the name of the cookie, so pairing with one signs the browser out of the other.
+
+A browser that is paired already and enters a new code gets a new pairing, and its old one ends in the same save. If the code would take a right away from it, it is refused, and the code stays good.
+
+`issue_browser_code` with `only_first` gives a code only if nobody was ever paired here. The store has a field of its own for that, `everPaired`, checked with the authority locked in the step that makes the code.
+
+- It becomes true together with the first pairing that is saved and complete. If that save fails, it stays false, although the number is used up: the browser gets `503 not_saved`, the same code can be tried again, and later a new first code can be made, without a restart.
+- While any device is being saved, no first code is made (`pairing_now`, exit status 1). A first code that waits ends in the same step in which any device is paired, so there is never a second first one.
+- Removing every pairing does not make it false again, and neither does the end of the last one. Otherwise a guest could be the first one.
+- A reset begins a new, empty store: then the first set-up is open again. That needs somebody at this computer.
+
+There is no backup yet: `player backup` and `player restore` only say so. A file with the count of its day would bring back every device, removed ones too. Before they come back, a restore has to count the whole time since the backup, without the cut, and to say which devices return.
+
+The page for administrators in Home Assistant uses `access` and `issue_access_code`. It never ends a code that was made at this computer or by that page, only one that a device made.
+
+A device with the right to set up can make a code too (`issue_device_code`), for a browser or for a client. That is checked in the step that makes it. The code never gives that right on, and ends with its maker: when it is removed, or its pairing ends. Only one code waits then. A new one of the same device ends its own; if somebody else's waits, there is none; and a code that is made at this computer, or by the page in Home Assistant, always goes first and ends it. So a stolen device can not keep the owner out. No network path offers this yet.
+
+### Removed, but not saved
+
+A removed controller has no access from that moment. If its removal is not on the disk, or the save is not where the next start looks, a restart would bring it back. So `removed_controllers` lists it until a save without it is complete and the directory was found again by its path. That list is kept only in memory.
+
+If a thread fails while it changes the pairings, nobody gets in any more. The service then ends by itself within about a second, and its owner starts it again from the disk. However a service ends, the next one in the same process leaves out everybody whom an earlier one removed, also if that could not be saved, and its first save takes them off the disk. Once a save without them is complete and was found by its path, they are forgotten here: no start can find them there any more. If the disk refuses that first save too, nobody gets in, and the player tries again by itself, after a second at first and then at growing intervals of up to a minute, for as long as it takes. Only the end of the whole player forgets that: after it, a removal that was never saved comes back, as the list of removals has said until then.
+
+A browser leaves with `POST /v1/browser/leave`. Its access and its connections end at once in every case. Only the answer `saved` deletes the cookie. With `not_on_disk` and `still_saving` it stays in the browser: it opens nothing, but only it tells the engine who asks again, and `/v1/browser/session` says `leaving` meanwhile. Without that, a browser could be told that it has left for good, and a stolen copy of its cookie would work again after a restart.
+
+### Waiting for the disk
+
+Two pairings can be saved at a time. A right code that finds no free place waits for up to a second, in the order in which the codes came, and then keeps the place that it was given. If that is not enough, the answer is `429`. Before every `429` the engine looks once more whether this code was used meanwhile, for example by an earlier try of the same client. Then it answers with that pairing instead, or with `503` if it cannot tell.
+
+### Locks and slow disks
+
+Lock order: the store lock, then the authority lock. Each snapshot is taken with both held, and only the store lock is held during disk I/O, so an older snapshot is never saved after a newer one. The store's methods block, so call them from a thread that may wait, never from an async, render or output thread. If the disk hangs, authentication, expiry, replay of a receipt, other grants and playback continue. New player pairings wait. A revocation takes effect and closes sockets at once, but its result waits. Limit how many calls may wait.
+
+### Rules for the caller
+
+- Revoke only through `PairingStore`. The authority's own methods do not report whether a revocation was saved.
+- Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
+- The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
+- Answer `NotSaved` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
+- Answer `Capacity` and `NoPlace` like a rate limit, with `429` and `Retry-After`. `NoPlace` means that all 32 stored places are taken: only an expiry or a revocation helps.
+- `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it.
+- After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
+
+### Failures and crashes
+
+| Event | In memory | After a restart |
+| --- | --- | --- |
+| Redeem: save failed, old content certain | Grant still usable, no controller | No controller |
+| Redeem: save failed, content unknown | Grant still usable, no controller; removal saved at once, then retried by `maintain` | Until a save succeeds, perhaps one controller whose token nobody received |
+| Redeem: grant revoked or expired during the save | No controller; removal saved as above | As above |
+| Redeem: crash during the save | - | No controller, or one whose token nobody received |
+| Redeem: crash after the save, before the reply arrives | - | One controller whose token perhaps nobody received; the receipt is gone |
+| Revoke: save failed, old content certain | Revoked | The controller is back until a save succeeds |
+| Revoke: save failed, content unknown | Revoked | The controller may be back until a save succeeds |
+| Revoke: crash before the save completes | - | The controller may be back |
+
+A controller whose token nobody received cannot be used. It takes one of 32 places until it expires, and the administration grant ID still revokes it. One grant never leaves two controllers. Repeating a revocation always saves everything again, even if the controller is already gone, and only a complete save is reported as saved.
+
+These limits also apply:
+
+- The file's checksum detects damage, not tampering. Whoever can write the file can also write a matching checksum.
+- A start with another origin saves it with its first save, in the same way, so a crash leaves the old or the new one. `PairingStore::moved_with` tells that start which clients may look for another origin. It is a hint: no later start repeats it, even if this one fails after its first save.
+- The store cannot tell that it was copied to another computer together with the key. Two players then have the same identity, and a revocation reaches only one of them. This is a mistake of the owner, which the store does not detect.
+- The store cannot tell that an older copy was restored. Restoring one can bring back a revoked controller, for as long as it is used and for about 90 days without.
+- Stop the player before restoring a copy. A running player does not read the file again, and its next save overwrites it.
+- Do not replace the directory while the player runs. Saves then go to the old directory, not to the one that the path names now. The store can check whether a newly opened directory is still the one it holds, but the caller must ask.
+- A damaged file, or one for another identity or version, is an error and is left unchanged. A separate, explicit reset discards all records and the count of passed time. It is never automatic, and refuses a file that is not a private file of the player's own user.
 
 ## Bounds and dependencies
 

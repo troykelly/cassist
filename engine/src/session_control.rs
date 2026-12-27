@@ -72,8 +72,10 @@ pub(crate) struct Session {
 pub(crate) struct Active {
     pub(crate) fence: Arc<HandoffFence>,
     pub(crate) entry: String,
+    /// Current content mapping, which can advance without changing the owner.
     pub(crate) generation: String,
-    pub(crate) revision: u64,
+    /// Immutable identity of the physical publication together with its fence.
+    pub(crate) start_revision: u64,
 }
 
 impl Session {

@@ -38,6 +38,25 @@ class LibraryContract(unittest.TestCase):
                         })
                     self.assertIn(str(status), operation['responses'])
 
+    def test_a_device_without_access_for_now(self):
+        """The one problem with a fourth field, and no other has it."""
+        good = {'type': '/problems/no_access_now', 'title': 'No access now', 'status': 503, 'noAccess': 'limit_unknown'}
+        usual = {'type': '/problems/unavailable', 'title': 'Unavailable', 'status': 503}
+        for name in ('Problem503', 'LibraryRead503Problem'):
+            check_named(name, good)
+            check_named(name, {**good, 'noAccess': 'a_word_of_later'})
+            check_named(name, usual)
+            for bad in ({**usual, 'noAccess': 'limit_unknown'}, {**usual, 'title': 'No access now'}, {**good, 'title': 'Unavailable'},
+                        {key: value for key, value in good.items() if key != 'noAccess'}, {**good, 'noAccess': 'No word'}, {**good, 'device': 'x'}):
+                with self.subTest(name, bad=bad), self.assertRaises(ValidationError):
+                    check_named(name, bad)
+        check_named('PairingProblem503', usual)
+        with self.assertRaises(ValidationError):
+            check_named('PairingProblem503', good)  # Whoever pairs has no credential yet.
+        for name, problem in (('Problem401', 'unauthenticated'), ('Problem429', 'rate_limited')):
+            with self.assertRaises(ValidationError):
+                check_named(name, {'type': f'/problems/{problem}', 'title': problem.capitalize().replace('_', ' '), 'status': int(name[-3:]), 'noAccess': 'limit_unknown'})
+
     def test_search_query_uses_unicode_scalar_count_and_explicit_whitespace(self):
         sample = CASES['search partial failure']['request']['body']
         check_named('LibrarySearchRequest', {**sample, 'q': '🎵' * 128})

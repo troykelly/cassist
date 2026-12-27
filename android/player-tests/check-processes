@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Tests processes.sh with processes that are non-dumpable, as the player is.
+set -euo pipefail
+# shellcheck source=android/player-tests/processes.sh
+. "$(dirname "$0")/processes.sh"
+fail() { printf 'check-processes: %s\n' "$1" >&2; exit 1; }
+word="synthetic-$$" pid='' begun=''
+# Our own child, not yet waited for: so its number is still its own.
+trap 'if [ -n "$pid" ]; then kill -KILL "$pid" 2> /dev/null || true; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
+launch() { # launch HOW: "normal", or "stubborn" to ignore TERM
+    local ready
+    exec {ready}< <(exec python3 -ISc '
+import ctypes, os, signal, sys, time
+if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0: # PR_SET_DUMPABLE
+    sys.exit(1)
+if sys.argv[1] == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(os.getpid(), flush=True)
+time.sleep(60)' "$1" "$word")
+    read -r -t 20 -u "$ready" pid || fail 'the process did not start'
+    exec {ready}<&-
+    begun=$(started "$pid")
+    if readlink "/proc/$pid/exe" > /dev/null 2>&1; then fail 'the process is not like the player'; fi
+}
+ended() { if started "$pid" > /dev/null; then fail "$1"; fi; }
+
+launch normal
+[ "$(state "$pid" "$begun" "$word")" = ours ] || fail 'our own process was not recognised'
+# Another process with the same number: it is not ours, so nothing is left to end.
+end "$pid" "$((begun + 1))" "$word" || fail 'an old number counts as a living process'
+# It lives and nothing proves whose it is.
+for wrong in "$pid $begun other-word" "$pid ? $word" "? $begun $word"; do
+    read -r -a arguments <<< "$wrong"
+    if end "${arguments[@]}" 2> /dev/null; then fail 'an unverified process was not reported'; fi
+done
+started "$pid" > /dev/null || fail 'an unverified process was ended'
+kill -STOP "$pid"
+end "$pid" "$begun" "$word" || fail 'a stopped process was reported as alive'
+ended 'a stopped process still lives'
+end "$pid" "$begun" "$word" || fail 'an ended process was reported as alive'
+
+launch stubborn
+end "$pid" "$begun" "$word" || fail 'a stubborn process was reported as alive'
+ended 'a stubborn process still lives'
+pid=

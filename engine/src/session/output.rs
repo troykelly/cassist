@@ -214,14 +214,22 @@ impl SessionOutput {
     }
 
     pub(super) fn direct_first_block(&self) -> bool {
+        self.head() == self.roster_start && self.direct_live()
+    }
+
+    pub(super) fn direct_live(&self) -> bool {
         self.state() == State::Live
-            && self.head() == self.roster_start
             && self
                 .session
                 .timer
                 .as_ref()
                 .is_some_and(|timer| timer.transparent())
             && self.session.deck.transparent()
+    }
+
+    // Only the exclusive direct owner calls this after live/epoch/head checks.
+    pub(super) fn install_seek(&mut self, frame: u64, epoch: ContentEpoch) {
+        self.session.programme.install_selection(frame, epoch);
     }
 
     pub fn schedule(

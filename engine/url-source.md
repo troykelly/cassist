@@ -16,6 +16,11 @@ multicast and unspecified pins are rejected; scoped addresses are not supported.
 A pin must be reapproved when infrastructure changes. This is deliberately not
 a DNS refresh, library integration or cloud fallback.
 
+The private `FixedHttpsWave` importer reuses this transport under a stricter
+contract: one HTTPS origin, no redirects, private headers or query, and one
+complete fixed-length WAV within size, duration and time limits. See the
+[live switch contract](../docs/linux-playback-handoff.md#private-switch-from-sealed-file-to-fixed-https-wav).
+
 ## HTTP and confidentiality
 
 - Use [WHATWG URL](https://url.spec.whatwg.org/) parsing and joining, plus explicit
@@ -46,7 +51,9 @@ a DNS refresh, library integration or cloud fallback.
   infer support for post-quantum exchange. HTTP is cleartext, only appropriate
   for explicitly trusted uncredentialed sources.
 - The only private request fields are validated Authorization and Cookie, each
-  bounded to 2 KiB and permitted only for an HTTPS initial origin. Forward them
+  bounded to 2 KiB and permitted only for an HTTPS initial origin. The one
+  exception is crate-private: `authorize_in_the_clear`, for an owner who agreed to
+  plain HTTP for one server at a private or loopback address. It follows no redirects. Forward them
   on same-origin redirects, but discard for the entire remaining chain at the
   first origin change, including a return to the original origin. Every hop is
   independently checked against the exact grant, before opening its socket; no

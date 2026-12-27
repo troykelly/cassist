@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.cassist.invalid/api/app-wire/player-volume.schema.json",
+  "title": "Cassist optional volume of the local player",
+  "$defs": {
+    "volume": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "commandRequest": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "volume"
+        },
+        "percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "kind",
+        "percent"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

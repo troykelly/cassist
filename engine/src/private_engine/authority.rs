@@ -106,6 +106,22 @@ impl Fence {
         }
         Ok(poll())
     }
+
+    /// Decide, before any byte of a reply is queued, whether its read is still
+    /// in time. An error means this permission ended. `None` means that only
+    /// the read's own deadline passed, which costs nothing but that read.
+    pub(super) fn commit(
+        &self,
+        deadline: Instant,
+        expires: Instant,
+    ) -> io::Result<Option<Instant>> {
+        let _guard = self.check(wall_ms)?;
+        let now = Instant::now();
+        if now >= expires {
+            return Err(denied());
+        }
+        Ok((now < deadline).then_some(now))
+    }
 }
 
 fn denied() -> io::Error {
@@ -128,6 +144,22 @@ mod tests {
             assert!(fence.check(|| value).is_err());
             assert!(fence.check(|| Some(6)).is_err());
         }
+    }
+
+    #[test]
+    fn a_late_read_is_not_an_ended_permission() {
+        let now = wall_ms().unwrap();
+        let fence = Fence::new(now, now + 60_000).unwrap();
+        let past = Instant::now();
+        let later = past + Duration::from_secs(10);
+        assert!(matches!(fence.commit(past, later), Ok(None)));
+        assert!(matches!(fence.commit(later, later), Ok(Some(_))));
+        assert!(fence.commit(later, past).is_err());
+        fence.close();
+        assert!(fence.commit(past, later).is_err());
+        // Clock reversal is reported as such even for a late read.
+        let fence = Fence::new(now + 30_000, now + 60_000).unwrap();
+        assert!(fence.commit(past, later).is_err());
     }
 
     #[test]

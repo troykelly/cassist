@@ -1,0 +1,7 @@
+{
+  "name": "Cassist",
+  "filename": "cassist-home-assistant.zip",
+  "hide_default_branch": true,
+  "homeassistant": "2026.10.4",
+  "zip_release": true
+}

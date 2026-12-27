@@ -3,12 +3,13 @@
 //! This is not a control endpoint or an HTTP forwarder. Only the trusted engine
 //! grantor may construct grants, after authenticating and authorizing a session.
 
+use crate::file_source::{RetainedUrlWave, MAX_MEMORY_BYTES};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     client::conn::http1,
     header::{
         HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
-        COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
+        CONTENT_RANGE, COOKIE, HOST, LOCATION, TRANSFER_ENCODING,
     },
     Request, Response, StatusCode,
 };
@@ -25,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::{watch, Semaphore, SemaphorePermit},
+    sync::{watch, OwnedSemaphorePermit, Semaphore, SemaphorePermit},
     time::{timeout_at, Instant},
 };
 use tokio_rustls::{
@@ -80,6 +81,15 @@ pub struct OriginRule {
 }
 
 impl OriginRule {
+    /// Whether it is a plain HTTP server in a private network, or on this computer.
+    pub(crate) fn allows_plain_http(&self) -> bool {
+        let private = match self.address.ip() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+        };
+        private && matches!(&self.origin, Origin::Tuple(scheme, _, _) if scheme == "http")
+    }
+
     pub(crate) fn destination(&self, url: &Url) -> Option<SocketAddr> {
         (self.origin == url.origin()).then_some(self.address)
     }
@@ -232,6 +242,33 @@ impl HttpSource {
         private: PrivateHeaders,
         limits: Limits,
     ) -> Result<Self, Error> {
+        Self::build(initial, origins, tls, private, limits, false)
+    }
+
+    /// Sends the private headers without encryption, so everybody on the way can read
+    /// them. Only for an owner who has agreed to that for this very server, only over
+    /// plain HTTP, only to one private address, and without redirects.
+    pub(crate) fn authorize_in_the_clear(
+        initial: &str,
+        rule: OriginRule,
+        private: PrivateHeaders,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        if !rule.allows_plain_http() {
+            return Err(Error::InvalidPolicy);
+        }
+        let source = Self::build(initial, vec![rule], None, private, limits, true)?;
+        Ok(source.without_redirects())
+    }
+
+    fn build(
+        initial: &str,
+        origins: Vec<OriginRule>,
+        tls: Option<HttpsTrust>,
+        private: PrivateHeaders,
+        limits: Limits,
+        in_the_clear: bool,
+    ) -> Result<Self, Error> {
         let initial = parse_absolute(initial)?;
         if origins.is_empty()
             || origins.len() > MAX_ORIGINS
@@ -243,7 +280,7 @@ impl HttpSource {
                         && matches!(&rule.origin, Origin::Tuple(scheme, _, _) if scheme == "https"))
             })
             || private.emby_token.is_some()
-            || (!private.is_empty() && initial.scheme() != "https")
+            || (!private.is_empty() && initial.scheme() != "https" && !in_the_clear)
             || limits.open.is_zero()
             || limits.open > MAX_WAIT
             || limits.read.is_zero()
@@ -353,6 +390,179 @@ impl HttpSource {
             }
         }
         Err(Error::RedirectLimit)
+    }
+}
+
+/// Private one-shot transport policy, not an output grant. No raw request
+/// options, alternate origins, redirects, credentials, or replay escape.
+pub(crate) struct FixedHttpsWave(Box<HttpSource>);
+
+/// Category-only errors. Never attach a URL, header or dependency error.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RetainError {
+    Transport(Error),
+    InvalidWave,
+}
+
+impl From<Error> for RetainError {
+    fn from(error: Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// Only this module can construct a completed, privately collected body.
+pub(crate) struct CollectedWave {
+    body: Box<[u8]>,
+    slot: OwnedSemaphorePermit,
+}
+
+impl CollectedWave {
+    pub(crate) fn into_parts(self) -> (Box<[u8]>, OwnedSemaphorePermit) {
+        (self.body, self.slot)
+    }
+}
+
+// Independent of Emby's single original-body slot. Together these paths can
+// retain at most 8 MiB of payload, excluding transport/parser overhead.
+static URL_WAVE_SLOT: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+#[cfg(test)]
+pub(crate) static URL_WAVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Observe reclamation of the process-wide slot. The body drops before its
+/// permit, so an available permit also proves the retained body is gone.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn url_wave_slot() -> &'static Semaphore {
+    &URL_WAVE_SLOT
+}
+
+impl FixedHttpsWave {
+    // Exercised through the actual private owner and importer fixtures. No
+    // production manager is authorized to issue this fixed policy yet.
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        url: &str,
+        pin: IpAddr,
+        trust: HttpsTrust,
+        limits: Limits,
+    ) -> Result<Self, RetainError> {
+        let parsed = parse_absolute(url)?;
+        if parsed.scheme() != "https"
+            || parsed.query().is_some()
+            || !(44..=MAX_MEMORY_BYTES as u64).contains(&limits.body_bytes)
+        {
+            return Err(Error::InvalidPolicy.into());
+        }
+        let rule = OriginRule::new(&parsed.origin().ascii_serialization(), pin)?;
+        Ok(Self(Box::new(
+            HttpSource::authorize(
+                url,
+                vec![rule],
+                Some(trust),
+                PrivateHeaders::default(),
+                limits,
+            )?
+            .without_redirects(),
+        )))
+    }
+
+    /// Cancellation/deadline apply to this attempt, never confer live rights.
+    /// The caller retains its separately authorized shared output fence.
+    pub(crate) async fn retain(
+        self,
+        deadline: std::time::Instant,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Arc<RetainedUrlWave>, RetainError> {
+        let before_deadline = || std::time::Instant::now() < deadline;
+        if !before_deadline() {
+            return Err(Error::Timeout.into());
+        }
+        let mut cancelled = std::pin::pin!(cancelled);
+        let collected = tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(Error::Revoked.into()),
+            collected = timeout_at(Instant::from_std(deadline), self.collect(deadline)) => {
+                collected.map_err(|_| Error::Timeout)??
+            }
+        };
+        if !before_deadline() {
+            return Err(Error::Timeout.into());
+        }
+        let parsed =
+            RetainedUrlWave::from_collected(collected).map_err(|_| RetainError::InvalidWave);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(Error::Revoked.into()),
+            result = std::future::ready(parsed) => {
+                if before_deadline() { result.map(Arc::new) } else { Err(Error::Timeout.into()) }
+            }
+        }
+    }
+
+    async fn collect(self, deadline: std::time::Instant) -> Result<CollectedWave, Error> {
+        let slot = Arc::clone(&URL_WAVE_SLOT)
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let grant = self.0;
+        let url = &grant.initial;
+        let address = grant.destination(url)?;
+        let (response, driver) = timeout_at(
+            Instant::now() + grant.limits.open,
+            send(
+                url,
+                address,
+                grant.tls.as_ref(),
+                request(url, &grant.private)?,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        if response.status() != StatusCode::OK || response.headers().contains_key(CONTENT_RANGE) {
+            return Err(Error::Response);
+        }
+        // Hyper normalized CL+TE to TE; both unknown length and normalized
+        // chunked responses are inadmissible here. Never reparse raw HTTP.
+        let mut lengths = response.headers().get_all(CONTENT_LENGTH).iter();
+        let length = lengths
+            .next()
+            .and_then(|n| n.to_str().ok())
+            .filter(|n| !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit))
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or(Error::Response)?;
+        if lengths.next().is_some() || response.headers().contains_key(TRANSFER_ENCODING) {
+            return Err(Error::Response);
+        }
+        if !(44..=grant.limits.body_bytes).contains(&length) {
+            return Err(Error::BodyLimit);
+        }
+        let mut transfer = Transfer::framed(response, driver, length)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        let mut body = vec![0; length as usize].into_boxed_slice();
+        let mut offset = 0;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            timeout_at(Instant::now() + grant.limits.read, transfer.fill())
+                .await
+                .map_err(|_| Error::Timeout)??;
+            let pending = std::mem::take(&mut transfer.pending);
+            if pending.is_empty() {
+                break;
+            }
+            let end = offset + pending.len();
+            body.get_mut(offset..end)
+                .ok_or(Error::BodyLimit)?
+                .copy_from_slice(&pending);
+            offset = end;
+        }
+        if offset != body.len() {
+            return Err(Error::Response);
+        }
+        Ok(CollectedWave { body, slot })
     }
 }
 
@@ -511,16 +721,23 @@ async fn send(
 /// One authenticated, deadline-bounded provider API hop. No redirects, retries,
 /// proxies, DNS or returned headers. Only GET 200 is consumed as JSON bytes;
 /// PATCH status and all error statuses drop the connection without reading bodies.
+///
+/// Without `tls`, the private headers are sent in the clear: see
+/// [`HttpSource::authorize_in_the_clear`].
 pub(crate) async fn provider_json(
     url: &Url,
     rule: &OriginRule,
-    tls: &HttpsTrust,
+    tls: Option<&HttpsTrust>,
     private: &PrivateHeaders,
     patch: Option<Vec<u8>>,
     wait: Duration,
     limit: u64,
 ) -> Result<(StatusCode, Vec<u8>), Error> {
-    if url.scheme() != "https" || wait.is_zero() || wait > MAX_WAIT {
+    let scheme_fits = match tls {
+        Some(_) => url.scheme() == "https",
+        None => url.scheme() == "http" && rule.allows_plain_http(),
+    };
+    if !scheme_fits || wait.is_zero() || wait > MAX_WAIT {
         return Err(Error::InvalidPolicy);
     }
     let address = rule.destination(url).ok_or(Error::Denied)?;
@@ -548,7 +765,7 @@ pub(crate) async fn provider_json(
         HeaderValue::from_static("no-cache, no-store"),
     );
     timeout_at(Instant::now() + wait, async {
-        let (response, driver) = send(url, address, Some(tls), request).await?;
+        let (response, driver) = send(url, address, tls, request).await?;
         let status = response.status();
         let mut bytes = Vec::new();
         if read && status == StatusCode::OK {
@@ -898,5 +1115,55 @@ impl SourceRead<'_> {
     fn close(&mut self) {
         self.transfer = None;
         self.permit = None;
+    }
+}
+
+#[cfg(test)]
+mod retained_tests;
+
+#[cfg(test)]
+mod plain_http_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_go_in_the_clear_only_to_a_private_address() {
+        let private = || PrivateHeaders::new(Some("Bearer synthetic"), None).unwrap();
+        let limits = || Limits {
+            open: Duration::from_secs(1),
+            read: Duration::from_secs(1),
+            body_bytes: 1,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (origin, ip, allowed) in [
+            ("http://books.invalid", "192.168.1.20", true),
+            ("http://books.invalid", "10.0.0.2", true),
+            ("http://books.invalid", "127.0.0.1", true),
+            ("http://books.invalid", "fd00::1", true),
+            ("https://books.invalid", "192.168.1.20", false),
+            ("http://books.invalid", "192.0.2.1", false),
+            ("http://books.invalid", "100.64.0.1", false),
+            ("http://books.invalid", "2001:db8::1", false),
+        ] {
+            let rule = OriginRule::new(origin, ip.parse().unwrap()).unwrap();
+            let source =
+                HttpSource::authorize_in_the_clear(origin, rule.clone(), private(), limits());
+            assert_eq!(source.is_ok(), allowed, "{origin} {ip}");
+            if allowed {
+                assert_eq!(source.ok().unwrap().redirects, 0);
+                // The way of everybody else still refuses it.
+                let source = HttpSource::authorize(origin, vec![rule], None, private(), limits());
+                assert_eq!(source.err(), Some(Error::InvalidPolicy));
+                continue;
+            }
+            // Refused before anything is sent.
+            let url = Url::parse(origin).unwrap();
+            let wait = Duration::from_secs(1);
+            let headers = private();
+            let asked = provider_json(&url, &rule, None, &headers, None, wait, 1);
+            assert_eq!(runtime.block_on(asked).err(), Some(Error::InvalidPolicy));
+        }
     }
 }

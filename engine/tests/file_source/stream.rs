@@ -20,6 +20,7 @@ use cassist_engine::{
 use std::{io, net::UdpSocket, sync::atomic::AtomicBool};
 
 const START: u64 = 5280;
+const PERIOD: u64 = 1_000_000;
 const NOW: u64 = 100_000_100;
 const BUDGET: Budget = Budget {
     min_lead_ns: 1_000_000,
@@ -174,7 +175,6 @@ fn continuous_descriptor_udp_is_paced_and_discards_tail() {
         .unwrap()
         .preroll(&mut scratch, || NOW)
         .unwrap();
-    let gap = 1_100_000;
     let mut stream = ready
         .start_stream(
             &mut output,
@@ -186,7 +186,7 @@ fn continuous_descriptor_udp_is_paced_and_discards_tail() {
             StreamStart {
                 fence: &fence,
                 budget: BUDGET,
-                min_gap_ns: gap.try_into().unwrap(),
+                min_gap_ns: 500_000.try_into().unwrap(),
                 ssrc: 7,
                 sequence: 65534,
             },
@@ -211,7 +211,7 @@ fn continuous_descriptor_udp_is_paced_and_discards_tail() {
                 std::thread::scope(|scope| scope.spawn(|| job.decode()).join().unwrap());
             stream.receive(completion).unwrap();
         }
-        let at = win.earliest_ns() + idx * gap;
+        let at = win.earliest_ns() + idx * PERIOD;
         if idx > 0 {
             assert_eq!(
                 stream.poll(&mut clock, || at - 1).unwrap(),
@@ -238,7 +238,7 @@ fn continuous_descriptor_udp_is_paced_and_discards_tail() {
     stream.receive(tail).unwrap();
     assert_eq!(
         stream
-            .poll(&mut clock, || win.earliest_ns() + 2 * gap)
+            .poll(&mut clock, || win.earliest_ns() + 2 * PERIOD)
             .unwrap(),
         StreamPoll::Finished {
             discarded_tail_frames: 2
@@ -302,7 +302,7 @@ fn terminal_faults_stop_without_replay_and_loan_retains_lease() {
                 StreamStart {
                     fence: &fence,
                     budget: BUDGET,
-                    min_gap_ns: 1_000_000.try_into().unwrap(),
+                    min_gap_ns: 500_000.try_into().unwrap(),
                     ssrc: 7,
                     sequence: 0,
                 },

@@ -3,17 +3,36 @@
 use super::*;
 use crate::{
     broadcast_clock::ptp::{Admission, Capture},
-    session::reservation::{DecodeJob, Decoded, HandoffFence, StreamPoll},
+    file_source::RetainedUrlWave,
+    session::reservation::{
+        DecodeJob, Decoded, HandoffFence, SeekApply, SeekReady, SeekWork, StreamPoll, SwitchGate,
+        SwitchWork,
+    },
+    url_source::FixedHttpsWave,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+};
+#[cfg(test)]
+use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Linux semantic checks read the capture's actual CLOCK_MONOTONIC domain.
-/// Instant is only a sleep/authority-deadline conversion, never a clock input.
+#[cfg(target_os = "linux")]
+mod timer;
+
+/// Linux semantic checks read the capture's actual CLOCK_MONOTONIC domain, and
+/// packet alarms wait in it. Instant is only an authority-deadline conversion,
+/// never a clock input.
+///
+/// No other platform has a production schedule. Their fixtures use Tokio's
+/// timer, whose whole-millisecond rounding cannot pace 1 ms packets.
 #[cfg(target_os = "linux")]
 pub(super) struct Monotonic {
     // None is sticky loss. Zero is a valid first sample or initial baseline.
     last: std::cell::Cell<Option<u64>>,
+    // One descriptor per stream, closed with this owner after the paced loop.
+    timer: std::cell::OnceCell<timer::Timer>,
 }
 
 /// A local scheduling conversion, not a PHC or programme correlation. Reject
@@ -37,7 +56,14 @@ impl Monotonic {
     pub(super) fn new() -> Self {
         Self {
             last: Some(0).into(),
+            timer: std::cell::OnceCell::new(),
         }
+    }
+
+    async fn expired(&self, deadline: u64) -> io::Result<()> {
+        let timer = self.timer.get().ok_or(io::ErrorKind::NotConnected)?;
+        let now = self.now().ok_or(io::ErrorKind::Other)?;
+        timer.expired(now, deadline).await
     }
 
     fn checked(&self, value: Option<u64>) -> Option<u64> {
@@ -65,11 +91,50 @@ impl ProbeSchedule {
 // a fixture can choose event readiness in a synthetic time domain.
 pub(super) trait Schedule {
     type Alarm: Copy;
+    /// Acquire the alarm inside the worker's runtime, before the first packet.
+    /// Failure ends the stream; there is no coarser fallback.
+    fn open(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn now(&self) -> Option<u64>;
     fn sample(&self) -> Option<(Instant, u64, u64)>;
     fn at(&self, value: u64) -> Option<Self::Alarm>;
     fn loaned(&self) {}
     fn completed(&self) {}
+    #[cfg(test)]
+    fn seek_wait_ready(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn hold_seek_publication(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn before_seek_publish(&self) {}
+    #[cfg(test)]
+    fn after_seek_publish(&self, _result: &Result<u64, Problem>) {}
+    #[cfg(test)]
+    fn seek_prepared(&self, _result: Result<(), &Problem>) {}
+    #[cfg(test)]
+    fn seek_staged(&self, _ready: bool) {}
+    #[cfg(test)]
+    fn url_stage_observer(&self) -> Option<std::sync::mpsc::Sender<bool>> {
+        None
+    }
+    #[cfg(test)]
+    fn url_owner_took_observer(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        None
+    }
+    #[cfg(test)]
+    fn before_seek_apply(&self) {}
+    #[cfg(test)]
+    fn seek_now(&self) -> Instant {
+        Instant::now()
+    }
+    #[cfg(test)]
+    fn seek_authority_sample(&self) -> Result<ClockSample, crate::lan::PairingError> {
+        ClockSample::now()
+    }
     async fn wait<'a>(
         &self,
         fence: &HandoffFence,
@@ -81,7 +146,15 @@ pub(super) trait Schedule {
 
 #[cfg(target_os = "linux")]
 impl Schedule for Monotonic {
-    type Alarm = tokio::time::Instant;
+    /// Absolute CLOCK_MONOTONIC nanoseconds, exactly as the stream asked.
+    type Alarm = u64;
+
+    fn open(&self) -> io::Result<()> {
+        if self.timer.get().is_none() {
+            let _ = self.timer.set(timer::Timer::new()?);
+        }
+        Ok(())
+    }
 
     fn now(&self) -> Option<u64> {
         self.checked(crate::broadcast_clock::ptp::linux::sample::monotonic_ns().ok())
@@ -96,14 +169,7 @@ impl Schedule for Monotonic {
     }
 
     fn at(&self, value: u64) -> Option<Self::Alarm> {
-        let (anchor, lower, _) = self.sample()?;
-        // Lower edge gives a conservative not-before sleep. Every wake is
-        // rechecked in CLOCK_MONOTONIC; this conversion grants no send right.
-        Some(
-            anchor
-                .checked_add(Duration::from_nanos(value.saturating_sub(lower)))?
-                .into(),
-        )
+        Some(value)
     }
 
     async fn wait<'a>(
@@ -113,7 +179,7 @@ impl Schedule for Monotonic {
         decoded: &mut mpsc::Receiver<Decoded<'a>>,
         alarm: Self::Alarm,
     ) -> Wake<'a> {
-        wait(fence, captures, decoded, alarm).await
+        wait(fence, captures, decoded, self.expired(alarm)).await
     }
 }
 
@@ -145,7 +211,11 @@ impl Schedule for ProbeSchedule {
         decoded: &mut mpsc::Receiver<Decoded<'a>>,
         alarm: Self::Alarm,
     ) -> Wake<'a> {
-        wait(fence, captures, decoded, alarm).await
+        wait(fence, captures, decoded, async {
+            tokio::time::sleep_until(alarm).await;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -217,11 +287,143 @@ pub(super) struct Cost {
     pub(super) timer_wakes: u64,
 }
 
+pub(super) struct SeekOnce<'a, Commit> {
+    pub(super) programme: u64,
+    pub(super) work: MappingWork<'a>,
+    pub(super) deadline: Instant,
+    pub(super) commit: Commit,
+}
+
+pub(super) enum MappingWork<'a> {
+    Seek(SeekWork<'a>),
+    Url {
+        work: SwitchWork<'a>,
+        policy: FixedHttpsWave,
+        gate: Arc<SwitchGate>,
+    },
+}
+
+impl<'a> MappingWork<'a> {
+    fn gate(&self) -> Option<Arc<SwitchGate>> {
+        match self {
+            Self::Seek(_) => None,
+            Self::Url { gate, .. } => Some(Arc::clone(gate)),
+        }
+    }
+
+    fn stage(
+        self,
+        cancel: &AtomicBool,
+        fence: &HandoffFence,
+        deadline: Instant,
+        escrow: &Mutex<Option<Arc<RetainedUrlWave>>>,
+        parked: &OnceLock<tokio::runtime::Runtime>,
+    ) -> Result<SeekReady<'a>, ()> {
+        match self {
+            Self::Seek(work) => work.stage(cancel, deadline).map_err(|_| ()),
+            Self::Url { work, policy, gate } => {
+                let cancelled =
+                    || cancel.load(Ordering::Acquire) || fence.revoked() || !gate.pending();
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(());
+                }
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                    .map_err(|_| ())?;
+                // Park before any waker exists, so every later return, error
+                // or unwind leaves the driver to the caller's teardown.
+                let runtime = parked.get_or_init(|| runtime);
+                // The owner signals this separate pending-only gate on
+                // retirement. It remains the sole physical fence waiter.
+                let body = runtime
+                    .block_on(policy.retain(deadline, gate.cancelled()))
+                    .map_err(|_| ())?;
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(());
+                }
+                let ready = work
+                    .stage(Arc::clone(&body), cancel, deadline)
+                    .map_err(|_| ())?;
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(());
+                }
+                // Keep one reference outside the owner and result slot. A
+                // rejected or installed body must never be finally freed in
+                // a packet callback, even if the publisher has exited.
+                *escrow.lock().map_err(|_| ())? = Some(body);
+                Ok(ready)
+            }
+        }
+    }
+}
+
+fn take_locked<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// Helper thread only, after publishing a staged body. Exactly one side takes
+/// the result slot. While the owner has it, `escrow` must outlive every value
+/// on the paced stack, so only `settled` permits its release. Cancellation or
+/// expiry before that takes the parked result here and frees the body at once.
+fn reclaim_staged<T, B>(
+    runtime: &tokio::runtime::Runtime,
+    gate: &SwitchGate,
+    mut settled: tokio::sync::oneshot::Receiver<()>,
+    deadline: Instant,
+    slot: &Mutex<Option<T>>,
+    escrow: &Mutex<Option<B>>,
+    #[cfg(test)] owner_took: Option<&std::sync::mpsc::Sender<()>>,
+) {
+    let retired = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut settled => false,
+            _ = gate.cancelled() => true,
+            _ = tokio::time::sleep_until(deadline.into()) => true,
+        }
+    });
+    if retired {
+        // A no-op if already cancelled, or if the owner has just claimed.
+        gate.cancel();
+        if let Some(parked) = take_locked(slot) {
+            drop(parked);
+            drop(take_locked(escrow));
+            return;
+        }
+        // The owner took the candidate. It may be claiming or dropping it now.
+        // Tests signal from inside this wait, so no signal exists without it
+        // and an escrow released any earlier is visible to the receiver.
+        #[cfg(test)]
+        let settled = async {
+            if let Some(owner_took) = owner_took {
+                let _ = owner_took.send(());
+            }
+            settled.await
+        };
+        let _ = runtime.block_on(settled);
+    }
+    if !gate.installed() {
+        drop(take_locked(slot));
+        drop(take_locked(escrow));
+    }
+}
+
+fn take_ready<T>(result: &std::sync::Mutex<Option<T>>) -> Option<T> {
+    // A channel can spin on a writer that reserved a position but did not
+    // finish publishing. A busy slot rejects immediately, including on drop.
+    result.try_lock().ok()?.take()
+}
+
 #[allow(clippy::large_enum_variant)] // One inline bounded PCM block; never box per decode.
 pub(super) enum Wake<'a> {
     Retired,
     Capture(Option<Capture>),
     Alarm,
+    AlarmLost,
     Decode(Option<Decoded<'a>>),
 }
 
@@ -231,13 +433,13 @@ async fn wait<'a>(
     fence: &HandoffFence,
     captures: &mut ClockInbox,
     decoded: &mut mpsc::Receiver<Decoded<'a>>,
-    alarm: tokio::time::Instant,
+    alarm: impl std::future::Future<Output = io::Result<()>>,
 ) -> Wake<'a> {
     tokio::select! {
         biased;
         _ = fence.drained() => Wake::Retired,
         capture = captures.events.recv() => Wake::Capture(capture),
-        _ = tokio::time::sleep_until(alarm) => Wake::Alarm,
+        expiry = alarm => expiry.map_or(Wake::AlarmLost, |()| Wake::Alarm),
         completion = decoded.recv() => Wake::Decode(completion),
     }
 }
@@ -252,7 +454,9 @@ pub(super) struct FixtureSchedule {
     origin: u64,
     loan: std::cell::Cell<bool>,
     early_alarms: std::cell::Cell<u8>,
+    late_wake: std::cell::Cell<u64>,
     event_timeout: Duration,
+    seek_ready: bool,
 }
 
 #[cfg(test)]
@@ -267,12 +471,25 @@ impl FixtureSchedule {
             origin,
             loan: false.into(),
             early_alarms: 0.into(),
+            late_wake: 0.into(),
             event_timeout,
+            seek_ready: false,
         }
     }
 
     pub(super) fn with_early_alarms(self, count: u8) -> Self {
         self.early_alarms.set(count);
+        self
+    }
+
+    /// The first alarm still in the future wakes no earlier than `at`.
+    pub(super) fn with_late_wake(self, at: u64) -> Self {
+        self.late_wake.set(at);
+        self
+    }
+
+    pub(super) fn with_seek_ready(mut self) -> Self {
+        self.seek_ready = true;
         self
     }
 }
@@ -302,6 +519,10 @@ impl Schedule for FixtureSchedule {
         assert!(self.loan.replace(false));
     }
 
+    fn seek_wait_ready(&self) -> bool {
+        self.seek_ready
+    }
+
     async fn wait<'a>(
         &self,
         fence: &HandoffFence,
@@ -316,10 +537,12 @@ impl Schedule for FixtureSchedule {
             // An already due alarm retains its priority. With a loan pending,
             // choose completion before advancing to a future logical alarm.
             _ = std::future::ready(()), if alarm <= self.now.get() || !self.loan.get() => {
-                if alarm > self.now.get() && self.early_alarms.get() != 0 {
+                let future = alarm > self.now.get();
+                if future && self.early_alarms.get() != 0 {
                     self.early_alarms.set(self.early_alarms.get() - 1);
                 } else {
-                    self.now.set(self.now.get().max(alarm));
+                    let late = if future { self.late_wake.replace(0) } else { 0 };
+                    self.now.set(self.now.get().max(alarm).max(late));
                 }
                 Wake::Alarm
             },
@@ -381,6 +604,35 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
     runtime: &tokio::runtime::Runtime,
     decode: impl Fn(DecodeJob<'a>) -> Decoded<'a> + Send,
 ) -> (End, Cost) {
+    run_owner(
+        owner,
+        clock,
+        admission,
+        monotonic,
+        captures,
+        runtime,
+        decode,
+        None::<SeekOnce<'a, fn(&mut SeekApply<'_>)>>,
+    )
+}
+
+/// The serialized owner loop, with at most one authorized change.
+/// `runtime` must have I/O enabled: the Linux packet alarm is a descriptor.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_owner<'a, Sink, Commit>(
+    owner: &mut Published<'a, '_, Sink>,
+    clock: &mut BroadcastClock,
+    admission: &Admission,
+    monotonic: &impl Schedule,
+    captures: &mut ClockInbox,
+    runtime: &tokio::runtime::Runtime,
+    decode: impl Fn(DecodeJob<'a>) -> Decoded<'a> + Send,
+    seek: Option<SeekOnce<'a, Commit>>,
+) -> (End, Cost)
+where
+    Sink: FnMut(Datagram<'_>) -> io::Result<()>,
+    Commit: FnOnce(&mut SeekApply<'_>),
+{
     let mut cost = Cost::default();
     let fence = Arc::clone(&owner.fence);
     if !Arc::ptr_eq(&fence, &captures.fence) {
@@ -389,21 +641,39 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         invalidate(clock, admission, monotonic);
         return (End::CollectorLost, cost);
     }
+    let cancel_seek = AtomicBool::new(false);
+    let switch_gate = seek.as_ref().and_then(|seek| seek.work.gate());
+    // Dropped only after the scoped decoder, result and owner teardown, even
+    // during unwind. No access on the paced path.
+    let escrow = Mutex::new(None);
+    // The gate and settle wakers each own a handle to the helper's runtime.
+    // Keep that runtime past the scope, or a wake on the paced thread could
+    // drop the last handle and close its descriptors there. Dropped here, on
+    // the owner thread, only after `block_on` and both helpers have returned.
+    let helper_runtime = OnceLock::new();
     let result = std::thread::scope(|scope| {
         // On unwind the owner must stop before the scoped join: this closes
         // even a loan retained by the decoder and wakes the clock producer.
         struct Close<'f, 'b, 'a, 'o, Sink: FnMut(Datagram<'_>) -> io::Result<()>> {
             fence: &'f HandoffFence,
+            cancel_seek: &'f AtomicBool,
+            switch_gate: Option<&'f SwitchGate>,
             owner: &'b mut Published<'a, 'o, Sink>,
         }
         impl<Sink: FnMut(Datagram<'_>) -> io::Result<()>> Drop for Close<'_, '_, '_, '_, Sink> {
             fn drop(&mut self) {
                 self.fence.revoke();
+                self.cancel_seek.store(true, Ordering::Release);
+                if let Some(gate) = self.switch_gate {
+                    gate.cancel();
+                }
                 self.owner.stream.stop();
             }
         }
         let close = Close {
             fence: &fence,
+            cancel_seek: &cancel_seek,
+            switch_gate: switch_gate.as_deref(),
             owner,
         };
         let owner = &mut *close.owner;
@@ -421,7 +691,101 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         if spawn.is_err() {
             return End::DecoderLost;
         }
+        // No helper, extra alarm or select arm without an explicit seek.
+        // Never join the helper at the candidate boundary: even on rejection
+        // the loan is retained through final scoped teardown.
+        #[cfg(test)]
+        let mut release_publisher = None;
+        // Closing this one-shot after the poll returns tells the URL helper
+        // that no rejected staged value remains on the paced stack. A body
+        // still parked in the slot does not wait for this signal. On
+        // unwind the poll and pending slot handle drop before this sender.
+        let mut settled = None;
+        let mut pending = seek.and_then(|seek| {
+            let result = Arc::new(std::sync::Mutex::new(None));
+            let publish = Arc::clone(&result);
+            let cancel = &cancel_seek;
+            let work = seek.work;
+            let deadline = seek.deadline;
+            let escrow = &escrow;
+            let helper_runtime = &helper_runtime;
+            let fence = &*fence;
+            let release = switch_gate.as_ref().map(|gate| {
+                let (notifier, settled) = tokio::sync::oneshot::channel::<()>();
+                (Arc::clone(gate), notifier, settled)
+            });
+            let (settle, reclaim) = match release {
+                Some((gate, notifier, settled)) => (Some(notifier), Some((gate, settled))),
+                None => (None, None),
+            };
+            #[cfg(test)]
+            let hold = monotonic.hold_seek_publication();
+            #[cfg(test)]
+            let observed = monotonic.url_stage_observer();
+            #[cfg(test)]
+            let owner_took = monotonic.url_owner_took_observer();
+            #[cfg(test)]
+            let ready = (monotonic.seek_wait_ready() || hold).then(std::sync::mpsc::channel);
+            #[cfg(test)]
+            let (ready_to_notify, ready_to_wait) = ready.unzip();
+            #[cfg(test)]
+            let (release, hold_until) = hold.then(std::sync::mpsc::channel::<()>).unzip();
+            std::thread::Builder::new()
+                .name("cassist-wav-seek".into())
+                .spawn_scoped(scope, move || {
+                    let staged = work.stage(cancel, fence, deadline, escrow, helper_runtime);
+                    let staged_ok = staged.is_ok();
+                    let Ok(mut slot) = publish.lock() else { return };
+                    #[cfg(test)]
+                    if let Some(release) = hold_until {
+                        // Signal while this exact slot is held. The production
+                        // try_lock must reject even if the writer cannot resume.
+                        ready_to_notify.unwrap().send(staged.is_ok()).unwrap();
+                        let _ = release.recv_timeout(Duration::from_secs(5));
+                        return;
+                    }
+                    *slot = Some(staged);
+                    drop(slot);
+                    #[cfg(test)]
+                    if let Some(observed) = observed {
+                        let _ = observed.send(staged_ok);
+                    }
+                    #[cfg(test)]
+                    if let Some(ready) = ready_to_notify {
+                        let _ = ready.send(staged_ok);
+                    }
+                    let reclaim = reclaim.filter(|_| staged_ok);
+                    if let Some(((gate, settled), runtime)) = reclaim.zip(helper_runtime.get()) {
+                        reclaim_staged(
+                            runtime,
+                            &gate,
+                            settled,
+                            deadline,
+                            &publish,
+                            escrow,
+                            #[cfg(test)]
+                            owner_took.as_ref(),
+                        );
+                    }
+                })
+                .ok()?;
+            settled = settle;
+            #[cfg(test)]
+            {
+                if let Some(ready) = ready_to_wait {
+                    let staged = ready
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("seek staging fixture");
+                    monotonic.seek_staged(staged);
+                }
+                release_publisher = release;
+            }
+            Some((seek.programme, result, seek.commit))
+        });
         let result = runtime.block_on(async {
+            if monotonic.open().is_err() {
+                return End::InvalidAlarm;
+            }
             let Some(mut now) = monotonic.now() else {
                 return End::MonotonicLost;
             };
@@ -459,6 +823,7 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                 now = woke_at;
                 match wake {
                     Wake::Retired => break End::Retired,
+                    Wake::AlarmLost => break End::InvalidAlarm,
                     Wake::Capture(event) => match event {
                         Some(sample) => {
                             if admission.submit(clock, now, sample).is_err() {
@@ -493,7 +858,38 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
                     break End::ClockExpired;
                 }
                 cost.polls += 1;
-                match owner.stream.poll_checked(clock, || monotonic.now()) {
+                let polled = if pending.is_some() {
+                    owner.stream.poll_owner(
+                        clock,
+                        || monotonic.now(),
+                        |programme| {
+                            let wanted = pending.as_ref()?.0;
+                            if programme < wanted {
+                                return None;
+                            }
+                            let (_, result, commit) = pending.take()?;
+                            let staged = take_ready(&result);
+                            #[cfg(test)]
+                            drop(release_publisher.take());
+                            cancel_seek.store(true, Ordering::Release);
+                            // A refusal is signalled after this poll, so the
+                            // helper is not woken inside A's send window.
+                            let candidate: SeekReady<'a> = staged?.ok()?;
+                            (programme == wanted).then_some((candidate, commit))
+                        },
+                    )
+                } else {
+                    owner.stream.poll_checked(clock, || monotonic.now())
+                };
+                if pending.is_none() {
+                    if let Some(settle) = settled.take() {
+                        if let Some(gate) = &switch_gate {
+                            gate.cancel();
+                        }
+                        drop(settle);
+                    }
+                }
+                match polled {
                     Ok(StreamPoll::Sent) => {
                         cost.packets += 1;
                         // Query the next safe window off the previous admission,
@@ -515,7 +911,15 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         // Close before waiting, wake the decoder, and ensure any loan/completion
         // drops before returning; canonical reconcile follows this owner join.
         fence.revoke();
+        #[cfg(test)]
+        drop(release_publisher.take());
+        cancel_seek.store(true, Ordering::Release);
+        if let Some(gate) = &switch_gate {
+            gate.cancel();
+        }
         owner.stream.stop();
+        drop(pending);
+        drop(settled);
         captures.events.close();
         invalidate(clock, admission, monotonic);
         drop(jobs);
@@ -523,6 +927,78 @@ pub(super) fn run_with_decoder<'a, Sink: FnMut(Datagram<'_>) -> io::Result<()>>(
         result
     });
     (result, cost)
+}
+
+#[cfg(test)]
+#[test]
+fn staged_body_is_reclaimed_unless_the_owner_already_took_it() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    };
+    let far = Instant::now() + Duration::from_secs(60);
+    // Parked: neither cancellation nor expiry waits for the live settle sender.
+    for (cancelled, deadline) in [(true, far), (false, Instant::now())] {
+        let gate = SwitchGate::default();
+        assert!(!cancelled || gate.cancel());
+        let (_settle, settled) = tokio::sync::oneshot::channel();
+        let (slot, escrow) = (Mutex::new(Some(())), Mutex::new(Some(())));
+        reclaim_staged(&runtime(), &gate, settled, deadline, &slot, &escrow, None);
+        assert!(!gate.pending());
+        assert!(slot.lock().unwrap().is_none() && escrow.lock().unwrap().is_none());
+    }
+    // Taken by the owner: retain the escrow until its poll has settled, and
+    // past it if that poll installed the body, even when the deadline fires.
+    for installed in [false, true] {
+        let gate = SwitchGate::default();
+        let deadline = if installed {
+            assert!(gate.claim_in_fixture());
+            Instant::now()
+        } else {
+            assert!(gate.cancel());
+            far
+        };
+        let (settle, settled) = tokio::sync::oneshot::channel();
+        let (slot, escrow) = (Mutex::new(None::<()>), Mutex::new(Some(())));
+        let (owner_took, observed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| {
+                let runtime = runtime();
+                reclaim_staged(
+                    &runtime,
+                    &gate,
+                    settled,
+                    deadline,
+                    &slot,
+                    &escrow,
+                    Some(&owner_took),
+                );
+            });
+            observed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("helper must wait for the owner to settle");
+            assert!(escrow.lock().unwrap().is_some());
+            drop(settle);
+            helper.join().unwrap();
+        });
+        assert_eq!(gate.installed(), installed);
+        assert_eq!(escrow.lock().unwrap().is_some(), installed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn paced_seek_result_never_waits_for_an_outstanding_stage() {
+    let result = std::sync::Mutex::new(None);
+    assert_eq!(take_ready(&result), None);
+    let mut publisher = result.lock().unwrap();
+    *publisher = Some(7);
+    assert_eq!(take_ready(&result), None);
+    drop(publisher);
+    assert_eq!(take_ready(&result), Some(7));
+    assert_eq!(take_ready(&result), None);
 }
 
 #[cfg(test)]
@@ -539,7 +1015,7 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
         }
     }
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
@@ -549,24 +1025,18 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
         let count = Arc::new(Count(0.into()));
         let waker = Waker::from(Arc::clone(&count));
         let mut cx = Context::from_waker(&waker);
-        // A healthy kernel can preempt an individual bracket. Test bounded
-        // fresh attempts, never retry inside the live production schedule.
         #[cfg(target_os = "linux")]
-        let real_alarm = |delay| {
-            (0..32)
-                .find_map(|_| {
-                    let schedule = Monotonic::new();
-                    let absolute = schedule.now()?.checked_add(delay)?;
-                    let alarm = schedule.at(absolute)?;
-                    Some((schedule, absolute, alarm))
-                })
-                .expect("no acceptable Linux monotonic bracket in bounded fixture attempts")
-        };
-        #[cfg(target_os = "linux")]
-        let (_, _, idle_alarm) = real_alarm(5_000_000_000);
+        let schedule = Monotonic::new();
         #[cfg(not(target_os = "linux"))]
-        let idle_alarm = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut idle = std::pin::pin!(wait(&fence, &mut captures, &mut decoded, idle_alarm));
+        let schedule = ProbeSchedule::new(Instant::now(), 0);
+        schedule.open().unwrap();
+        let after = |delay| {
+            let absolute = schedule.now().unwrap() + delay;
+            (absolute, schedule.at(absolute).unwrap())
+        };
+        let (_, idle_alarm) = after(3_600_000_000_000);
+        let mut idle =
+            std::pin::pin!(schedule.wait(&fence, &mut captures, &mut decoded, idle_alarm));
         assert!(idle.as_mut().poll(&mut cx).is_pending());
         tokio::time::sleep(Duration::from_millis(12)).await;
         assert_eq!(count.0.load(Ordering::Relaxed), 0);
@@ -576,20 +1046,48 @@ fn idle_wait_is_pending_with_no_self_wake_until_fence_or_alarm() {
             idle.as_mut().poll(&mut cx),
             Poll::Ready(Wake::Retired)
         ));
+        // The same schedule re-arms from the abandoned far deadline.
         let fresh = Arc::new(HandoffFence::default());
         let (_provider, mut captures) = clock_slot(&fresh);
         let (_decoder, mut decoded) = mpsc::channel(1);
-        #[cfg(target_os = "linux")]
-        let (schedule, absolute, expiry) = real_alarm(2_000_000);
-        #[cfg(not(target_os = "linux"))]
-        let expiry = tokio::time::Instant::now() + Duration::from_millis(2);
+        let (absolute, expiry) = after(2_000_000);
         assert!(matches!(
-            wait(&fresh, &mut captures, &mut decoded, expiry).await,
+            schedule
+                .wait(&fresh, &mut captures, &mut decoded, expiry)
+                .await,
             Wake::Alarm
         ));
-        assert!(tokio::time::Instant::now() >= expiry);
-        #[cfg(target_os = "linux")]
         assert!(schedule.now().unwrap() >= absolute);
+        // A stop outranks an alarm that is already due.
+        let (_, due) = after(0);
+        fresh.revoke();
+        assert!(matches!(
+            schedule
+                .wait(&fresh, &mut captures, &mut decoded, due)
+                .await,
+            Wake::Retired
+        ));
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn missing_alarm_ends_the_wait_instead_of_falling_back() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let fence = Arc::new(HandoffFence::default());
+        let (_provider, mut captures) = clock_slot(&fence);
+        let (_decoder, mut decoded) = mpsc::channel(1);
+        let schedule = Monotonic::new();
+        let alarm = schedule.now().unwrap() + 1_000_000;
+        assert!(matches!(
+            schedule
+                .wait(&fence, &mut captures, &mut decoded, alarm)
+                .await,
+            Wake::AlarmLost
+        ));
     });
 }
 

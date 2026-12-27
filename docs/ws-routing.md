@@ -21,7 +21,8 @@ identity/billing flows, or the engine's authenticated provider APIs.
    identity and app profile. Discovery, SSID, DNS and IP reachability are hints,
    never identity. Use bounded local probes on the intended LAN interface.
    Follow [paired TLS and authority rules](../api/v1/README.md#bootstrap-and-authority):
-   validate the exact provisioned host/port, SAN, validity and SPKI pin before
+   validate the exact provisioned host/port (or the address being tried or
+   followed under the v1 rule for a new address), SAN, validity and SPKI pin before
    exposing credentials. Require authenticated WSS, negotiated protocol and
    authenticated hello confirming engine identity, runtime instance, current
    authority and capabilities before any operation. No redirects, proxies,
@@ -67,6 +68,22 @@ Mark sent but unconfirmed actions **outcome unknown**; reconcile from the
 engine's authoritative state or scoped receipt. Never replay on reconnect,
 wake or another route, even with the same idempotency key. If unresolved,
 show uncertainty and require a new explicit decision, not an automatic retry.
+Only for `localplayer.command` on a connection that negotiated
+`Cassist-Local-Player: 1`, an automation whose trigger is independent of that player
+counts as such a decision, once the client has a fresh snapshot. Two kinds of
+automation must not act before the
+[block after an unknown outcome](../api/app-wire/local-player.md#unknown-outcomes)
+has ended: one whose trigger is unknown, and one triggered by the reconnection or by a
+change in the player's state. The unknown command itself is never sent again.
+
+**One exception, only for `apply`, `transport` and `output` of the
+[router API](../api/router/README.md).** A client may send such a request again by itself, if all of
+this holds: the same `requestId` and identical content, the same `engineInstance`, the same paired
+client, the same route (local stays local, never through the cloud), and at most 10 seconds after
+the person's action, or without a person, as in an automation, after the first try. The engine then
+acts once at most. Later, the client only asks with
+`ask: true` what became of it. A lost or unknown answer is shown as "not sure", and is never a
+reason to send again.
 
 ## Remote connections must hibernate
 
@@ -95,11 +112,12 @@ the first message after idle. Never use keepalive as evidence of entitlement.
 
 ## Cloud idle cost gate
 
-Across cloud services use change events, webhooks and hibernating WSS instead
-of polling wherever appropriate. For independent one-way non-app consumers,
-SSE can deliver events if it does not pin a Durable Object in memory. Never
-use SSE as an app WSS substitute or put a polling loop behind a push facade.
-Require an explicit cost justification and limits for unavoidable polling.
+Never poll. Across cloud services use change events, webhooks and hibernating
+WSS. For independent one-way non-app consumers, SSE can deliver events if it does
+not pin a Durable Object in memory. Never use SSE as an app WSS substitute or put
+a polling loop behind a push facade. HTTP clients of the local router API wait for
+news: the engine holds the request until something changes, or sends events. That
+is not polling.
 
 Idle sockets generate no periodic application wakes, database rereads, lease
 refresh loops or gratuitous heartbeats. Use event-triggered revocation and

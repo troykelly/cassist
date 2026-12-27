@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The measured palette of design/simulation/README.md. -->
+<resources>
+    <color name="canvas">#F6F8F4</color>
+    <color name="ink">#172322</color>
+    <color name="muted">#425753</color>
+    <color name="edge">#6A807A</color>
+    <color name="tint">#E1F1EC</color>
+    <color name="accent">#174E43</color>
+    <color name="primary">#215E4D</color>
+    <color name="on_primary">#FFFFFF</color>
+    <!-- The same in both themes: the launcher does not follow the app. -->
+    <color name="launcher_background">#141B1F</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="warning">#7A4A00</color>
+    <color name="ripple">#334E8178</color>
+    <color name="error">#902A24</color>
+    <!-- Of the boards for the router (design gate 1). -->
+    <color name="now">#D6EAE3</color>
+    <color name="alert">#FBE9CC</color>
+    <color name="dead">#ECEFEB</color>
+    <!-- Around and over what the camera sees: the same in both themes. -->
+    <color name="camera">#0C1214</color>
+    <color name="finder">#DDF78A</color>
+</resources>

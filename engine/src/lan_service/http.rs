@@ -1,15 +1,23 @@
-use super::{library, sessions, ws, State};
-use crate::lan::{AccessError, ClockSample, Permission, Secret};
+#[cfg(target_os = "linux")]
+use super::browser;
+use super::{keepalive::Connection, library, sessions, ws, State};
+#[cfg(target_os = "linux")]
+use crate::lan::Typist;
+use crate::lan::{
+    AccessError, Claim, ControllerId, Introduction, PairingError, Permission, Secret,
+};
 use serde::{Deserialize, Serialize};
-use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::{io, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const MAX_HEADER: usize = 8192;
-const MAX_BODY: usize = 4096;
+pub(super) const MAX_BODY: usize = 4096;
 const MAX_GRAPH_BODY: usize = 24 * 1024;
 const MAX_FIELDS: usize = 32;
 const MAX_TARGET: usize = 1024;
+/// In seconds. A device is back soon after the update that can read its limit.
+pub(super) const NO_ACCESS_WAIT: u64 = 60;
 
 #[cfg_attr(test, derive(Debug))]
 pub(super) enum Problem {
@@ -17,10 +25,18 @@ pub(super) enum Problem {
     Unauthenticated,
     NotFound,
     InvalidGrant,
+    /// Only for browsers, which have their own form of errors.
+    WouldShrink,
+    /// Could not be written to the disk. `/v1` says that it is unavailable.
+    NotSaved,
+    /// Every place for a device is taken. `/v1` says that it is limited.
+    NoPlace,
     TooLarge,
     UnsupportedMedia,
     RateLimited,
     Unavailable,
+    /// The credential is good, and this version cannot tell what it allows.
+    NoAccessNow,
     Forbidden,
     InvalidState,
     UnsupportedCommand,
@@ -42,6 +58,7 @@ impl From<AccessError> for Problem {
             AccessError::NotFound => Self::NotFound,
             AccessError::Forbidden => Self::Forbidden,
             AccessError::Unavailable => Self::Unavailable,
+            AccessError::LimitUnknown => Self::NoAccessNow,
         }
     }
 }
@@ -146,6 +163,12 @@ impl Problem {
                 "Invalid pairing grant",
                 "",
             ),
+            Self::WouldShrink => (
+                "409 Conflict",
+                "right_would_shrink",
+                "Right would shrink",
+                "",
+            ),
             Self::TooLarge => (
                 "413 Content Too Large",
                 "body_too_large",
@@ -158,21 +181,31 @@ impl Problem {
                 "Unsupported media type",
                 "",
             ),
-            Self::RateLimited => (
+            Self::NoPlace | Self::RateLimited => (
                 "429 Too Many Requests",
                 "rate_limited",
                 "Rate limited",
                 "Retry-After: 1\r\n",
             ),
-            Self::Unavailable => (
+            Self::NotSaved | Self::Unavailable => (
                 "503 Service Unavailable",
                 "unavailable",
                 "Unavailable",
                 "Retry-After: 1\r\n",
             ),
+            Self::NoAccessNow => (
+                "503 Service Unavailable",
+                "no_access_now",
+                "No access now",
+                "Retry-After: 60\r\n",
+            ),
+        };
+        let why = match self {
+            Self::NoAccessNow => r#","noAccess":"limit_unknown""#,
+            _ => "",
         };
         let body = format!(
-            r#"{{"type":"/problems/{kind}","title":"{title}","status":{}}}"#,
+            r#"{{"type":"/problems/{kind}","title":"{title}","status":{}{why}}}"#,
             &status[..3]
         );
         send(
@@ -186,27 +219,64 @@ impl Problem {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct PairingRequest {
-    #[serde(deserialize_with = "deserialize_secret")]
-    grant: Secret,
-    #[serde(deserialize_with = "deserialize_secret")]
-    retry_nonce: Secret,
+pub(super) struct PairingRequest {
+    pub(super) grant: Secret,
+    pub(super) retry_nonce: Secret,
+    pub(super) introduction: Introduction,
+    /// Never set from the body of `/v1/pairing`.
+    #[cfg(target_os = "linux")]
+    pub(super) browser: Option<crate::lan::BrowserAt>,
 }
 
-fn deserialize_secret<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Secret, D::Error> {
-    struct Visitor;
-    impl serde::de::Visitor<'_> for Visitor {
-        type Value = Secret;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a canonical 32-byte base64url secret")
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PairingBody {
+    grant: MaybeSecret,
+    retry_nonce: MaybeSecret,
+    name: Option<String>,
+    claims: Option<String>,
+}
+
+/// A text that may be a secret. Of any other text, nothing is kept.
+struct MaybeSecret(Option<Secret>);
+
+impl<'de> Deserialize<'de> for MaybeSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = MaybeSecret;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a text")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<MaybeSecret, E> {
+                Ok(MaybeSecret(Secret::parse(value).ok()))
+            }
         }
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Secret, E> {
-            Secret::parse(value).map_err(|_| E::custom("invalid pairing secret"))
-        }
+        decoder.deserialize_str(Visitor)
     }
-    decoder.deserialize_str(Visitor)
+}
+
+impl PairingRequest {
+    fn parse(body: &[u8]) -> Result<Self, Problem> {
+        // Require an object (Serde's derive also accepts positional arrays).
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Problem::Invalid);
+        }
+        let body: PairingBody = serde_json::from_slice(body).map_err(|_| Problem::Invalid)?;
+        Ok(Self {
+            // The program makes this one, so here it is the request that is wrong.
+            retry_nonce: body.retry_nonce.0.ok_or(Problem::Invalid)?,
+            // A person may type this one. Clients tell people to update after a 400,
+            // which would not help against a typing error.
+            grant: body.grant.0.ok_or(Problem::InvalidGrant)?,
+            introduction: Introduction::new(
+                body.name.as_deref().unwrap_or_default(),
+                body.claims.as_deref().map(Claim::said),
+            ),
+            #[cfg(target_os = "linux")]
+            browser: None,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -218,6 +288,8 @@ struct PairingReply<'a> {
     token_type: &'static str,
     expires_at_unix_seconds: u64,
     permission: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -225,6 +297,8 @@ struct PairingReply<'a> {
 struct Capabilities<'a> {
     engine_instance: &'a str,
     permission: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right: Option<&'static str>,
     features: Features,
     target_set_ids: Vec<Box<str>>,
     graph_ids: [&'static str; 0],
@@ -244,11 +318,19 @@ struct Features {
     provider_library: Option<&'static str>,
 }
 
+/// The words of `/v1`. Its clients refuse any other one, after their code was used up.
+/// So whoever may set up is told there only that it may control.
 fn permission(p: Permission) -> &'static str {
     match p {
-        Permission::Control => "control",
+        Permission::Control | Permission::Setup => "control",
         Permission::Read => "read",
     }
+}
+
+/// The field `right`, which older clients ignore. Only there if it says more, so nothing
+/// changes for a pairing without the right to set up.
+fn more_than_permission(p: Permission) -> Option<&'static str> {
+    (p == Permission::Setup).then_some("setup")
 }
 
 struct Head {
@@ -465,9 +547,9 @@ fn parse_bearer(value: &[u8]) -> Option<Secret> {
     Secret::parse(credential.trim_start_matches(' ')).ok()
 }
 
-pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn serve<'a, S: Connection>(
     stream: &mut S,
-    state: &'a State,
+    state: &'a Arc<State>,
 ) -> io::Result<Option<ws::Admission<'a>>> {
     // Initialized fixed-size buffers allow wiping body and credentials whether
     // a request succeeds, fails or is cancelled. Parse the headers only once.
@@ -480,6 +562,12 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(None);
         }
         filled += read;
+        #[cfg(target_os = "linux")]
+        if state.pairings.is_some() && browser::is_for_browser(&bytes[..filled]) == Some(true) {
+            return serve_browser(stream, state, bytes, filled)
+                .await
+                .map(|()| None);
+        }
         if bytes[start..filled].windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
@@ -510,6 +598,14 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
     }
     if let Route::App(handshake) = head.route {
         drop(bytes);
+        // Also if it cannot get a socket now, for example because its old one is still open.
+        if let Some(controller) = head
+            .bearer
+            .as_ref()
+            .and_then(|bearer| paired(state, bearer))
+        {
+            stream.proved(controller);
+        }
         let watch = handshake.1 && state.sessions.is_some();
         let commands = handshake.2 && state.sessions.is_some();
         let admission = head
@@ -519,9 +615,16 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
             .map(|admission| admission.with_local_wave(handshake.local_wave_offered()));
         return match admission {
             Ok(admission) => {
-                handshake
-                    .accept(stream, watch, commands, admission.detail)
-                    .await?;
+                // Before the reply, because without probes the engine must not
+                // negotiate. Other sockets stay as they are.
+                let probed = handshake.local_player_offered() && stream.keep_alive().is_ok();
+                let admission = admission.with_local_player(probed);
+                let echoes = state.local_player.echoes(&admission);
+                let admission = admission.with_volume(echoes && handshake.volume_offered());
+                let admission = admission.with_tags(echoes && handshake.tags_offered());
+                let admission = admission.with_preparing(echoes && handshake.preparing_offered());
+                let admission = admission.with_modes(echoes && handshake.modes_offered());
+                handshake.accept(stream, &admission, echoes).await?;
                 Ok(Some(admission))
             }
             Err(error) => error.send(stream).await.map(|()| None),
@@ -532,9 +635,69 @@ pub(super) async fn serve<'a, S: AsyncRead + AsyncWrite + Unpin>(
         .map(|()| None)
 }
 
-async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
+/// One request, and then the connection closes, as for everybody else.
+#[cfg(target_os = "linux")]
+async fn serve_browser<S: Connection>(
     stream: &mut S,
-    state: &State,
+    state: &Arc<State>,
+    first: Zeroizing<Vec<u8>>,
+    mut filled: usize,
+) -> io::Result<()> {
+    let mut bytes = Zeroizing::new(vec![0; browser::MAX_HEADER + MAX_BODY]);
+    bytes[..filled].copy_from_slice(&first[..filled]);
+    drop(first);
+    // How far the end of the head was looked for, so that no byte is searched again and
+    // again if they come one by one.
+    let mut searched: usize = 0;
+    let answer = loop {
+        let from = searched.saturating_sub(3);
+        let ends = bytes[from..filled].windows(4).any(|w| w == b"\r\n\r\n");
+        if !ends && filled < browser::MAX_HEADER {
+            searched = filled;
+            let read = stream.read(&mut bytes[filled..browser::MAX_HEADER]).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            filled += read;
+            continue;
+        }
+        let head = match browser::Head::parse(&bytes[..filled], &state.identity) {
+            Ok(Some(head)) => head,
+            Err(refusal) => break refusal.into(),
+            Ok(None) => break browser::Refusal::Invalid.into(),
+        };
+        let (start, end) = (head.header_length, head.header_length + head.body_length);
+        if filled > end {
+            // No second request behind this one.
+            break browser::Refusal::Invalid.into();
+        }
+        stream.read_exact(&mut bytes[filled..end]).await?;
+        let typist = if stream.is_from_here() {
+            Typist::Here
+        } else {
+            Typist::Network(stream.sender())
+        };
+        // Pairing and leaving may have to wait for the disk.
+        stream.takes_time();
+        let answer = head.answer(state, typist, &bytes[start..end]).await;
+        if let Some(controller) = answer.for_whom {
+            stream.proved(controller);
+        }
+        break answer;
+    };
+    send(
+        stream,
+        answer.status,
+        answer.media,
+        &answer.headers,
+        &answer.body,
+    )
+    .await
+}
+
+async fn serve_http<S: Connection>(
+    stream: &mut S,
+    state: &Arc<State>,
     head: Head,
     bytes: Zeroizing<Vec<u8>>,
     filled: usize,
@@ -546,16 +709,18 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
             body[..buffered_body.len()].copy_from_slice(buffered_body);
             stream.read_exact(&mut body[buffered_body.len()..]).await?;
             drop(bytes);
-            // Require an object (Serde's derive also accepts positional arrays).
-            if !body.trim_ascii_start().starts_with(b"{") {
-                return Problem::Invalid.send(stream).await;
-            }
-            let Ok(payload) = serde_json::from_slice::<PairingRequest>(&body) else {
-                return Problem::Invalid.send(stream).await;
+            let payload = match PairingRequest::parse(&body) {
+                Ok(payload) => payload,
+                Err(problem) => return problem.send(stream).await,
             };
             drop(body);
-            return match pairing_reply(state, payload) {
-                Ok(reply) => send(stream, "201 Created", "application/json", "", &reply).await,
+            // From here on the code may be used, so the answer gets time of its own.
+            stream.takes_time();
+            return match pairing_reply(state, payload).await {
+                Ok((controller, reply)) => {
+                    stream.proved(controller);
+                    send(stream, "201 Created", "application/json", "", &reply).await
+                }
                 Err(problem) => problem.send(stream).await,
             };
         }
@@ -564,6 +729,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(bearer) = bearer else {
         return Problem::Unauthenticated.send(stream).await;
     };
+    if let Some(controller) = paired(state, &bearer) {
+        stream.proved(controller);
+    }
     if let Route::Sessions(route) = head.route {
         let mut body = Zeroizing::new(vec![0; head.length]);
         body[..buffered_body.len()].copy_from_slice(buffered_body);
@@ -619,9 +787,9 @@ pub(super) fn capabilities<'a>(
     let access = sessions::capabilities(state, bearer)?;
     let features = Features {
         session_control: "unsupported",
-        queue_editing: if state.sessions.is_none() {
+        queue_editing: if !access.sessions {
             "unsupported"
-        } else if access.permission != Permission::Control || access.targets.is_empty() {
+        } else if access.permission < Permission::Control || access.targets.is_empty() {
             "unavailable"
         } else {
             "available"
@@ -634,6 +802,7 @@ pub(super) fn capabilities<'a>(
     Ok(Capabilities {
         engine_instance: &state.instance,
         permission: permission(access.permission),
+        right: more_than_permission(access.permission),
         features,
         target_set_ids: access.targets,
         graph_ids: [],
@@ -644,13 +813,46 @@ pub(super) fn capabilities<'a>(
     })
 }
 
-fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec<u8>>, Problem> {
-    let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
+/// Who was paired, and the answer for it.
+type Paired = (ControllerId, Zeroizing<Vec<u8>>);
+
+/// Memory first. This alone answers every request without a store, and with one
+/// every invalid grant, replay and grant that is not stored. So nobody without
+/// a valid grant can use up the few places that wait for the disk.
+async fn pairing_reply(state: &Arc<State>, request: PairingRequest) -> Result<Paired, Problem> {
+    let reply = redeem(state, &request)?;
+    #[cfg(target_os = "linux")]
+    if state.pairings.is_some() && matches!(reply, Err(PairingError::Unavailable)) {
+        let request = Arc::new(request);
+        super::pairing::redeem(state, &request).await?;
+        // The receipt exists now. Replay it, so that a revocation since then
+        // still counts, as it does for every other reply.
+        return redeem(state, &request)?.map_err(Problem::from);
     }
-    let receipt = authority.redeem(now, &request.grant, &request.retry_nonce)?;
+    reply.map_err(Problem::from)
+}
+
+/// Only so that this address is remembered. Each route checks the token again, with the
+/// right that it needs.
+fn paired(state: &State, bearer: &Secret) -> Option<ControllerId> {
+    let mut authority = state.authority().ok()?;
+    let now = state.now().ok()?;
+    let user = authority.authenticate(now, bearer).ok()?;
+    Some(user.controller_id())
+}
+
+/// Prepares the reply under the authority lock. The inner error is the
+/// authority's own answer about this request.
+fn redeem(
+    state: &State,
+    request: &PairingRequest,
+) -> Result<Result<Paired, PairingError>, Problem> {
+    let mut authority = state.authority()?;
+    let now = state.now()?;
+    let receipt = match authority.redeem(now, &request.grant, &request.retry_nonce) {
+        Ok(receipt) => receipt,
+        Err(error) => return Ok(Err(error)),
+    };
     let reply = PairingReply {
         controller_id: receipt.controller_id.wire(),
         engine_instance: &state.instance,
@@ -658,10 +860,12 @@ fn pairing_reply(state: &State, request: PairingRequest) -> Result<Zeroizing<Vec
         token_type: "Bearer",
         expires_at_unix_seconds: receipt.expires_at_unix_seconds,
         permission: permission(receipt.permission),
+        right: more_than_permission(receipt.permission),
     };
-    let mut body = Zeroizing::new(Vec::with_capacity(256));
+    // Never too small, so that growing leaves no copy of the token behind.
+    let mut body = Zeroizing::new(Vec::with_capacity(512));
     serde_json::to_writer(&mut *body, &reply).expect("fixed response into Vec");
-    Ok(body)
+    Ok(Ok((receipt.controller_id, body)))
 }
 
 async fn send<S: AsyncWrite + Unpin>(
@@ -671,7 +875,7 @@ async fn send<S: AsyncWrite + Unpin>(
     headers: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: {media}\r\nContent-Length: {}\r\n{headers}\r\n", body.len());
+    let head = Zeroizing::new(format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: {media}\r\nContent-Length: {}\r\n{headers}\r\n", body.len()));
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await?;

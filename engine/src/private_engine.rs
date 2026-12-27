@@ -14,13 +14,14 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::{Digest, Sha256};
-use socket_io::{FencedIo, WriteBudget};
+use socket_io::{BoundedRead, FencedIo, WriteBudget};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::{self, Instant},
 };
@@ -33,6 +34,7 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
         Message,
     },
+    WebSocketStream,
 };
 use wire::{Binding, MAX_FRAME, PROTOCOL};
 use zeroize::Zeroizing;
@@ -319,7 +321,7 @@ impl Installed {
                 .max_write_buffer_size(MAX_FRAME + 128)
                 .max_message_size(Some(MAX_FRAME))
                 .max_frame_size(Some(MAX_FRAME));
-            let bounded = socket_io::BoundedRead::new(tls);
+            let bounded = BoundedRead::new(tls);
             let (mut ws, response) = client_async_with_config(request, bounded, Some(config))
                 .await
                 .map_err(|_| Error::Protocol)?;
@@ -337,47 +339,64 @@ impl Installed {
         // The consumed proof is unnecessary after the one upgrade.
         drop(self.proof);
         ready();
-        let mut high = 0;
-        loop {
-            budget.set(self.expires).map_err(|_| Error::Ended)?;
-            let event = ws.next().await;
-            let started = ws.get_mut().finish_message();
-            match event {
-                Some(Ok(Message::Text(text))) => {
-                    let (id, millis) = self
-                        .binding
-                        .read(text.as_str(), high)
-                        .ok_or(Error::Protocol)?;
-                    high = id;
-                    let deadline =
-                        (started + Duration::from_millis(u64::from(millis))).min(self.expires);
-                    self.owner
-                        .release(deadline, None, || ())
-                        .map_err(|_| Error::Ended)?;
-                    let result = self.binding.result(id).ok_or(Error::Protocol)?;
-                    budget.set(deadline).map_err(|_| Error::Ended)?;
-                    time::timeout_at(deadline, ws.send(Message::Text(result.into())))
-                        .await
-                        .map_err(|_| Error::Ended)?
-                        .map_err(|_| Error::Transport)?;
-                }
-                Some(Ok(Message::Close(_))) => {
-                    // The library may queue an automatic close reply. Permit
-                    // its flush only inside a bounded deadline and fence.
-                    let deadline = (started + OPEN).min(self.expires);
-                    budget.set(deadline).map_err(|_| Error::Ended)?;
-                    time::timeout_at(deadline, ws.flush())
-                        .await
-                        .map_err(|_| Error::Ended)?
-                        .map_err(|_| Error::Transport)?;
-                    return Ok(());
-                }
-                None => return Ok(()),
-                Some(Err(_)) => return Err(Error::Transport),
-                // Do not poll a queued automatic Pong or allow control frames
-                // to reset the timer/budget of an incomplete text message.
-                _ => return Err(Error::Protocol),
+        serve(&mut ws, &self.owner, &self.binding, &budget, self.expires).await
+    }
+}
+
+/// Answer reads in order on one established leg until it ends.
+///
+/// A read whose own deadline passed is dropped and its ticket stays spent. The
+/// last point where that is harmless is the `commit` check directly before
+/// `send`: nothing of the reply has left this function yet. `send` then queues
+/// the frame in the WebSocket and TLS buffers, which cannot be recalled, even
+/// if no byte has reached the socket. From there the frame must be completed
+/// or the leg must end, so the request deadline no longer applies to it: it
+/// gets its own fixed bound, and the relay discards a result that is late. No
+/// other frame can follow an unfinished one, because every failure returns.
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<BoundedRead<S>>,
+    owner: &Fence,
+    binding: &Binding,
+    budget: &WriteBudget,
+    expires: Instant,
+) -> Result<(), Error> {
+    let mut high = 0;
+    loop {
+        budget.set(expires).map_err(|_| Error::Ended)?;
+        let event = ws.next().await;
+        let started = ws.get_mut().finish_message();
+        match event {
+            Some(Ok(Message::Text(text))) => {
+                let (id, millis) = binding.read(text.as_str(), high).ok_or(Error::Protocol)?;
+                high = id;
+                let result = binding.result(id).ok_or(Error::Protocol)?;
+                let deadline = started + Duration::from_millis(u64::from(millis));
+                let Some(now) = owner.commit(deadline, expires).map_err(|_| Error::Ended)? else {
+                    continue;
+                };
+                let bound = (now + OPEN).min(expires);
+                budget.set(bound).map_err(|_| Error::Ended)?;
+                time::timeout_at(bound, ws.send(Message::Text(result.into())))
+                    .await
+                    .map_err(|_| Error::Ended)?
+                    .map_err(|_| Error::Transport)?;
             }
+            Some(Ok(Message::Close(_))) => {
+                // The library may queue an automatic close reply. Permit
+                // its flush only inside a bounded deadline and fence.
+                let deadline = (started + OPEN).min(expires);
+                budget.set(deadline).map_err(|_| Error::Ended)?;
+                time::timeout_at(deadline, ws.flush())
+                    .await
+                    .map_err(|_| Error::Ended)?
+                    .map_err(|_| Error::Transport)?;
+                return Ok(());
+            }
+            None => return Ok(()),
+            Some(Err(_)) => return Err(Error::Transport),
+            // Do not poll a queued automatic Pong or allow control frames
+            // to reset the timer/budget of an incomplete text message.
+            _ => return Err(Error::Protocol),
         }
     }
 }

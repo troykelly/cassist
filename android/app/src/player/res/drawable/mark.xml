@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The tide and sun of receiver/presentation/receiver.mjs, in the shapes of tools/ha-brand/render.py. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="36dp" android:height="36dp"
+    android:viewportWidth="256" android:viewportHeight="256">
+    <path android:fillColor="#141B1F" android:pathData="M2,128 A126,126 0 1,1 254,128 A126,126 0 1,1 2,128 Z" />
+    <group>
+        <clip-path android:pathData="M2,128 A126,126 0 1,1 254,128 A126,126 0 1,1 2,128 Z" />
+        <path android:fillColor="#F5BF80" android:pathData="M142,66 A25,25 0 1,1 192,66 A25,25 0 1,1 142,66 Z" />
+        <path android:strokeColor="#E0A45F" android:strokeWidth="13" android:pathData="M-6,125 Q62,154 122,120 T262,122" />
+        <path android:strokeColor="#B5E3DE" android:strokeWidth="13" android:pathData="M-6,171 Q70,155 140,168 T262,167" />
+        <path android:strokeColor="#7FB3AE" android:strokeWidth="13" android:pathData="M-6,206 Q70,190 140,203 T262,202" />
+    </group>
+</vector>

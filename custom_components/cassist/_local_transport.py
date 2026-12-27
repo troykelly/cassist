@@ -6,9 +6,9 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import re
 import ssl
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from asn1crypto import parser
 from asn1crypto.x509 import Certificate
@@ -55,9 +55,10 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         if not der or len(der) > 8192:
             raise ValueError
         leaf = x509.load_der_x509_certificate(der)
-        now = datetime.now(UTC)
         # v1 uses the independently authenticated leaf key, not the Web PKI.
-        # TLS proves possession; only exact SANs are valid for local engines.
+        # TLS proves possession; only exact SANs are valid for local engines. The dates
+        # do not count: the engine renews them with the same key, so whoever has that
+        # key can write any dates, and a wrong one only shows that some clock is wrong.
         names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         matches = (
             origin.ip in names.get_values_for_type(x509.IPAddress)
@@ -68,13 +69,39 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         # original certificate bytes: two SPKI encodings may yield one key.
         leaf.public_key()
         actual = hashlib.sha256(_raw_spki(der)).digest()
-        valid = leaf.not_valid_before_utc <= now <= leaf.not_valid_after_utc
-        if not (matches and valid and hmac.compare_digest(pin, actual)):
+        if not (matches and hmac.compare_digest(pin, actual)):
             raise ValueError
     # Parser/backend exceptions may contain certificate data. Cancellation
     # and other BaseException subclasses must still propagate.
     except Exception:  # noqa: BLE001
         raise IdentityMismatch() from None
+
+
+_ALERT_NAMES = {  # alerts whose OpenSSL name does not contain "ALERT"
+    "TLSV1_UNSUPPORTED_EXTENSION", "TLSV1_CERTIFICATE_UNOBTAINABLE", "TLSV1_UNRECOGNIZED_NAME",
+    "TLSV1_BAD_CERTIFICATE_STATUS_RESPONSE", "TLSV1_BAD_CERTIFICATE_HASH_VALUE",
+}
+
+
+def _peer_gave_up(error: ssl.SSLError) -> bool:
+    """Whether the peer ended the handshake, rather than failed a check of ours.
+
+    Our own checks run after the handshake, or fail with another reason, such
+    as a bad signature. OpenSSL reports the alert N of a peer as reason 1000 + N,
+    and Python shows only that number if the alert has no name. Python before
+    3.14 does not even show it: such an alert then stays a wrong identity.
+
+    Any peer can send an alert, also a wrong one, for example because it asks
+    for a client certificate. So this never confirms an identity. It only means
+    that nothing was sent, as when the peer hangs up.
+    """
+    if isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return True
+    reason = getattr(error, "reason", None)
+    if reason is not None:
+        return reason in _ALERT_NAMES or re.match(r"(?:SSLV3|TLSV1|TLSV13)_ALERT_", reason) is not None
+    number = re.search(r"\(0x([0-9a-f]{1,8})\)", str(error))
+    return number is not None and 1000 <= int(number[1], 16) & 0x7FFFFF <= 1255
 
 
 async def open_pinned(origin: Origin, pin: bytes) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -95,7 +122,11 @@ async def open_pinned(origin: Origin, pin: bytes) -> tuple[asyncio.StreamReader,
             ssl_handshake_timeout=5,
             ssl_shutdown_timeout=1,
         )
-    except ssl.SSLError:
+    except ssl.SSLError as error:
+        if _peer_gave_up(error):
+            # For example because it restarts. That says nothing about its
+            # identity, and nothing was sent.
+            raise ConnectionResetError() from None
         raise IdentityMismatch() from None
     try:
         _verify_peer(writer.get_extra_info("ssl_object"), origin, pin)

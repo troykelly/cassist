@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit;
 
 /** One explicit v1 redemption on one selected LAN; no discovery trust or session startup. */
 final class PairingClient implements AutoCloseable {
-    private static final String SECRET = "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]";
+    static final String SECRET = "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]";
     private static final long RECOVERY_NS = TimeUnit.SECONDS.toNanos(60);
     private static final int MAX_RESPONSE = 4096;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -63,6 +63,7 @@ final class PairingClient implements AutoCloseable {
     private boolean started;
     private volatile boolean closed;
     private long firstSend;
+    private boolean unproven, tooOld;
 
     PairingClient(DirectLocalSession.Binding binding) {
         this.binding = java.util.Objects.requireNonNull(binding);
@@ -70,7 +71,10 @@ final class PairingClient implements AutoCloseable {
     }
 
     /** Blocking worker operation. Caller supplies separately authenticated envelope bytes, not raw QR text. */
-    Credential redeemTrustedEnvelope(byte[] authenticated) throws Failure {
+    Credential redeemTrustedEnvelope(byte[] authenticated) throws Failure { return redeemTrustedEnvelope(authenticated, ""); }
+
+    /** @param introduction more fields of the request, as JSON that begins with a comma: who this is */
+    Credential redeemTrustedEnvelope(byte[] authenticated, String introduction) throws Failure {
         synchronized (this) {
             if (started || closed || !binding.valid()) throw new Failure(Failure.Outcome.UNAVAILABLE);
             started = true;
@@ -89,7 +93,7 @@ final class PairingClient implements AutoCloseable {
             String grant = WatchJson.string(envelope.get("grant"), SECRET);
             RANDOM.nextBytes(nonce);
             body = ("{\"grant\":\"" + grant + "\",\"retryNonce\":\"" +
-                    Base64.getUrlEncoder().withoutPadding().encodeToString(nonce) + "\"}").getBytes(StandardCharsets.US_ASCII);
+                    Base64.getUrlEncoder().withoutPadding().encodeToString(nonce) + "\"" + introduction + "}").getBytes(StandardCharsets.UTF_8);
             boolean ambiguous = false;
             long notBefore = System.nanoTime();
             for (;;) {
@@ -99,9 +103,12 @@ final class PairingClient implements AutoCloseable {
                     var response = exchange(origin, pin, body, sent);
                     if (response.status == 403) throw new Failure(ambiguous ? Failure.Outcome.UNCERTAIN : Failure.Outcome.DENIED);
                     if (response.status == 429 || response.status == 503) {
+                        // The player may still be saving the pairing when it says 503.
+                        if (response.status == 503) ambiguous = true;
                         notBefore = System.nanoTime() + TimeUnit.SECONDS.toNanos(response.delay);
                         continue;
                     }
+                    if (response.status == 400 && !ambiguous) tooOld = true;
                     if (response.status != 201) throw new Failure(response.status < 400 || response.status >= 500 || ambiguous
                             ? Failure.Outcome.UNCERTAIN : Failure.Outcome.UNAVAILABLE);
                     Credential credential;
@@ -125,6 +132,7 @@ final class PairingClient implements AutoCloseable {
                     ambiguous = true;
                     notBefore = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
                 } catch (IOException | GeneralSecurityException | IllegalArgumentException invalid) {
+                    unproven = WatchSocket.unproven(invalid);
                     throw exhausted(ambiguous || sent[0]);
                 }
             }
@@ -136,6 +144,14 @@ final class PairingClient implements AutoCloseable {
             close();
         }
     }
+
+    /** Whether the grant may have left this device. UNAVAILABLE alone does not say so. */
+    synchronized boolean sent() { return firstSend != 0; }
+
+    /** Whether the last peer did not prove that it is the engine of the envelope. For the worker, after a failure. */
+    boolean unproven() { return unproven; }
+    /** The engine did not understand the request, and used no code. This app checks its own part before, so the engine is too old. */
+    boolean tooOld() { return tooOld; }
 
     private record Response(int status, byte[] body, int delay) {}
 

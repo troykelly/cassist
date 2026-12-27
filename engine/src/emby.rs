@@ -831,9 +831,16 @@ impl Client {
         private: &PrivateHeaders,
         limit: u64,
     ) -> Result<T, Error> {
-        let (status, body) =
-            url_source::provider_json(url, &self.rule, &self.tls, private, None, self.wait, limit)
-                .await?;
+        let (status, body) = url_source::provider_json(
+            url,
+            &self.rule,
+            Some(&self.tls),
+            private,
+            None,
+            self.wait,
+            limit,
+        )
+        .await?;
         match status {
             StatusCode::OK => serde_json::from_slice(&body).map_err(|_| Error::Malformed),
             StatusCode::UNAUTHORIZED => {

@@ -200,6 +200,9 @@ pub struct Plan {
     revision: u64,
     max_frames: usize,
     sources: Vec<SourceInput>,
+    // The private direct owner may reanchor its sole input without editing the
+    // compiled source descriptor. Replacement plans start without an override.
+    live_anchor: Option<Anchor>,
     taps: Vec<(NodeId, Port)>,
     work: Vec<Work>,
     scratch: Box<[f32]>,
@@ -238,6 +241,7 @@ impl Plan {
             revision: snapshot.revision(),
             max_frames,
             sources: Vec::new(),
+            live_anchor: None,
             taps: Vec::new(),
             work: Vec::new(),
             scratch: Box::default(),
@@ -411,6 +415,36 @@ impl Plan {
         &self.sources
     }
 
+    pub(crate) fn effective_anchor(&self, binding: Binding) -> Option<Anchor> {
+        let source = self.sources.get(binding.slot)?;
+        (source.binding == binding).then_some(self.live_anchor.unwrap_or(source.anchor))
+    }
+
+    pub(crate) fn is_direct_route(
+        &self,
+        source_node: NodeId,
+        tap_node: NodeId,
+        permission: Permission,
+        binding: Binding,
+    ) -> bool {
+        let ([source], [(tap, port)]) = (self.sources.as_slice(), self.taps.as_slice()) else {
+            return false;
+        };
+        self.work.is_empty()
+            && source.node == source_node
+            && source.binding == binding
+            && source.permission == permission
+            && *tap == tap_node
+            && port.permission == permission
+            && port.edge.signal.storage == Storage::Source(0)
+            && port.edge.signal.format == source.format
+    }
+
+    // Borrowed only after the graph owner validates the exact direct route.
+    pub(crate) fn live_anchor_slot(&mut self) -> &mut Option<Anchor> {
+        &mut self.live_anchor
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             kernels: self.work.len(),
@@ -443,7 +477,8 @@ impl Plan {
             if source.binding != input.binding {
                 return Err(RenderError::SourceBinding(source.node));
             }
-            let anchor = source.anchor;
+            // Only a validated single-source plan can have this override.
+            let anchor = self.live_anchor.unwrap_or(source.anchor);
             let position = start_frame
                 .checked_sub(anchor.programme_frame)
                 .and_then(|offset| anchor.content_frame.checked_add(offset));

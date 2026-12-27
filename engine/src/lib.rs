@@ -6,27 +6,62 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+#[cfg(target_os = "linux")]
+pub mod acme;
 pub mod aes67_sdp;
 pub mod announcement;
 pub mod artwork;
 pub mod audiobookshelf;
+mod bounded_queue;
 pub mod broadcast_clock;
+#[cfg(target_os = "linux")]
+pub mod cards;
 pub mod cast_discovery;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod clock;
+pub mod dns_sd;
 pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
+#[cfg(target_os = "linux")]
+pub(crate) mod guard;
+pub mod io;
 pub mod lan;
 pub mod lan_service;
+#[cfg(target_os = "linux")]
+pub mod local_player;
 mod network_pcm;
+#[cfg(target_os = "linux")]
+pub mod network_time;
+pub mod osc;
 pub mod private_engine;
 pub mod processing;
+pub mod rate;
 pub mod rtp;
+pub mod sendspin;
 pub mod session;
 mod session_control;
+pub mod shared_time;
 pub mod sleep_timer;
+#[cfg(target_os = "linux")]
+pub mod speaker;
+pub mod speaker_stream;
 pub mod telemetry;
 pub mod url_source;
+pub mod visibility;
+
+/// When this program was built, in Unix seconds. No clock before this can be right. A
+/// release passes the time of its commit, so that the same sources give the same
+/// program. Without that, it is 1 January 2026.
+pub(crate) const BUILT: u64 = match option_env!("CASSIST_BUILT") {
+    None => 1_767_225_600,
+    Some(text) => match u64::from_str_radix(text, 10) {
+        // Until 2100, so that milliseconds are refused too.
+        Ok(seconds) if seconds >= 1_767_225_600 && seconds < 4_102_444_800 => seconds,
+        _ => panic!("CASSIST_BUILT is no time in Unix seconds"),
+    },
+};
 
 use std::{
     collections::VecDeque,
@@ -187,13 +222,21 @@ impl Programme {
     /// clock and the armed receivers do not change; old evidence is not credited
     /// to the new epoch. Persist any previous checkpoint before selecting again.
     pub fn select(&mut self, source_frame: u64) -> Result<ContentEpoch, Error> {
-        let epoch = ContentEpoch(identity()?);
+        let epoch = Self::reserve_epoch()?;
+        self.install_selection(source_frame, epoch);
+        Ok(epoch)
+    }
+
+    fn reserve_epoch() -> Result<ContentEpoch, Error> {
+        identity().map(ContentEpoch)
+    }
+
+    fn install_selection(&mut self, source_frame: u64, epoch: ContentEpoch) {
         self.selection = Some(Selection {
             epoch,
             next_frame: source_frame,
             checkpoint: None,
         });
-        Ok(epoch)
     }
 
     /// Start or replace the fixed receiver roster at the current render head.

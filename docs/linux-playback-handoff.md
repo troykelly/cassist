@@ -41,7 +41,94 @@ Before admitting a start, the collector must establish actual qualification for 
 
 Dispatch a scoped existing play selection through the private transaction (`begin`, off-lock preparation, `commit`, serialized [`worker`](../engine/src/lan_service/sessions/intent/authorized_stream/worker.rs)). The transaction rechecks the live resource and controller authority, revisions, exact registered generation, clock, graph and target at commit. Register the exact active handoff fence with the authority before permitting send. A `Pending` transaction is not a playing session; use the private resolved receipt path, never the existing command-only projection to acknowledge real output that did not start. Avoid holding LAN locks over decode, collection, send or task join. Preserve idempotency. This proposal does not change v1 or its `sessionControl` advertisement: it stays `unsupported` until the public behavior is separately reviewed. On v1, do not expose partial control by advertising `available` and then silently ignoring or redefining commands. Known unsupported commands (including `pause`/`seek` in the first slice) return `409 capability_unsupported` where there is an authorized command route. Initially scope the owner to one start, inspect and resource stop lifecycle; decide the public command/capability contract before exposing it. `commandedState` and resolved receipts are not presentation evidence.
 
-The single-profile worker continues using its existing bounded decode loan, programme-frame packet window and minimum cadence, with a direct nonblocking `MulticastSender::send_packed` handoff. No additional encode, media queue, catch-up burst, padding of a discarded partial final packet, retries outside the window, or cloud media path. A route requiring physical scheduled egress must obtain a separately qualified egress mechanism and error bounds; a successful synchronous UDP handoff proves only kernel acceptance, not wire time, lock, physical playout or progress. Do not enable the qualified route without that timing evidence.
+The single-profile worker continues using its existing bounded decode loan, programme-frame packet window and [send schedule](../engine/session-output.md), with a direct nonblocking `MulticastSender::send_packed` handoff. Late packets catch up in order at a bounded minimum spacing and only inside their windows. No additional encode, media queue, unspaced burst, padding of a discarded partial final packet, retries outside the window, or cloud media path. A route requiring physical scheduled egress must obtain a separately qualified egress mechanism and error bounds; a successful synchronous UDP handoff proves only kernel acceptance, not wire time, lock, physical playout or progress. Do not enable the qualified route without that timing evidence.
+
+### Private same-source seek in the owner
+
+The private composition can carry one affirmative internal seek decision into
+the same paced owner. There is no production manager issuer, public command,
+or grant here. A running start, read grant, or past receipt is not the decision.
+Current Control, exact registered source, and resource lease must all still
+qualify. The source must be the same kernel-sealed WAV accepted by that owner;
+an ordinary read-only descriptor, matching format, or memory WAV is insufficient.
+
+The decision names a future packet boundary on the existing programme and an
+independent content frame. A scoped seek-only helper reads two complete 48-frame
+stereo blocks (768 bytes of sample storage per candidate), while the existing
+decoder continues. The paced owner tries the single publication slot once;
+contention or an empty slot rejects without waiting or joining at the boundary.
+It discards an unavailable candidate, does not retry at a later boundary, and
+does not skip an old EOF, failed decoder, or unsafe send window. There is one
+candidate at most, no media-descriptor duplication or new per-frame allocation,
+and no helper, new wake source, or periodic work when there is no intent. The
+implementation adds epoch metadata to the decode completion and a bounded
+effective-anchor check; these are static bounds, not CPU or timing measurements.
+On stop, fence admission closes before scoped join. An uninterruptible read
+can still delay teardown, not keep the fence open.
+
+At cutover, nonblocking authority and session acquisition, an exact old
+full block, the checked clock window and the same physical fence precede the
+no-fail mapping update. The old content checkpoint becomes ineligible for the
+new content epoch; already admitted packets cannot be recalled. The graph
+overlay belongs only to the exact already-visible direct plan and owner. It
+does not accept a graph edit or advance its topology revision, and it is cleared
+when the exact owner retires. The session generation
+and control revision advance together and invalidate authorized detail watches;
+the historical start receipt stays at its original revision. RTP sequence,
+timestamp progression, SSRC, route and roster do not restart. Status still has
+no presentation observation; sends do not justify one. This does not show
+hardware alignment, native scheduling latency, or live receiver presentation.
+
+### Private switch from sealed file to fixed HTTPS WAV
+
+The same owner can instead consume one prospective URL switch decision. Both
+sources are distinct, pre-registered catalog entries already in the same session
+queue. A trusted caller supplies the one-shot URL policy for that exact session,
+not a URL received over WSS. Fresh Control, the current revision and entry, and
+both source and graph scopes must be valid before any fetch and again at
+cutover. An active source that is not sealed is refused before any fetch. The
+prospective authorization must cover the remaining resource lease. A shorter or
+independently revocable playback grant is not supported; after cutover the
+original resource lease and fence remain the sole live owner.
+
+Fetch, parsing, preroll and cutover share one limit of 5 seconds from admission,
+shortened by the caller's deadline, the controller's credential or the resource
+lease. A boundary that the owner's minimum packet gap already places at or past
+that limit is refused before any fetch. This is a lower bound, not a forecast:
+the clock mapping has a bounded horizon and cannot vouch for a later boundary,
+so an admitted switch can still expire. The old source then keeps playing.
+
+The narrow importer uses one configured HTTPS origin with a pinned address,
+explicit roots, no private headers, no query, no redirect and no retry. It
+retains a complete fixed-length 48 kHz stereo PCM16 WAV of at most 4 MiB and at
+most 20 seconds of audio after verified body completion. This is not a
+kernel-sealed file, a generic proxy, or a new provider path. HTTP policy and
+provenance stay in the engine. The existing file root and descriptor admission
+rules remain in force for the old source.
+
+One scoped helper runs the fetch, parser and two-block preroll; the old source
+continues during open and stall. Pending cancellation wakes the helper and
+competes with the exact cutover claim. It never closes an otherwise valid old
+output. Resource retirement closes the existing fence, then cancels and joins
+the helper and decoder. The paced path does not await I/O, retry, or free the
+retained body. Cancellation or expiry before the boundary wakes the helper
+to free a staged body and its slot at once. If the owner has already taken the
+candidate, the helper waits for that poll to settle first. An installed body is
+pinned through scoped teardown. The URL slot permits one retained payload of up
+to 4 MiB process-wide, in addition to the existing Emby slot and sealed
+descriptor extent, plus transport/parser storage, scoped thread/runtime overhead
+and 768 bytes of preroll samples. These are static bounds, not a measurement of
+total memory, CPU, latency or audible continuity. The helper's idle runtime and
+its descriptors, but no rejected body, stay until teardown, after pacing ends.
+
+The worker keeps its clock, cadence, RTP identity and exact physical fence.
+Only a due full old block and a ready, authorized candidate in a valid send
+window can install a new content epoch. A successful claim changes the active
+queue entry, generation and revision together, without rewriting the queue
+or the historical start receipt. No fallback follows a committed switch. This
+slice permits one switch **or** one same-source sealed seek, not both; URL
+seek, arbitrary source graphs, a public issuer, hardware alignment and
+receiver presentation are not provided.
 
 ## Termination and isolation
 

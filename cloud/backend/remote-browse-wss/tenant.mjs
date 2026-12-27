@@ -137,6 +137,7 @@ export function createTenantRelay(ctx,{storage,scope,...deps}) {
   function dispatch(socket, action,...args) {
     const relay = relayFor(socket);
     if (relay) return relay[action](socket,...args);
+    try { socket.serializeAttachment(null); } catch { /* no shard lists or recovers it */ }
     try { socket.close(1008); } catch { /* never dispatch unknown socket */ }
   }
   // Private host ports only: a verified registration is still checked by the

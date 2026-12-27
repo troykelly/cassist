@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for script in bin/* .devcontainer/*.sh .devcontainer/android-sdk; do bash -n "$script"; done
+if [[ ${GITHUB_ACTIONS:-} = true ]]; then echo 'ShellCheck: the workflow runs it in a step of its own.'; else bin/check-shell; fi
 bash .devcontainer/test-tools.sh
 git diff --check
 git diff --cached --check
@@ -29,14 +30,37 @@ for name in ['engine','android','receiver','api','custom_components/cassist','ho
 PY
 
 python3 -B -m unittest -v release.test_android release.test_versions
-python3 -B -m unittest -v release.test_ha_app
+python3 -B -m unittest -v release.test_ha_app release.test_ha_integration
+python3 -B -m unittest -v release.test_checkout release.test_engine_archive release.test_engine_build release.test_debian_package
 python3 -B -m unittest -v release.authority.test_policy
 python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine release.recovery.test_native release.recovery.test_selection
 python3 -B -m unittest -v release.inventory.test_preflight release.inventory.test_staged
+python3 -B -m unittest -v release.flow.test_start release.flow.test_flow release.flow.test_record
 python3 -B -m unittest -v release.rights.test_engine release.rights.test_link
+# The tests above have made-up packages. This looks at the real ones: one target is enough, because
+# each run compares the packages of all four. It needs `cargo fetch` for the four targets, and it
+# refuses settings of Cargo in the environment, so it gets a clean one.
+if [[ ${GITHUB_ACTIONS:-} = true ]]; then
+  echo 'Licences of the real packages: the workflow checks them in a step of its own.'
+elif [[ -n $(git status --porcelain --untracked-files=all) ]]; then
+  echo '**** SKIPPED: licences of the real packages. Commit your changes, then run bin/check again. ****' >&2
+else
+  rights=$(mktemp -d)
+  # The only EXIT trap in this file. A second one would replace it: add its work here instead.
+  trap 'rm -rf "$rights"' EXIT
+  clean=(PATH="$PATH" HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}")
+  for name in RUSTUP_HOME RUSTUP_TOOLCHAIN TMPDIR; do [[ -z ${!name:-} ]] || clean+=("$name=${!name}"); done
+  env -i "${clean[@]}" python3 -B -m release.rights.engine --commit "$(git rev-parse HEAD)" \
+    --target x86_64-unknown-linux-gnu --output "$rights/evidence" || {
+      echo 'Checkout not clean? git status --ignored engine shows ignored files that must go.' >&2
+      echo 'Packages missing? Run the cargo fetch with four targets that is in scaffold.yml.' >&2
+      exit 1
+    }
+fi
 python3 -B -m unittest discover -s cloud/cost -v
 python3 -B -m unittest discover -s tools/sync-lab -v
 python3 -B -m unittest discover -s tools/arm-lab -v
+python3 -B -m unittest discover -s tools/private-install -v
 python3 -B docs/emby/check_parity.py
 python3 -B docs/emby/test_check_parity.py
 bash -n api/v1/tests/check
@@ -45,10 +69,13 @@ bash -n api/v2/tests/check
 api/v2/tests/check
 bash -n api/app-wire/tests/check
 api/app-wire/tests/check
+bash -n api/router/tests/check
+api/router/tests/check
 android/check-routing
 android/check-watch
 android/check-simulation
 android/platform/check
+android/play/check
 python3 -B -m unittest discover -s android/native-build -v
 python3 -B -m unittest discover -s android/watch-tests/engine -p test_fixture_reuse.py -v
 
@@ -60,9 +87,15 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-composition/composition.test.mjs \
   cloud/backend/browse-quota/quota.test.mjs \
   cloud/backend/service-budget/budget.test.mjs \
+  cloud/customer/billing-http.test.mjs \
+  cloud/customer/billing.test.mjs \
   cloud/customer/login-replay.test.mjs \
+  cloud/customer/pages.test.mjs \
   cloud/customer/portal-http.test.mjs \
   cloud/customer/portal-session.test.mjs \
+  cloud/customer/staging/begin.test.mjs \
+  cloud/customer/staging/deliver.test.mjs \
+  cloud/customer/staging/site.test.mjs \
   cloud/customer/stripe-event.test.mjs \
   cloud/backend/remote-browse/protocol.test.mjs \
   cloud/backend/remote-browse-wss/app-admission.test.mjs \

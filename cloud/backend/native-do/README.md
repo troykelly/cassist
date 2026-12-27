@@ -40,6 +40,36 @@ and teardown. The count-only Rust trace reports app payload bytes and both
 directions of plaintext WebSocket bytes, not TCP/TLS records or billing.
 No test executable or private fixture material crosses jobs or is uploaded.
 
+## Withheld Close replies
+
+Two further synthetic owners each hold a raw loopback engine and app peer that
+receive Close 1008 and never answer. After the relay closes them, pinned
+workerd still returns both from `getWebSockets()` as `CLOSING` (2), with cleared
+attachments. In one owner a verified replacement closes the legs and the fresh
+engine and app connect at once. In the other an oversized engine frame closes
+them, the owner is naturally evicted with the unanswered sockets still listed
+(a changed constructor identity is required), and the replacement upgrade is
+the first event. In both, the first use of each fresh lease is admitted beside
+the listed old socket, late frames and transport loss on the old sockets leave
+the replacement working, and the old sockets then leave the list. The idle runs
+inside the existing alarm wait.
+
+This proves listing, attachment clearing, admission and recovery for a withheld
+reply on this local runtime. It does not prove how long the hosted platform
+keeps such a socket, a peer that also stops reading, or attachment, close or
+storage failures; those are injected only in the headless suites.
+
+## Expired reads on a shared leg
+
+Another synthetic owner holds one engine and two apps. The Node engine peer is
+paused past a 50 ms read of the first app, so it drops that read. The second
+app's next read must succeed on the same engine socket, and that event must
+bring the first app exactly one `deadline_exceeded`. This repeats three times
+warm with no SQL, then once as the first events after natural hibernation with
+the usual two keyed reads. The mandatory hosted step does the same with the
+Rust peer: the TLS shim forwards one byte of the read, waits 100 ms, then
+forwards the rest, because that peer times a read from its first byte.
+
 ## SQL-authoritative settlement trace
 
 The local settlement fixture uses the index's separate virgin schema and

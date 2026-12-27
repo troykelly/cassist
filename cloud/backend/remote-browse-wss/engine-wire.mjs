@@ -64,7 +64,10 @@ export function decodeEngineResult(binding,text) {
 // installer owns transport bounds, local registration/authority and disconnect.
 // `withCapabilities` is a synchronous local owner fence: invoke release once
 // with current safe limits only while the exact binding is live. It must not
-// await, cache stale data, query providers, or release after revocation.
+// await, cache stale data, query providers, or release after revocation. It
+// returns exactly what release returned. A read whose own deadline passed is
+// dropped without a frame and its ticket stays spent; anything else that stops
+// a reply ends the leg.
 export function bindEngineCapabilities({binding, socket, wallClock, monotonicClock, withCapabilities}) {
   const b = engineBinding(binding);
   const expires = binding?.expires;
@@ -94,7 +97,7 @@ export function bindEngineCapabilities({binding, socket, wallClock, monotonicClo
       if (started === null || !m || m.id <= high) { close(); return false; }
       high = m.id;
       const deadline = started + m.timeoutMs;
-      let active = true, sent = false;
+      let active = true, sent = false, late = false;
       try {
         // The callback cannot be retained and cannot send a duplicate reply.
         const outcome = withCapabilities(b, limits => {
@@ -102,12 +105,15 @@ export function bindEngineCapabilities({binding, socket, wallClock, monotonicClo
           active = false;
           const wire = encodeEngineResult(b,m.id,limits);
           const now = clock();
-          if (!wire || !live || now === null || now >= deadline || socket.readyState !== 1) return false;
+          if (!wire || !live || now === null || socket.readyState !== 1) return false;
+          if (now >= deadline) { late = true; return false; }
           socket.send(wire);
           sent = true;
           return true;
         });
         if (outcome === true && sent) return true;
+        // Only the deadline of this one read passed, under live authority.
+        if (outcome === false && late && live) return false;
         // Unsupported thenables never authorize a later release. Consume a
         // rejected promise to avoid a process-level unhandled rejection.
         if (outcome && typeof outcome.then === 'function') Promise.resolve(outcome).catch(()=>{});
