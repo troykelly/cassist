@@ -15,6 +15,10 @@ cross-vendor review.
 no reminder and no end date any more, and one text after access has ended, whatever
 the reason. Boards 03A, 03D and the entity "Approval ends" show the old plan.
 
+**Changed since, 26 December 2026:** the key of the player counts, the dates of its
+certificate do not. So no text sends anybody to check the date and time any more.
+Boards 02C, 04A and 04B and the three texts for them below show the old plan.
+
 Still to be checked in a real Home Assistant: how the screens really look, a screen
 reader, and the texts [without a board](#texts-without-a-board) at phone width.
 `config.abort.no_player_again` and `issues.pairing_uncertain_again` have been reviewed for

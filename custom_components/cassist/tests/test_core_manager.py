@@ -196,7 +196,7 @@ class CoreManagerTest(unittest.TestCase):
             client = lifecycle.client
             self.assertEqual(Path(client.__file__).parent, integration.file_path)
             key = fixture["standard_key"]()
-            cert = fixture["leaf"](key, "127.0.0.1", False)
+            cert = fixture["leaf"](key, "127.0.0.1")
             context = fixture["server_context"](cert, key)
             pin = hashlib.sha256(key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).digest()
             features = {

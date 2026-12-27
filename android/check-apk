@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Look at a finished APK: its permissions, and what other apps can open. Any difference is an error.
+# usage: check-apk APK [NAME]. With a name, the APK must have it. Needs ANDROID_HOME or CASSIST_AAPT2, as check-app does.
+set -euo pipefail
+apk=$1
+aapt2=${CASSIST_AAPT2:-"${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK}/build-tools/36.0.0/aapt2"}
+
+# Compare all of the output: there is more than one kind of permission element.
+permissions=$("$aapt2" dump permissions "$apk")
+if [[ -n ${2-} && ${permissions%%$'\n'*} != "package: $2" ]]; then
+    echo 'The APK has a different package name' >&2 # It may be the private one.
+    exit 1
+fi
+permissions=${permissions#*$'\n'}
+expected="uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.ACCESS_NETWORK_STATE'
+uses-permission: name='android.permission.CAMERA'"
+if [[ $permissions != "$expected" ]]; then
+    printf 'Unexpected permissions:\n%s\n' "$permissions" >&2
+    exit 1
+fi
+manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+# Of the finished app, because a build could put other texts into it than the source has.
+texts=$("$aapt2" dump strings "$apk")
+for address in https://cassist.app/install https://cassist.app/guide; do
+    if [[ $texts != *"$address"* ]]; then
+        printf 'The APK does not have the address %s\n' "$address" >&2
+        exit 1
+    fi
+done
+if grep -Eq '\.invalid|\.example\b|example\.(com|net|org)' <<< "$texts"; then
+    echo 'The APK has a placeholder in its texts' >&2
+    exit 1
+fi
+# Which windows there are, and which of them other apps can open.
+components=$(awk '/^ *E: /{ inside = / (activity|activity-alias|service|receiver|provider) /; if (inside) print $2 }
+    inside && /:(name|exported)\(/{ sub(/^.*android:/, ""); sub(/\([^)]*\)/, ""); sub(/ \(Raw.*/, ""); print "  " $0 }' <<< "$manifest")
+expected='activity
+  name="app.cassist.android.MainActivity"
+  exported=true
+activity
+  name="app.cassist.android.SimulatedPlayerActivity"
+  exported=false'
+if [[ $components != "$expected" ]]; then
+    printf 'Unexpected components:\n%s\n' "$components" >&2
+    exit 1
+fi

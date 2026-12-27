@@ -1,0 +1,80 @@
+name: Portal staging
+
+# Brings the portal's staging Worker to staging.cassist.app, or takes its address away. Started by
+# hand, from main only. This is the one exception in docs/releases.md. No other host, no customers.
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: deliver, or off to take the address away
+        type: choice
+        options: [deliver, 'off']
+        default: deliver
+
+permissions: {}
+
+concurrency:
+  group: portal-staging
+  cancel-in-progress: false
+  queue: max # Otherwise a newer waiting run would cancel an older one.
+
+defaults:
+  run:
+    shell: bash # Has pipefail.
+
+jobs:
+  staging: # One job, so that no part can be started again without the checks at its beginning.
+    name: Staging
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: portal-staging # Opens for main only. It holds one key, for this one Worker.
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Refuse a second attempt, which could bring back an old version
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        timeout-minutes: 2
+        with:
+          node-version: '26.15.0'
+          package-manager-cache: false
+      - name: Check that this is the head of main and that Scaffold passed
+        if: inputs.task == 'deliver'
+        timeout-minutes: 1
+        run: node cloud/customer/staging/deliver.mjs green
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Deliver, and compare everything
+        if: inputs.task == 'deliver'
+        timeout-minutes: 9
+        run: |
+          printf %s "$KEY" | env -u KEY node cloud/customer/staging/deliver.mjs deliver "$STATE"
+        env:
+          KEY: ${{ secrets.PORTAL_STAGING_CLOUDFLARE_KEY }}
+          STATE: ${{ runner.temp }}/portal-staging.json
+      - name: Go back if the delivery was not confirmed
+        if: always() && inputs.task == 'deliver'
+        timeout-minutes: 5 # GitHub ends it then after a cancellation, too.
+        run: |
+          if [ ! -e "$STATE" ]; then echo "Nothing was begun."; exit 0; fi
+          printf %s "$KEY" | env -u KEY node cloud/customer/staging/deliver.mjs recover "$STATE"
+        env:
+          KEY: ${{ secrets.PORTAL_STAGING_CLOUDFLARE_KEY }}
+          STATE: ${{ runner.temp }}/portal-staging.json
+      - name: Take the address away
+        if: inputs.task == 'off'
+        timeout-minutes: 5
+        run: |
+          printf %s "$KEY" | env -u KEY node cloud/customer/staging/deliver.mjs off
+        env:
+          KEY: ${{ secrets.PORTAL_STAGING_CLOUDFLARE_KEY }}

@@ -169,8 +169,13 @@ impl Synthetic {
 
     /// What a player does at its start, in the same order as `Lan::claim`.
     fn start_at(&self, address: IpAddr, now: i64) -> Result<Identity, Error> {
+        self.start_with(address, now, now >= EARLIEST_CLOCK)
+    }
+
+    /// `is_sure` if the clock is believed.
+    fn start_with(&self, address: IpAddr, now: i64, is_sure: bool) -> Result<Identity, Error> {
         let folder = self.open()?;
-        let identity = folder.load(address, now.try_into().unwrap())?;
+        let identity = folder.load(address, now.try_into().unwrap(), is_sure)?;
         folder.pairings()?;
         Ok(identity)
     }
@@ -339,8 +344,34 @@ fn the_certificate_suits_devices_whose_clock_is_wrong() {
     // Made while the clock was ahead, or before it was ever set.
     assert!(Folder::is_due(made, days(-8)));
     assert!(Folder::is_due((EARLIEST_CLOCK, PROVISIONAL), days(0)));
+    // An early player made some for ten years.
+    assert!(Folder::is_due((NOW - DAY, NOW + 3650 * DAY), days(0)));
     // A clock that was never set decides nothing.
     assert!(!Folder::is_due(made, 5));
+}
+
+/// Also in a running service. Browsers have accepted that one, and are not asked again.
+#[test]
+fn a_renewal_takes_the_certificate_before_the_wrong_clock_again() {
+    let time = |now: i64| u64::try_from(now).unwrap();
+    // Years after the program was built: before that, no clock renews anything.
+    let start = EARLIEST_CLOCK + 3 * LIFETIME;
+    // Far behind, and far ahead.
+    for wrong in [start - 2 * LIFETIME, start + 3 * LIFETIME] {
+        let state = Synthetic::new();
+        let good = state.start(start).unwrap().leaf.to_vec();
+        let folder = state.open().unwrap();
+        let between = folder.renew(ADDRESS, time(wrong)).unwrap();
+        assert_ne!(between, good);
+        assert_eq!(folder.renew(ADDRESS, time(start + DAY)).unwrap(), good);
+        assert_eq!(state.certificate(), good);
+        // Once it ends soon itself, there is a new one.
+        let later = start + LIFETIME - DAY;
+        let new = folder.renew(ADDRESS, time(later)).unwrap();
+        assert_ne!(new, good);
+        assert_ne!(new, between);
+        assert_eq!(state.certificate(), new);
+    }
 }
 
 /// The clock is behind by years, but after the build. Then it jumps to the right time.
@@ -354,15 +385,11 @@ fn a_good_certificate_survives_a_clock_that_was_far_behind() {
     assert_eq!(state.start(NOW).unwrap().leaf, good.leaf);
     let made = state.open().unwrap().renew(ADDRESS, time(NOW)).unwrap();
     assert_eq!(state.start(NOW + DAY).unwrap().leaf.to_vec(), made);
-    let folder = state.open().unwrap();
-    assert!(!folder.has_ended(ADDRESS, time(right)));
-    drop(folder);
     for _ in 0..2 {
         assert_eq!(state.start(right + DAY).unwrap().leaf, good.leaf);
     }
     // Once both have ended, there is a new one.
     let later = right + 2 * LIFETIME;
-    assert!(state.open().unwrap().has_ended(ADDRESS, time(later)));
     let new = state.start(later).unwrap();
     assert_eq!(validity(&new.leaf), (later - BACKDATED, later + LIFETIME));
     // With a full disk, it is used all the same. A damaged one does no harm.
@@ -375,13 +402,13 @@ fn a_good_certificate_survives_a_clock_that_was_far_behind() {
     let (state, _) = prepared();
     let folder = state.open().unwrap();
     fault::start(None);
-    folder.load(ADDRESS, time(right)).unwrap();
+    folder.load(ADDRESS, time(right), true).unwrap();
     let steps = fault::finish();
     let write = steps.iter().position(|step| *step == Step::WriteTemporary);
     let (state, good) = prepared();
     let folder = state.open().unwrap();
     fault::start(Some((write.unwrap(), Fault::Fail(Errno::ENOSPC))));
-    let found = folder.load(ADDRESS, time(right));
+    let found = folder.load(ADDRESS, time(right), true);
     fault::finish();
     let found = found.unwrap();
     assert_eq!(
@@ -498,8 +525,59 @@ fn a_first_start_with_a_clock_that_was_never_set_makes_a_certificate_of_the_buil
         assert_eq!(right.key(), first.key());
         assert!(!right.created);
     }
-    let far = Synthetic::new().open().unwrap().load(ADDRESS, u64::MAX);
+    let far = Synthetic::new()
+        .open()
+        .unwrap()
+        .load(ADDRESS, u64::MAX, true);
     assert_eq!(far.unwrap_err(), Error::Clock);
+}
+
+/// At a start nobody knows yet whether the clock is right. Paired devices look at the key, so
+/// any certificate will do until then, also one that seems to have ended.
+#[test]
+fn a_clock_that_is_not_believed_replaces_no_certificate() {
+    let state = Synthetic::new();
+    let first = state.start(NOW).unwrap();
+    let old = NOW - 2 * LIFETIME;
+    for now in [0, old, NOW, NOW + LIFETIME - DAY, NOW + 9 * LIFETIME] {
+        let kept = state.start_with(ADDRESS, now, false).unwrap();
+        assert_eq!(kept.leaf, first.leaf, "{now}");
+    }
+    // The same for those of all addresses.
+    let folder = state.open().unwrap();
+    let address = Wanted {
+        address: "192.168.1.20".parse().unwrap(),
+        is_stable: true,
+    };
+    let all = |now: i64, is_sure| {
+        let now = (u64::try_from(now).unwrap(), is_sure);
+        let wanted = std::slice::from_ref(&address);
+        let made = folder.certify_all(wanted, &Vec::new(), When::Start, now);
+        made.unwrap().0
+    };
+    let one = all(NOW, true);
+    assert_eq!(all(NOW + 9 * LIFETIME, false), one);
+    // Nor is one of an address that is away now thrown away.
+    let (made, _) = folder
+        .certify_all(
+            &[],
+            &Vec::new(),
+            When::Start,
+            (u64::try_from(NOW + 9 * LIFETIME).unwrap(), false),
+        )
+        .unwrap();
+    assert!(made.is_empty());
+    assert_eq!(all(NOW, true), one);
+    drop(folder);
+    // Another address needs another one all the same, and a believed clock renews.
+    let other = "192.168.1.20".parse().unwrap();
+    assert_ne!(
+        state.start_with(other, NOW, false).unwrap().leaf,
+        first.leaf
+    );
+    let state = Synthetic::new();
+    let first = state.start(NOW).unwrap();
+    assert_ne!(state.start(NOW + LIFETIME - DAY).unwrap().leaf, first.leaf);
 }
 
 #[test]
@@ -592,7 +670,7 @@ fn a_closed_state_directory_works_only_from_inside() {
 
     let folder = open(true).unwrap();
     assert_eq!(mode(), 0o400);
-    let made = folder.load(ADDRESS, NOW.try_into().unwrap()).unwrap();
+    let made = folder.load(ADDRESS, NOW.try_into().unwrap(), true).unwrap();
     assert!(made.created);
     for path in ["identity", "identity/key.der", "pairings"] {
         let refused = fs::metadata(state.path(path)).unwrap_err();
@@ -622,7 +700,7 @@ fn a_closed_state_directory_works_only_from_inside() {
     // As after a crash: it stays closed, and the next player gets in.
     assert_eq!(mode(), 0o400);
     let folder = open(true).unwrap();
-    let kept = folder.load(ADDRESS, NOW.try_into().unwrap()).unwrap();
+    let kept = folder.load(ADDRESS, NOW.try_into().unwrap(), true).unwrap();
     assert_eq!(kept.key(), made.key());
     // An error on the way also leaves it closed.
     drop(folder);
@@ -886,7 +964,7 @@ fn refuses_folders_and_files_of_another_user() {
     assert_eq!(folder.map(drop).unwrap_err(), Error::UnsafeDirectory);
     let mut folder = state.open().unwrap();
     folder.owner = other;
-    let identity = folder.load(ADDRESS, NOW.try_into().unwrap());
+    let identity = folder.load(ADDRESS, NOW.try_into().unwrap(), true);
     assert_eq!(identity.unwrap_err(), Error::UnsafeFile);
 }
 
@@ -1057,7 +1135,7 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
     let now = NOW + LIFETIME - DAY;
     let folder = state.open().unwrap();
     fault::start(None);
-    folder.load(ADDRESS, now.try_into().unwrap()).unwrap();
+    folder.load(ADDRESS, now.try_into().unwrap(), true).unwrap();
     let steps = fault::finish();
     let mut writes = steps.iter().enumerate();
     let is_write = |step: &(usize, &Step)| *step.1 == Step::WriteTemporary;
@@ -1068,7 +1146,7 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
     // The copy of the old one is only a help. Without it, there is a new one all the same.
     again();
     fault::start(Some((help, Fault::Fail(Errno::ENOSPC))));
-    let identity = folder.load(ADDRESS, now.try_into().unwrap());
+    let identity = folder.load(ADDRESS, now.try_into().unwrap(), true);
     fault::finish();
     let identity = identity.unwrap();
     assert_ne!(identity.leaf.to_vec(), old);
@@ -1077,7 +1155,7 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
 
     let full = Some((write, Fault::Fail(Errno::ENOSPC)));
     fault::start(full);
-    let identity = folder.load(ADDRESS, now.try_into().unwrap());
+    let identity = folder.load(ADDRESS, now.try_into().unwrap(), true);
     fault::finish();
     let identity = identity.unwrap();
     assert_eq!(identity.leaf.to_vec(), old);
@@ -1085,7 +1163,11 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
 
     // It cannot stand in for one with another address, and is not kept beside that.
     fault::start(Some((help, Fault::Fail(Errno::ENOSPC))));
-    let other = folder.load("192.168.1.20".parse().unwrap(), now.try_into().unwrap());
+    let other = folder.load(
+        "192.168.1.20".parse().unwrap(),
+        now.try_into().unwrap(),
+        true,
+    );
     fault::finish();
     assert_eq!(other.unwrap_err(), Error::NoSpace);
 }
@@ -1146,7 +1228,7 @@ fn a_new_certificate_keeps_the_pairing_store() {
     drop(probe);
     for _ in 0..2 {
         let folder = state.open().unwrap();
-        let identity = folder.load(ADDRESS, now.as_secs()).unwrap();
+        let identity = folder.load(ADDRESS, now.as_secs(), true).unwrap();
         let pairings = folder.pairings().unwrap();
         let service = LocalService::bind_with_pairings(
             address,
@@ -1567,7 +1649,7 @@ mod for_addresses {
     /// Checks also that each certificate names its own address, and no other.
     fn made(folder: &Folder, addresses: &[&str], shown: &Leaves, when: When, now: i64) -> Leaves {
         let wanted = wanted(addresses);
-        let now = u64::try_from(now).unwrap();
+        let now = (u64::try_from(now).unwrap(), now >= EARLIEST_CLOCK);
         let (made, failed) = folder.certify_all(&wanted, shown, when, now).unwrap();
         assert_eq!(failed, None);
         assert_eq!(made.len(), wanted.len());
@@ -1586,7 +1668,9 @@ mod for_addresses {
         let folder = state.open().unwrap();
         let start = EARLIEST_CLOCK + 1000 * DAY;
         let main: IpAddr = "192.168.1.20".parse().unwrap();
-        let first = folder.load(main, u64::try_from(start).unwrap()).unwrap();
+        let first = folder
+            .load(main, u64::try_from(start).unwrap(), true)
+            .unwrap();
         let none = Vec::new();
         let all = ["192.168.1.20", "fd00::20", "10.0.0.7"];
         let one = made(&folder, &all, &none, When::Start, start);
@@ -1625,7 +1709,9 @@ mod for_addresses {
         let folder = state.open().unwrap();
         let start = EARLIEST_CLOCK + 1000 * DAY;
         let main: IpAddr = "192.168.1.20".parse().unwrap();
-        folder.load(main, u64::try_from(start).unwrap()).unwrap();
+        folder
+            .load(main, u64::try_from(start).unwrap(), true)
+            .unwrap();
         let none = Vec::new();
         let all = ["fd00::20", "10.0.0.7"];
         let one = made(&folder, &all, &none, When::Start, start);
@@ -1653,7 +1739,9 @@ mod for_addresses {
         let folder = state.open().unwrap();
         let start = EARLIEST_CLOCK + 1000 * DAY;
         let main: IpAddr = "192.168.1.20".parse().unwrap();
-        folder.load(main, u64::try_from(start).unwrap()).unwrap();
+        folder
+            .load(main, u64::try_from(start).unwrap(), true)
+            .unwrap();
         let mut shown = Vec::new();
         for day in 0..130 {
             let address = format!("2001:db8:0:{day:x}::20");
@@ -1678,15 +1766,21 @@ mod for_addresses {
         let folder = state.open().unwrap();
         let start = EARLIEST_CLOCK + 1000 * DAY;
         let now = u64::try_from(start).unwrap();
-        folder.load("192.168.1.20".parse().unwrap(), now).unwrap();
+        folder
+            .load("192.168.1.20".parse().unwrap(), now, true)
+            .unwrap();
         let mut list = Networks::default();
         list.add("10.8.0.0/24", "", 7, false).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for at in 0..300 {
                     let address = format!("10.1.{}.{}", at / 250, at % 250 + 1);
-                    let _ =
-                        folder.certify_all(&wanted(&[&address]), &Vec::new(), When::Change, now);
+                    let _ = folder.certify_all(
+                        &wanted(&[&address]),
+                        &Vec::new(),
+                        When::Change,
+                        (now, true),
+                    );
                 }
             });
             for _ in 0..300 {

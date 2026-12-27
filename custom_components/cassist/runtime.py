@@ -152,6 +152,7 @@ class PlayerRuntime:
         self.access = Access.CONNECTING
         self.snapshot: Snapshot | None = None
         self.copy_failed_last = False  # after the player itself failed, if that did too
+        self.no_access: str | None = None  # why the last attempt got no access for now
         self.instance: str | None = None
         self._hass = hass
         self._entry = entry
@@ -440,6 +441,7 @@ class PlayerRuntime:
 
     def _failed(self, error: Exception, repair: bool) -> Attempt:
         """Decide between waiting and stopping for good."""
+        self.no_access = error.reason if isinstance(error, client.NoAccessNow) else None
         match error:
             case IdentityMismatch():
                 self._end(Access.NOT_CONFIRMED)
@@ -464,7 +466,7 @@ class PlayerRuntime:
                     _LOGGER.error("Unexpected %s while connecting to the player", type(error).__name__)
                 retry_after = getattr(error, "retry_after", None)
                 self._drop_link()
-                if repair and (retry_after is None or not self._watched):
+                if repair and self.no_access is None and (retry_after is None or not self._watched):
                     # The repair stays, and only a person may try again.
                     self._end(Access.NOT_CONFIRMED)
                     return "no_answer"
@@ -479,15 +481,14 @@ class PlayerRuntime:
         if self.access is not Access.LIVE:
             _LOGGER.info("Connected to %s", self._entry.title)
         self.access = Access.LIVE
+        self.no_access = None
         self._take(snapshot)
         self._set_timer("live", LIVE_SECONDS, self._lived)
         self._arm_quiet()
         if not self._watched:
             self._watched = True
             self._spawn(self._set_flags(watched=True), "save flag")
-        self._silent_since = None
-        self._set_issue(issues.NO_CONNECTION, False)
-        self._save_silence(None)
+        self._end_silence()
         self._drop_stale_reauth()
         self._notify()
 
@@ -513,7 +514,12 @@ class PlayerRuntime:
             if delay >= IDLE_SECONDS:
                 self._drop_link()
             self._set_timer("retry", delay, self._start_attempt)
-            self._check_silence()
+            if self.no_access is None:
+                self._check_silence()
+            else:
+                # The player answered, and said why. A repair with another reason would contradict that.
+                self._end_silence()
+                self._set_issue(issues.UPDATE_NEEDED, False)
         else:
             # The contract forbids another attempt; a reload makes one.
             self._drop_link()
@@ -820,6 +826,11 @@ class PlayerRuntime:
 
     # Repairs
 
+    def _end_silence(self) -> None:
+        self._silent_since = None
+        self._set_issue(issues.NO_CONNECTION, False)
+        self._save_silence(None)
+
     def _check_silence(self) -> None:
         """Say so if trying again has not helped for a day.
 
@@ -902,7 +913,7 @@ class PlayerRuntime:
 
     def _notify(self) -> None:
         """Tell the subscribers, but only if something is different."""
-        shown = (self.access, self.snapshot, self.unconfirmed, self.instance)
+        shown = (self.access, self.snapshot, self.unconfirmed, self.instance, self.no_access)
         if self._stopped or shown == self._shown:
             return
         self._shown = shown

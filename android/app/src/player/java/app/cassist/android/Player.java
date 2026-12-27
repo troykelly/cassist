@@ -76,10 +76,17 @@ final class Player {
         final Refusal refusal;
         /** What the engine asked for, or 0. */
         final long retryAfterMs;
-        NotConnected(Refusal refusal, long retryAfterMs) {
+        /** The person hears of it, and the app looks on: it may be at another address. */
+        final boolean goesOn;
+        /** The engine answered and knows this phone, but it has no access for now. Its word for the reason, or null. */
+        final String noAccess;
+        NotConnected(Refusal refusal, long retryAfterMs) { this(refusal, retryAfterMs, false, null); }
+        NotConnected(Refusal refusal, long retryAfterMs, boolean goesOn, String noAccess) {
             super("Not connected: " + refusal);
             this.refusal = refusal;
             this.retryAfterMs = retryAfterMs;
+            this.goesOn = goesOn;
+            this.noAccess = noAccess;
         }
     }
 

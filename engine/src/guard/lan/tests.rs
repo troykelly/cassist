@@ -230,14 +230,27 @@ fn grant(answer: &Value) -> String {
     decoded(answer)["grant"].as_str().unwrap().to_owned()
 }
 
+/// Takes any date of the certificate, as a device that has the key does.
+#[derive(Debug)]
+struct AtItsBeginning(rustls::pki_types::UnixTime);
+
+impl rustls::time_provider::TimeProvider for AtItsBeginning {
+    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+        Some(self.0)
+    }
+}
+
 /// A connection of a device that trusts this player's key.
 fn connect(home: &Home) -> StreamOwned<ClientConnection, TcpStream> {
     let leaf = fs::read(home.path("identity/certificate.der")).unwrap();
+    let (_, shown) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+    let begins = shown.validity().not_before.timestamp().try_into().unwrap();
+    let begins = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(begins));
     let mut roots = RootCertStore::empty();
-    roots.add(leaf.into()).unwrap();
+    roots.add(leaf.clone().into()).unwrap();
     #[allow(deprecated, reason = "match the service's classical provider")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let config = ClientConfig::builder_with_details(provider, Arc::new(AtItsBeginning(begins)))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -384,7 +397,6 @@ fn a_code_pairs_one_device_that_stays_paired_after_a_restart() {
             assert_eq!(pair["address"], home.origin());
             assert_eq!(pair["expiresInSeconds"], 300);
             assert_eq!(pair["newKey"], true);
-            assert_eq!(pair["clockWarning"], false);
             // The address, the key and the grant. Above all, no nonce.
             let envelope = decoded(&answer);
             let mut fields: Vec<_> = envelope.as_object().unwrap().keys().collect();
@@ -1591,7 +1603,7 @@ fn names_every_health_problem_once() {
         saving_for: None,
         restart_needed: false,
         waiting: 0,
-        clock_behind: false,
+        was_off_since: None,
         failed_pairing: None,
     };
     let none: [&str; 0] = [];
@@ -1606,7 +1618,6 @@ fn names_every_health_problem_once() {
         unsaved_removal: true,
         saving_for: Some(SLOW_SAVE),
         restart_needed: true,
-        clock_behind: true,
         failed_pairing: Some(RedeemError::Pairing(PairingError::Unavailable)),
         ..HEALTHY
     };
@@ -1614,7 +1625,6 @@ fn names_every_health_problem_once() {
         "restart_needed",
         "unsaved_removal",
         "storage_slow",
-        "clock_behind",
         "pairing_no_place",
         "pairing_failed",
     ];
@@ -1627,15 +1637,15 @@ fn names_every_health_problem_once() {
     assert_eq!(health_names(&place, 31, false), none);
 }
 
-/// The clock is right only some time after the player has started. Until then, devices
-/// that are paired can use it, and nobody new is.
+/// The clock is right only some time after the player has started. Until then everything
+/// works, also a new pairing, and only the dates in the certificate are not right yet.
 #[test]
-fn runs_before_the_clock_is_right_and_gives_no_code_until_then() {
+fn pairs_before_the_clock_is_right_and_renews_the_certificate_after_that() {
     static RIGHT: AtomicBool = AtomicBool::new(false);
     let home = Arc::new(Home::new());
     let now = || match RIGHT.load(Ordering::Relaxed) {
         true => (SYSTEM.now)(),
-        false => Some(EARLIEST_CLOCK - 1),
+        false => Some(crate::BUILT - 1),
     };
     let system = System { now, ..FREE };
     block_on(async {
@@ -1647,11 +1657,8 @@ fn runs_before_the_clock_is_right_and_gives_no_code_until_then() {
             until_running(&lan).await;
             let running = service(&lan);
             let first = running.certificate_validity();
-            assert_eq!(first.0, i64::try_from(EARLIEST_CLOCK).unwrap());
-            assert_eq!(
-                seen(&lan.pair(Permission::Control)),
-                json!({"error": "clock_not_set"})
-            );
+            assert_eq!(first.0, i64::try_from(crate::BUILT).unwrap());
+            let token = paired_device(&home, &lan, Permission::Control).await;
             let key = fs::read(home.path("identity/key.der")).unwrap();
             sleep(Duration::from_millis(300)).await;
             assert_eq!(running.certificate_validity(), first);
@@ -1664,7 +1671,7 @@ fn runs_before_the_clock_is_right_and_gives_no_code_until_then() {
             .await;
             assert!(Arc::ptr_eq(&running, &service(&lan)));
             assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
-            assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
+            assert_eq!(asked(&home, &token).await, 200);
         })
         .await;
     });
@@ -1738,7 +1745,7 @@ fn a_full_disk_is_named_only_while_the_last_save_says_so() {
         saving_for: None,
         restart_needed: false,
         waiting: 0,
-        clock_behind: false,
+        was_off_since: None,
         failed_pairing: Some(RedeemError::NotSaved(full)),
     };
     assert_eq!(health_names(&health, 1, false), ["storage_full"]);
@@ -1866,62 +1873,54 @@ fn another_key_gets_none_of_the_pairings() {
     assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
 }
 
-const DAYS: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// A device could not use the code either, by the same check.
+/// An earlier version left its list here. The player starts, but not network control, and the list
+/// stays as it is. The installer's `begin-anew` sets it aside under such a name.
 #[test]
-fn gives_no_code_while_the_clock_is_behind_the_pairings() {
-    let home = Home::new();
+fn the_pairings_of_an_earlier_version_stay_untouched_until_the_owner_begins_anew() {
+    use std::os::unix::fs::MetadataExt;
+    let home = Arc::new(Home::new());
+    let old = "{\"version\":3,\"checksum\":\"\",\"body\":{}}\n";
     block_on(async {
         let lan = home.lan(home.passed(), QUICK);
         with_running(&lan, async {
             until_running(&lan).await;
-            service(&lan).pretend_clock_was_ahead(DAYS * 82);
-            assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
-            service(&lan).pretend_clock_was_ahead(DAYS * 84);
-            let refused = json!({"error": "clock_behind"});
-            assert_eq!(seen(&lan.pair(Permission::Control)), refused);
-            assert_eq!(seen(&lan.pair(Permission::Read)), refused);
-            assert_eq!(health(&lan), json!(["clock_behind"]));
+            paired_device(&home, &lan, Permission::Control).await;
         })
         .await;
     });
-}
-
-/// As at a start before the time has come over the network. Here the stored
-/// time changes instead of the clock, which a test cannot set.
-#[test]
-fn keeps_the_pairings_until_the_clock_fits_them() {
-    let home = Arc::new(Home::new());
+    let key = fs::read(home.path("identity/key.der")).unwrap();
     let file = home.path("pairings/controllers.json");
-    let (token, plausible) = block_on(async {
+    fs::write(&file, old).unwrap();
+    let state = || {
+        let found = fs::metadata(&file).unwrap();
+        let time = (found.mtime(), found.mtime_nsec());
+        (found.ino(), found.mode(), time, home.stored())
+    };
+    let inside = || fs::read_dir(home.path("pairings")).unwrap().count();
+    let before = (state(), inside());
+    for _ in 0..2 {
+        block_on(async {
+            let lan = home.lan(home.passed(), QUICK);
+            with_running(&lan, until_failed(&lan, "pairing_store_old_version")).await;
+        });
+        assert_eq!((state(), inside()), before);
+    }
+
+    let aside = home.path("pairings-old-20261226-1");
+    fs::rename(home.path("pairings"), &aside).unwrap();
+    block_on(async {
         let lan = home.lan(home.passed(), QUICK);
         with_running(&lan, async {
             until_running(&lan).await;
             let token = paired_device(&home, &lan, Permission::Control).await;
-            let plausible = fs::read(&file).unwrap();
-            service(&lan).pretend_clock_was_ahead(DAYS * 800);
-            // Saves the time, too.
-            let _ = lan.unpair("1").await;
-            (token, plausible)
-        })
-        .await
-    });
-    block_on(async {
-        let lan = home.lan(home.passed(), QUICK);
-        with_running(&lan, async {
-            until_failed(&lan, STORED_CLOCK_AHEAD).await;
-            let next = home.path("next");
-            fs::write(&next, &plausible).unwrap();
-            fs::set_permissions(&next, Permissions::from_mode(0o600)).unwrap();
-            fs::rename(&next, &file).unwrap();
-            until_running(&lan).await;
             assert_eq!(asked(&home, &token).await, 200);
             assert_eq!(numbers(&lan), [1]);
         })
         .await;
     });
-    assert!(may_pass(CLOCK_AHEAD));
+    assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+    let kept = fs::read_to_string(aside.join("controllers.json")).unwrap();
+    assert_eq!(kept, old);
 }
 
 /// Nothing starts again, no connection ends, and the pin stays.
@@ -2006,78 +2005,76 @@ fn renews_its_certificate_while_devices_are_connected() {
     assert_eq!(home.said.lines(), ["identity_key_created"]);
 }
 
-/// Home Assistant stops for good if a certificate begins in its future.
+/// The clock of the computer is 900 days ahead, so by it every certificate from before has
+/// ended. A paired device goes on, and a new one is paired. Once the clock is believed, there
+/// is a certificate for that time, and after the correction one for the right time. All that
+/// without a new start, and for the same key.
 #[test]
-fn a_clock_that_is_years_ahead_for_a_moment_costs_no_certificate() {
+fn a_far_clock_locks_nobody_out_and_stops_no_pairing() {
     const DAY: u64 = 24 * 60 * 60;
     static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let system = System {
         now: || (SYSTEM.now)().map(|now| now + AHEAD.load(Ordering::SeqCst)),
         ..FREE
     };
+    let timing = |settled| Timing { settled, ..QUICK };
     let home = Arc::new(Home::new());
-    block_on(async {
+    let path = home.path("identity/certificate.der");
+    let start = |settled| {
         let (folder, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
-        let timing = Timing {
-            settled: LONG,
-            steady: LONG,
-            ..QUICK
-        };
-        let lan = Lan::with(home.passed(), folder, home.owner, timing, system, log);
-        let lan = Arc::new(lan);
+        let settled = timing(settled);
+        let lan = Lan::with(home.passed(), folder, home.owner, settled, system, log);
+        Arc::new(lan)
+    };
+    block_on(async {
+        let first = start(LONG * 100);
+        let old = with_running(&first, async {
+            until_running(&first).await;
+            let token = paired_device(&home, &first, Permission::Control).await;
+            let before = fs::read(&path).unwrap();
+            // While it runs, and nobody can say yet whether that is the right time.
+            AHEAD.store(900 * DAY, Ordering::SeqCst);
+            sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(asked(&home, &token).await, 200);
+            let second = paired_device(&home, &first, Permission::Control).await;
+            assert_eq!(asked(&home, &second).await, 200);
+            assert!(fs::read(&path).unwrap() == before);
+            token
+        })
+        .await;
+        // The same at a start, which believes it later.
+        let before = fs::read(&path).unwrap();
+        let lan = start(Duration::from_secs(2));
         with_running(&lan, async {
             until_running(&lan).await;
-            let path = home.path("identity/certificate.der");
-            let before = fs::read(&path).unwrap();
-            // The service notices that its certificate seems to have ended.
-            AHEAD.store(900 * DAY, Ordering::SeqCst);
-            service(&lan).pretend_certificate_unfit();
-            until("a refused start", || {
-                home.said
-                    .lines()
-                    .iter()
-                    .filter(|line| *line == CLOCK_WRONG)
-                    .count()
-                    >= 1
-            })
-            .await;
-            sleep(Duration::from_millis(300)).await;
-            assert_ne!(state(&lan), "running");
-            assert!(fs::read(&path).unwrap() == before);
+            let running = service(&lan);
+            assert!(running.shows_certificate(&before.clone().into()));
+            assert_eq!(asked(&home, &old).await, 200);
+            let third = paired_device(&home, &lan, Permission::Control).await;
+            let begins = || running.certificate_validity().0;
+            let now = i64::try_from((SYSTEM.now)().unwrap()).unwrap();
+            until("a certificate for that time", || begins() > now).await;
+            assert_eq!(asked(&home, &third).await, 200);
             AHEAD.store(0, Ordering::SeqCst);
-            until_running(&lan).await;
-            assert!(fs::read(&path).unwrap() == before);
+            assert_eq!(asked(&home, &old).await, 200);
+            until("a certificate for the right time", || begins() < now).await;
+            for token in [&old, &third] {
+                assert_eq!(asked(&home, token).await, 200);
+            }
+            assert_eq!(numbers(&lan), [3, 2, 1]);
+            assert!(Arc::ptr_eq(&running, &service(&lan)));
         })
         .await;
     });
+    assert_eq!(home.said.lines(), ["identity_key_created"]);
 }
 
-#[test]
-fn the_clock_is_steady_as_long_as_it_does_not_jump() {
-    let hours = |hours: u64| Duration::from_secs(hours * 3600);
-    let mut clock = Clock::default();
-    let start = EARLIEST_CLOCK + 1000;
-    // Never set yet, and then set: that is no jump.
-    assert_eq!(clock.look(5, hours(0)), hours(0));
-    assert_eq!(clock.look(start, hours(1)), hours(0));
-    assert!(!clock.has_jumped);
-    // The time that the computer slept is in both.
-    assert_eq!(clock.look(start + 9 * 3600, hours(10)), hours(9));
-    // Small corrections do not count.
-    assert_eq!(clock.look(start + 9 * 3600 + 1800, hours(10)), hours(9));
-    for jump in [90 * 24 * 3600, 0] {
-        let now = start + jump + 20 * 3600;
-        assert_eq!(clock.look(now, hours(21)), hours(0));
-        assert_eq!(clock.look(now + 7200, hours(23)), hours(2));
-        assert!(clock.has_jumped);
-    }
-}
-
-/// The clock was 30 days ahead when the certificate was made, and devices refuse it.
+/// The clock was 30 days ahead when the certificate was made, and browsers warn of it.
 /// The normal look comes far too late for this.
 #[test]
 fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
     const AHEAD: u64 = 30 * 24 * 60 * 60;
+    const SETTLES: Duration = Duration::from_secs(5);
     static WRONG: AtomicBool = AtomicBool::new(true);
     let now = || {
         let ahead = if WRONG.load(Ordering::SeqCst) {
@@ -2090,7 +2087,7 @@ fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
     let timing = || Timing {
         look_at_certificate: LONG * 100,
         steady: LONG * 100,
-        settled: Duration::from_secs(3),
+        settled: SETTLES,
         ..QUICK
     };
     for restarts in [false, true] {
@@ -2110,10 +2107,13 @@ fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
             let mut lan = start();
             let check = |lan: Arc<Lan>| async move {
                 assert!(!has_begun(&lan));
-                let refused = json!({"error": "certificate_renewing"});
-                assert_eq!(seen(&lan.pair(Permission::Control)), refused);
+                // A device looks at the key, so nobody has to wait.
+                assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
                 let running = service(&lan);
+                let begin = Instant::now();
                 until("a certificate for now", || has_begun(&lan)).await;
+                // The clock is watched once, and not once more after it is believed.
+                assert!(begin.elapsed() < SETTLES * 2);
                 assert!(Arc::ptr_eq(&running, &service(&lan)));
                 assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
             };
@@ -2138,18 +2138,15 @@ fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
     }
 }
 
-/// The clock was years behind, and jumps forward to the right time. There is no wait,
-/// although a jump otherwise means one.
+/// The clock was years behind when the present certificate was made. The one before it fits,
+/// so browsers need not be asked again once the clock is believed.
 #[test]
-fn the_certificate_before_a_wrong_clock_is_used_at_once() {
+fn the_certificate_before_a_wrong_clock_comes_back() {
     const DAY: i64 = 24 * 60 * 60;
-    let timing = || Timing {
-        settled: LONG * 100,
-        ..QUICK
-    };
+    let timing = |settled| Timing { settled, ..QUICK };
     let home = Arc::new(Home::new());
     block_on(async {
-        let first = home.lan(home.passed(), timing());
+        let first = home.lan(home.passed(), QUICK);
         with_running(&first, until_running(&first)).await;
         let path = home.path("identity/certificate.der");
         let good = fs::read(&path).unwrap();
@@ -2162,30 +2159,24 @@ fn the_certificate_before_a_wrong_clock_is_used_at_once() {
             at.unwrap().to_datetime()
         };
         let mut params = rcgen::CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
-        params.not_before = time(-900);
+        params.not_before = time(-300);
         params.not_after = time(-100);
         let ended = params.self_signed(&pair).unwrap().der().to_vec();
         let old = home.path("identity/certificate.old");
-        for has_earlier in [false, true] {
-            fs::write(&path, &ended).unwrap();
-            if has_earlier {
-                fs::write(&old, &good).unwrap();
-                fs::set_permissions(&old, Permissions::from_mode(0o600)).unwrap();
-            }
-            let lan = home.lan(home.passed(), timing());
-            lock(&lan.clock).has_jumped = true;
-            with_running(&lan, async {
-                if has_earlier {
-                    until_running(&lan).await;
-                    assert!(service(&lan).shows_certificate(&good.clone().into()));
-                } else {
-                    until_failed(&lan, CLOCK_WRONG).await;
-                    sleep(QUICK.longest_pause * 2).await;
-                    assert_ne!(state(&lan), "running");
-                }
-            })
-            .await;
-        }
+        fs::write(&path, &ended).unwrap();
+        fs::write(&old, &good).unwrap();
+        fs::set_permissions(&old, Permissions::from_mode(0o600)).unwrap();
+        let lan = home.lan(home.passed(), timing(Duration::from_secs(2)));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let running = service(&lan);
+            let shows = |leaf: &Vec<u8>| running.shows_certificate(&leaf.clone().into());
+            assert!(shows(&ended), "nobody knows yet whether the clock is right");
+            until("the one from before", || shows(&good)).await;
+            assert!(Arc::ptr_eq(&running, &service(&lan)));
+        })
+        .await;
+        assert_eq!(fs::read(&path).unwrap(), good);
     });
 }
 
@@ -2206,32 +2197,6 @@ fn a_code_never_names_the_owners_own_name() {
         })
         .await;
     });
-}
-
-/// As when the clock was days ahead at the start, and was corrected later.
-#[test]
-fn starts_again_when_its_certificate_is_no_longer_valid() {
-    let home = Arc::new(Home::new());
-    block_on(async {
-        let lan = home.lan(home.passed(), QUICK);
-        with_running(&lan, async {
-            until_running(&lan).await;
-            let token = paired_device(&home, &lan, Permission::Control).await;
-            let key = fs::read(home.path("identity/key.der")).unwrap();
-            // Told at once, and not only when the service notices.
-            service(&lan).pretend_certificate_unfit();
-            assert_eq!(reason(&lan).as_deref(), Some(CLOCK_WRONG));
-            let failed = json!({"error": "lan_failed", "reason": CLOCK_WRONG});
-            assert_eq!(seen(&lan.pair(Permission::Control)), failed);
-            // Nobody connects, and it starts again all the same.
-            until_running(&lan).await;
-            assert_eq!(asked(&home, &token).await, 200);
-            assert_eq!(numbers(&lan), [1]);
-            assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
-        })
-        .await;
-    });
-    assert_eq!(home.said.lines(), ["identity_key_created", CLOCK_WRONG]);
 }
 
 /// A mistyped address, or one that the computer has only later. Devices still

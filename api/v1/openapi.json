@@ -33,7 +33,7 @@
           "413": {"$ref": "#/components/responses/Problem413"},
           "415": {"$ref": "#/components/responses/Problem415"},
           "429": {"$ref": "#/components/responses/Problem429"},
-          "503": {"$ref": "#/components/responses/Problem503"}
+          "503": {"$ref": "#/components/responses/PairingProblem503"}
         }
       }
     },
@@ -940,6 +940,14 @@
         },
         "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem503"}}}
       },
+      "PairingProblem503": {
+        "description": "Pairing is temporarily unavailable.",
+        "headers": {
+          "Cache-Control": {"$ref": "#/components/headers/CacheControl"},
+          "Retry-After": {"$ref": "#/components/headers/RetryAfter"}
+        },
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/PairingProblem503"}}}
+      },
       "InvalidGrant": {
         "description": "Pairing grant is invalid, expired or used.",
         "headers": {"Cache-Control": {"$ref": "#/components/headers/CacheControl"}},
@@ -1468,10 +1476,14 @@
         "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
-          "type": {"type": "string", "enum": ["/problems/unavailable", "/problems/write_in_flight"]},
-          "title": {"type": "string", "enum": ["Unavailable", "Write in flight"]},
-          "status": {"type": "integer", "enum": [503]}
+          "type": {"type": "string", "enum": ["/problems/unavailable", "/problems/write_in_flight", "/problems/no_access_now"]},
+          "title": {"type": "string", "enum": ["Unavailable", "Write in flight", "No access now"]},
+          "status": {"type": "integer", "enum": [503]},
+          "noAccess": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])", "maxLength": 64}
         },
+        "if": {"properties": {"type": {"const": "/problems/no_access_now"}}, "required": ["type"]},
+        "then": {"required": ["noAccess"], "properties": {"title": {"const": "No access now"}}},
+        "else": {"not": {"anyOf": [{"required": ["noAccess"]}, {"properties": {"title": {"const": "No access now"}}}]}},
         "not": {
           "anyOf": [
             {
@@ -1484,6 +1496,16 @@
               }
             }
           ]
+        }
+      },
+      "PairingProblem503": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "title", "status"],
+        "properties": {
+          "type": {"type": "string", "enum": ["/problems/unavailable"]},
+          "title": {"type": "string", "enum": ["Unavailable"]},
+          "status": {"type": "integer", "enum": [503]}
         }
       },
       "InvalidGrantProblem": {
@@ -1734,10 +1756,14 @@
         "additionalProperties": false,
         "required": ["type", "title", "status"],
         "properties": {
-          "type": {"type": "string", "enum": ["/problems/unavailable"]},
-          "title": {"type": "string", "enum": ["Unavailable"]},
-          "status": {"type": "integer", "enum": [503]}
-        }
+          "type": {"type": "string", "enum": ["/problems/unavailable", "/problems/no_access_now"]},
+          "title": {"type": "string", "enum": ["Unavailable", "No access now"]},
+          "status": {"type": "integer", "enum": [503]},
+          "noAccess": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])", "maxLength": 64}
+        },
+        "if": {"properties": {"type": {"const": "/problems/no_access_now"}}, "required": ["type"]},
+        "then": {"required": ["noAccess"], "properties": {"title": {"const": "No access now"}}},
+        "else": {"not": {"anyOf": [{"required": ["noAccess"]}, {"properties": {"title": {"const": "No access now"}}}]}}
       },
       "ResolveConflictProblem": {
         "type": "object",

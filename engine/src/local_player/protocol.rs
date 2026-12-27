@@ -5,7 +5,7 @@ use super::{
     audio::{Percent, Repeat},
     library::Listing,
 };
-use crate::lan::{Claim, Permission};
+use crate::lan::{Claim, NoAccess, Permission};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File, OpenOptions, Permissions},
@@ -78,14 +78,6 @@ pub(crate) enum Request {
     Unpair {
         pairing: String,
     },
-    /// `file` is an empty file beside the socket: see `backup::spool`.
-    Backup {
-        file: String,
-    },
-    /// The backup with this time is safely on a disk.
-    BackedUp {
-        time: u64,
-    },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -122,7 +114,6 @@ pub(crate) enum LanAnswer {
         expires_in_seconds: u64,
         /// The player made a new key, so every device must be paired again.
         new_key: bool,
-        clock_warning: bool,
     },
     #[serde(rename = "pairbrowser")]
     PairBrowser {
@@ -142,6 +133,12 @@ pub(crate) enum LanAnswer {
         pairings: Vec<PairingEntry>,
         /// Fixed names of what the owner should know. Empty if all is well.
         health: Vec<String>,
+        /// Without access, but not off the disk for sure: a restart could bring them back.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<RemovedEntry>,
+        /// In Unix seconds, if the player was off for long by the clock.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was_off_since: Option<u64>,
     },
     Unpair {
         /// Absent if the player does not know it.
@@ -151,8 +148,6 @@ pub(crate) enum LanAnswer {
         found: bool,
         saved: RemovalSave,
     },
-    /// Everything is in the file.
-    Backup {},
 }
 
 /// Times are in Unix seconds, by the clock of the player.
@@ -167,10 +162,25 @@ pub(crate) struct PairingEntry {
     pub(crate) claims: Option<Claim>,
     /// Whether it was ever used since it was paired.
     pub(crate) used: bool,
+    /// 0 if the clock was not set then.
     pub(crate) paired_at: u64,
-    pub(crate) expires_at: u64,
+    /// Only if a clock was believed at that moment.
+    pub(crate) last_used: Option<u64>,
+    /// How many whole days without a use until it ends.
+    pub(crate) ends_after_days: u64,
     /// Paired with the code that was issued last.
     pub(crate) latest_code: bool,
+    /// Why it has no access now, although nobody has removed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) no_access: Option<NoAccess>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RemovedEntry {
+    pub(crate) number: u32,
+    /// As in `PairingEntry`.
+    pub(crate) name: String,
 }
 
 /// Whether a removal will survive a restart.
@@ -279,7 +289,8 @@ pub(crate) struct StatusReport {
     /// Present, and `unavailable`, if the folder after `--source-cache` cannot be used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source_cache: Option<String>,
-    /// Only if the service for books is not asked, and why: `source_user_refused`.
+    /// Only if the service for books is not asked, `source_user_refused`, or if its last answer
+    /// was one for a newer player, `source_other_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<String>,
     /// Present only if the player was started with network control, because an
@@ -311,9 +322,9 @@ pub(crate) struct LanReport {
     /// `running`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fingerprint: Option<String>,
-    /// Absent if the player could not look in time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) last_backup: Option<LastBackup>,
+    /// A removed device has no access, but a restart could bring it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unsaved_removal: bool,
     /// The names of network cards of which nobody can tell whether all behind them are at home.
     /// No other device gets in over them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -325,15 +336,6 @@ pub(crate) struct LanReport {
     /// `mobile` and `public_address`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) saw: Vec<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct LastBackup {
-    /// In Unix seconds. Null if the player knows of none.
-    pub(crate) time: Option<u64>,
-    /// A device was paired or removed since, or a pairing has ended.
-    pub(crate) pairings_changed: bool,
 }
 
 /// Keeps null apart from an absent field.

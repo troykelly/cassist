@@ -26,7 +26,11 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Own architecture, interaction and visual design, implementation, tests, docs,
   independent review, PR, CI repairs, merge and verification within the request.
   A merge is not a deployment. Only authorised GitHub release publication
-  triggers deployment. Never publish without explicit authority.
+  triggers deployment. Never publish without explicit authority. One exception: the
+  owner approved the portal's staging site and its deployment on 26 December 2026. The
+  lead agent set its limits: no GitHub Release needed, only the staging Worker, on only
+  `staging.cassist.app`, by its workflow from the head of `main` after Scaffold passed
+  there, with test data and Stripe test mode only, and with rollback. See the release policy.
 - Follow the [release policy](docs/releases.md) for every deployable or
   publishable asset. Ship one unified CalVer through fully automated, atomic,
   idempotent releases. Add each target's automation, verification and recovery

@@ -1,5 +1,6 @@
 package app.cassist.android;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
@@ -11,8 +12,6 @@ final class PairingFlow {
         PAIRED,
         /** Paired, in place of an earlier pairing with this player. That one may still be in the player's list. */
         PAIRED_AGAIN,
-        /** Nothing was sent. The input has to be corrected. */
-        INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH,
         /** Nothing was sent. Another player is paired: remove that one first. */
         OTHER_PLAYER,
         /** Nothing was sent, and the same code can be used again. */
@@ -21,6 +20,8 @@ final class PairingFlow {
         SENT_BEFORE,
         /** The player refused the code. There is no new pairing. */
         CODE_REFUSED,
+        /** The engine is too old for this app. The code was not used. */
+        UPDATE_NEEDED,
         /** The code may have been used. A pairing that nobody knows of may be on the player. */
         UNCERTAIN,
         /** Nothing was sent, because the phone could not save. */
@@ -68,17 +69,10 @@ final class PairingFlow {
 
     boolean running() { return run != null; }
 
-    CompletableFuture<Outcome> pair(String address, String code) {
+    /** @param phone what other people may call this phone, or an empty text */
+    CompletableFuture<Outcome> pair(PairingCode read, String phone) {
         if (run != null) throw new IllegalStateException("Already pairing");
-        PairingCode read;
-        try { read = PairingCode.read(address, code); }
-        catch (PairingCode.Invalid invalid) {
-            return CompletableFuture.completedFuture(switch (invalid.problem) {
-                case ADDRESS -> Outcome.INVALID_ADDRESS;
-                case CODE -> Outcome.INVALID_CODE;
-                case MISMATCH -> Outcome.ADDRESS_MISMATCH;
-            });
-        }
+        String introduction = introduction(phone);
         var next = new Run();
         run = next;
         Consumer<DirectLocalSession.Binding> listener = binding -> {
@@ -87,7 +81,7 @@ final class PairingFlow {
             try {
                 worker.execute(() -> {
                     Outcome outcome;
-                    try { outcome = redeem(next, read, binding); }
+                    try { outcome = redeem(next, read, introduction, binding); }
                     catch (RuntimeException unexpected) { outcome = Outcome.CANNOT_REACH; } // Before the mark, so nothing was sent.
                     var result = outcome;
                     lane.execute(() -> end(next, result));
@@ -120,7 +114,14 @@ final class PairingFlow {
         finally { ended.result.complete(outcome); }
     }
 
-    private Outcome redeem(Run run, PairingCode code, DirectLocalSession.Binding binding) {
+    /** At most 128 bytes, cut at a whole character. */
+    private static String introduction(String phone) {
+        String name = phone.strip();
+        while (name.getBytes(StandardCharsets.UTF_8).length > 128) name = name.substring(0, name.offsetByCodePoints(name.length(), -1));
+        return (name.isEmpty() ? "" : ",\"name\":" + RouterWire.json(name)) + ",\"claims\":\"app\"";
+    }
+
+    private Outcome redeem(Run run, PairingCode code, String introduction, DirectLocalSession.Binding binding) {
         var stored = file.load();
         if (stored.state() == PairingFile.State.UNAVAILABLE) return Outcome.STORE_UNAVAILABLE;
         if (stored.state() == PairingFile.State.UNREADABLE) return Outcome.UNREADABLE;
@@ -143,7 +144,7 @@ final class PairingFlow {
             };
         }
         try {
-            var outcome = exchange(run, code, client, leftover);
+            var outcome = exchange(run, code, introduction, client, leftover);
             return outcome == Outcome.PAIRED && stored.pairing() != null ? Outcome.PAIRED_AGAIN : outcome;
         }
         catch (RuntimeException unexpected) {
@@ -151,14 +152,15 @@ final class PairingFlow {
         }
     }
 
-    private Outcome exchange(Run run, PairingCode code, PairingClient client, boolean leftover) {
+    private Outcome exchange(Run run, PairingCode code, String introduction, PairingClient client, boolean leftover) {
         PairingClient.Credential credential;
         try {
             if (!run.use(client)) return unsent(code, leftover, Outcome.CANCELLED);
-            credential = client.redeemTrustedEnvelope(code.envelope);
+            credential = client.redeemTrustedEnvelope(code.envelope, introduction);
         } catch (PairingClient.Failure failure) {
             if (!client.sent())
                 return unsent(code, leftover, run.isCancelled() ? Outcome.CANCELLED : client.unproven() ? Outcome.NOT_CONFIRMED : Outcome.CANNOT_REACH);
+            if (client.tooOld()) return unsent(code, leftover, Outcome.UPDATE_NEEDED);
             if (failure.outcome != PairingClient.Failure.Outcome.DENIED) return Outcome.UNCERTAIN;
             // The player has no new pairing. If this is not saved, the app only asks once too often.
             if (!leftover) try { file.endAttempt(); } catch (PairingFile.Failed ignored) { return Outcome.CODE_REFUSED; }

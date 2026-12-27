@@ -29,8 +29,7 @@ FILES = {
     "var/lib/cassist/state": ["may-make-key", "router.json", "router.tmp"],
     "var/lib/cassist/state/engine/identity": [
         "key.der", "certificate.der", "certificate.old", "addresses.der", "networks.json", "web.json", "web.tmp",
-        "backup.time", "backup.tmp", "volume",
-        "volume.tmp", "new.tmp"],
+        "sendspin.json", "sendspin.tmp", "backup.time", "backup.tmp", "volume", "volume.tmp", "new.tmp"],
     "var/lib/cassist/state/engine/pairings": [
         "controllers.json", "controllers.json.tmp", "restore.mark", "restore.new"],
     "var/cache/cassist/books": ["new.part", "0a" * 32],
@@ -331,13 +330,13 @@ class FileTests(unittest.TestCase):
         known = {name for names in FILES.values() for name in names}
         found = set()
         for path in ("guard/identity.rs", "guard/identity/restore.rs", "guard/confirm.rs", "acme/store.rs",
-                     "local_player/audio/frames/cache.rs", "local_player/protocol.rs",
+                     "sendspin/store.rs", "local_player/audio/frames/cache.rs", "local_player/protocol.rs",
                      "local_player/volume.rs", "local_player/backup/spool.rs"):
             if not (engine / path).exists():  # Before the move to "guard".
                 path = path.replace("guard/", "local_player/")
             found |= {name for name in re.findall(r'(?m)^(?:pub\([a-z:]+\) )?const \w+: &str = "([a-z][a-z.-]*)";',
                                                   (engine / path).read_text())}
-        self.assertGreaterEqual(len(found), 18)
+        self.assertGreaterEqual(len(found), 20)
         self.assertEqual({name for name in found if not any(one.startswith(name) for one in known)}, set())
 
     def test_every_path_is_the_same_everywhere(self):
@@ -511,10 +510,15 @@ class FileTests(unittest.TestCase):
         self.assertFalse(words["root"] & words["_cassist"])
         # Else a program of the service's account would stand where root stands, perhaps beside the key.
         self.assertLess(text.index("\n    cd /\n"), text.index("setpriv --reuid=_cassist"))
-        for word, said in (("serve", "Use the web page"), ("backup", "no backup yet"), ("restore", "no backup yet")):
-            done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", word], capture_output=True, text=True)
-            self.assertEqual((done.returncode, done.stdout), (2, ""), word)
-            self.assertIn(said, done.stderr, word)
+        done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", "serve"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertIn("Use the web page", done.stderr)
+        for words in (["backup"], ["restore"], ["backup", "/tmp/x"], ["restore", "--with-pairings", "/tmp/x"]):
+            done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", *words], capture_output=True, text=True)
+            # The same words as those of the engine.
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (
+                2, "", "Cassist has no backup yet. If the disk dies, set Cassist up anew.\n"
+                "A backup file that you already have stays where it is. Nothing was changed.\n"), words)
         for path in (SOURCE / "root").rglob("*"):  # Nothing tells an owner to do what the first release cannot.
             if path.is_file():
                 self.assertNotRegex(path.read_text(), r"(?i)(restore|bring back|make) (a|your|the) backup", path.name)

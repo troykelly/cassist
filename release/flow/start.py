@@ -28,7 +28,7 @@ PACKAGES = {"release", "release.authority", "release.inventory", "release.flow"}
 # .github/CODEOWNERS must name exactly them. Both are compared at every start.
 OWNER = "@troykelly"
 # What release-build.yml runs or reads from release/. A path with "/" at its end is a whole folder.
-BUILD = {"release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
+BUILD = {"release/checkout.py", "release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
          "release/ha_integration.py", "release/rights/__init__.py", "release/rights/engine.py",
          "release/rights/selections.json", "release/rights/upstream/"}
 OWNED = BUILD | {path for path in MODULES.values() if path} | {
@@ -36,6 +36,8 @@ OWNED = BUILD | {path for path in MODULES.values() if path} | {
     ".github/CODEOWNERS", ".github/workflows/release.yml", ".github/workflows/release-build.yml",
     ".github/workflows/release-publish.yml", ".github/workflows/ha-real-player.yml",
     ".github/workflows/real-player.yml"}
+# The owner approves these too. They decide about the portal's staging site, not about a release.
+STAGING = {".github/workflows/portal-staging.yml", "cloud/customer/staging/"}
 FOLDERS = {  # Exactly these files, and no others.
     "release/authority/": {"README.md", "__init__.py", "policy.py", "test_policy.py"},
     "release/inventory/": {"README.md", "preflight.py", "staged.py", "targets.json", "test_preflight.py",
@@ -46,6 +48,8 @@ FOLDERS = {  # Exactly these files, and no others.
 TOP = {"release/__init__.py", "release/versions.py"}
 NAMES = {"__init__", "versions", "authority", "inventory", "flow"}
 NEVER = re.compile(r"(.*/)?(__pycache__/.*|(sitecustomize|usercustomize|conftest)\.py|[^/]*\.(pyc|pyo|so|pth))")
+# cargo and rustup take these by their name alone, from the folder where they are started and from all above it.
+TOOLS = {".cargo", "rust-toolchain", "rust-toolchain.toml"}
 AFTER_APPROVAL = {"approved", "publish", "check"}
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -91,6 +95,18 @@ def check_files(paths):
         require(not beside, f"{path}: Python would load it instead of {''.join(beside)}")
 
 
+def check_names(root, commit):
+    """Nothing may bear a name by which Python, cargo or rustup would load it.
+
+    The build shuts these ways itself: Python runs isolated, the compiler is named, and cargo starts at the top, where
+    release/rights/engine.py refuses its configuration. This is the second lock.
+    """
+    paths = git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")[:-1]
+    wrong = sorted({path.split("/")[0] for path in paths if path.split("/")[0].split(".")[0] in sys.stdlib_module_names}
+                   | {path for path in paths if TOOLS & set(path.split("/"))})
+    require(not wrong, f"a tool could load this by its name: {', '.join(wrong)}")
+
+
 def check_list(root, commit):
     """Every listed file is there, and nothing that belongs on the list is missing from it."""
     found = set(git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", *sorted(OWNED),
@@ -105,8 +121,8 @@ def check_list(root, commit):
 def check_owners(text):
     lines = [line.split() for line in text.splitlines() if line.strip() and not line.startswith("#")]
     named = [line[0].removeprefix("/") for line in lines]
-    wrong = sorted(set(named) ^ OWNED) or [line[0] for line in lines if line != ["/" + line[0][1:], OWNER]]
-    require(not wrong and len(named) == len(OWNED),
+    wrong = sorted(set(named) ^ (OWNED | STAGING)) or [line[0] for line in lines if line != ["/" + line[0][1:], OWNER]]
+    require(not wrong and len(named) == len(OWNED | STAGING),
             f".github/CODEOWNERS and the list of release/flow/start.py differ: {', '.join(wrong) or 'a path is named twice'}")
 
 
@@ -157,6 +173,7 @@ def prepare(root, commit, step):
     require(git(root, "cat-file", "-t", commit).strip() == b"commit", "not a commit")
     found = tree(root, commit)
     check_files(found)
+    check_names(root, commit)
     check_list(root, commit)
     check_owners(git(root, "cat-file", "blob", f"{commit}:.github/CODEOWNERS").decode())
     if step in AFTER_APPROVAL:

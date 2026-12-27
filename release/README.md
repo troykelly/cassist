@@ -18,7 +18,7 @@ The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax
 
 ## Build the Home Assistant package
 
-`python3 -B -m release.ha_integration --version <CalVer> --commit <full commit> --output <existing folder>` writes `cassist-home-assistant.zip`. It publishes nothing. The [release build](../.github/workflows/release-build.yml) calls it.
+`python3 -I -S -B release/ha_integration.py --version <CalVer> --commit <full commit> --output <existing folder>` writes `cassist-home-assistant.zip`. It publishes nothing. The [release build](../.github/workflows/release-build.yml) calls it.
 
 - **Contents:** the integration's runtime files directly at the top of the ZIP, without a folder, plus the Apache-2.0 text as `LICENSE`. Tests and developer notes stay out. A file of a new kind is refused until someone decides in `ha_integration.py` whether it ships.
 - **Source:** the files come from the commit, not from the working copy. Only `manifest.json` changes: it keeps `0.0.0` in the repository and gets the release's `semver` form in the ZIP. So Home Assistant shows release `2026.01.09.2` as `2026.109.2`. It refuses the canonical form of a preview, and, from the tenth candidate of a day on, does not order that candidate's previews and release in the `pep440` form.

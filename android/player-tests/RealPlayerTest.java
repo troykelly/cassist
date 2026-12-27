@@ -673,7 +673,8 @@ public final class RealPlayerTest {
             String code = "";
             for (String line : lines) if (line.length() > code.length()) code = line;
             secrets.add(code);
-            PairingCode read = PairingCode.read(origin, code);
+            PairingCode read = PairingCode.code(code);
+            check(PairingCode.address(origin).uri().equals(read.origin.uri()), "the code is for another address than the player shows");
             // The code holds it in base64, so a search for the code does not find it.
             secrets.add((String) WatchJson.parse(new String(read.envelope, StandardCharsets.UTF_8)).get("grant"));
             return read;

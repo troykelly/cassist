@@ -33,6 +33,7 @@ from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, StorageFailed
 from custom_components.cassist.tests.fake_engine import HOLD
+from custom_components.cassist.tests.loopback_fixture import standard_key
 from custom_components.cassist.tests.runtime_fixture import RuntimeCase
 
 REAUTH = ConfigEntry.async_start_reauth  # before the fixture replaces it
@@ -256,6 +257,34 @@ class ConnectionTest(RuntimeCase):
         await self.unload(self.entry)
         player = await self.set_up(self.entry)
         await self.until(lambda: player.access is Access.LIVE)
+
+    async def test_a_paired_player_connects_again_whatever_the_dates_of_its_certificate(self):
+        """Each day of an owner whose clock was wrong. The connection and its TLS are real; only the engine is made up."""
+        await self.live()
+
+        def is_now(access):
+            return self.until(lambda: self.player.access is access)
+
+        for days in ((-800, -1), (1, 801), (-2, 1)):
+            with self.subTest(days=days):
+                await self.engine.renew(days)
+                await is_now(Access.WAITING)
+                links = self.links
+                self.time.advance(await self.retry_delay())
+                await is_now(Access.LIVE)
+                self.assertEqual((self.links, self.issues()), (links + 1, set()))
+                # And after a restart of Home Assistant.
+                await self.unload(self.entry)
+                self.player = await self.set_up(self.entry)
+                await is_now(Access.LIVE)
+        # The key still counts, with good dates as with others.
+        self.engine._key = standard_key()
+        await self.engine.renew((-2, 1))
+        await is_now(Access.WAITING)
+        upgrades = self.engine.upgrades
+        self.time.advance(await self.retry_delay())
+        await is_now(Access.NOT_CONFIRMED)
+        self.assertEqual((self.engine.upgrades, self.issues()), (upgrades, {"not_confirmed"}))
 
     async def test_the_first_live_watch_permits_reconnecting(self):
         await self.live(watched=False)

@@ -13,7 +13,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
-    source::place,
+    source::{place, service},
     volume::{self, Memory, Saved},
     ServeOptions,
 };
@@ -734,9 +734,7 @@ async fn confirmed(
         Request::Pair { .. }
         | Request::PairBrowser { .. }
         | Request::Paired {}
-        | Request::Unpair { .. }
-        | Request::Backup { .. }
-        | Request::BackedUp { .. } => true,
+        | Request::Unpair { .. } => true,
         Request::List { .. }
         | Request::Play { .. }
         | Request::Pause {}
@@ -819,7 +817,7 @@ async fn execute(
             // Before the player is locked: a paired device may hold a lock of
             // the service while it asks the player.
             let lan = match &shared.lan {
-                Some(lan) => lan.full_report().await,
+                Some(lan) => lan.report(),
                 None => shared.off.as_ref().and_then(Off::report),
             };
             let player = lock_player(shared);
@@ -832,7 +830,9 @@ async fn execute(
                         .then(|| "unavailable".to_owned()),
                     // Asked anew, as for each copy and each question to the service: the variables
                     // cannot change while this runs, but the list of users can.
-                    source: (shared.library.has_copies().then(place::problem).flatten())
+                    source: (shared.library.has_copies())
+                        .then(|| place::problem().or_else(service::problem_of_version))
+                        .flatten()
                         .map(str::to_owned),
                     ..report(player.as_ref().ok_or("shutting_down")?)
                 }),
@@ -865,8 +865,6 @@ async fn execute(
         }
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
-        Request::Backup { file } => return Ok(network(shared)?.backup(file).await),
-        Request::BackedUp { time } => return Ok(network(shared)?.backed_up(time).await),
     };
     carry_out(shared, permit, command)
         .await

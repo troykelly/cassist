@@ -380,6 +380,29 @@
       },
       "sha256": "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
     },
+    "curve25519-dalek-derive@0.1.1": {
+      "declared": "MIT/Apache-2.0",
+      "exception": "Legacy Cargo slash notation denotes MIT OR Apache-2.0; archive contains both texts. Select MIT.",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+    },
+    "curve25519-dalek@5.1.0": {
+      "declared": "BSD-3-Clause",
+      "notices": [
+        "ACKNOWLEDGEMENTS.md",
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "BSD-3-Clause": "LICENSE"
+      },
+      "sha256": "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+    },
     "data-encoding@2.11.1": {
       "declared": "MIT",
       "notices": [
@@ -1320,6 +1343,17 @@
       },
       "sha256": "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
     },
+    "rustc_version@0.4.1": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
+    },
     "rusticata-macros@4.1.0": {
       "declared": "MIT/Apache-2.0",
       "exception": "Legacy Cargo slash notation denotes MIT OR Apache-2.0; archive contains both texts. Select MIT.",
@@ -1410,6 +1444,17 @@
         "Apache-2.0": "LICENSE-APACHE"
       },
       "sha256": "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+    },
+    "semver@1.0.28": {
+      "declared": "MIT OR Apache-2.0",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
     },
     "serde@1.0.230": {
       "declared": "MIT OR Apache-2.0",
@@ -1551,6 +1596,17 @@
         "MIT": "LICENSE-MIT"
       },
       "sha256": "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+    },
+    "snow@0.10.3": {
+      "declared": "Apache-2.0 OR MIT",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "9cdc2f454d9ede9afabf52b058a4b871c856df58efb1ffa8ea1e67e32c40c42f"
     },
     "socket2@0.6.7": {
       "declared": "MIT OR Apache-2.0",

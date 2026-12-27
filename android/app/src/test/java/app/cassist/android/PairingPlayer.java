@@ -41,12 +41,15 @@ final class PairingPlayer implements Closeable {
         final SSLContext context;
         final String pin;
 
-        Identity(File folder) throws Exception {
+        Identity(File folder) throws Exception { this(folder, "-1d"); }
+
+        /** @param begins as keytool takes it; the certificate lasts 30 days, or 10 if it is an old one */
+        Identity(File folder, String begins) throws Exception {
             String password = "synthetic-test";
             var file = new File(folder, "player.p12");
             var keytool = new ProcessBuilder(System.getProperty("java.home") + "/bin/keytool", "-genkeypair", "-alias", "synthetic",
                     "-dname", "CN=synthetic", "-ext", "SAN=ip:127.0.0.1", "-keyalg", "EC", "-groupname", "secp256r1",
-                    "-startdate", "-1d", "-validity", "30", "-storetype", "PKCS12", "-keystore", file.getPath(),
+                    "-startdate", begins, "-validity", begins.equals("-1d") ? "30" : "10", "-storetype", "PKCS12", "-keystore", file.getPath(),
                     "-storepass", password).redirectErrorStream(true).redirectOutput(new File(folder, "keytool.txt")).start();
             if (keytool.waitFor() != 0) throw new IOException("keytool failed");
             var keys = KeyStore.getInstance("PKCS12");
@@ -83,9 +86,11 @@ final class PairingPlayer implements Closeable {
                 + "\",\"spkiSha256\":\"" + pin + "\",\"grant\":\"" + secret(grant) + "\"}").getBytes(StandardCharsets.UTF_8));
     }
 
-    static String receipt() {
+    static String receipt() { return receipt(EXPIRES); }
+
+    static String receipt(long expires) {
         String body = "{\"controllerId\":\"c\",\"accessToken\":\"" + BEARER + "\",\"tokenType\":\"Bearer\",\"expiresAtUnixSeconds\":"
-                + EXPIRES + ",\"permission\":\"control\"}";
+                + expires + ",\"permission\":\"control\"}";
         return "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " + body.length() + "\r\n\r\n" + body;
     }
 

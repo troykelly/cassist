@@ -47,7 +47,7 @@ def notes(version=VERSION, lowest=VERSION, reason="Synthetic reason."):
 
 
 HA = ("_2026_10_4", "_2026_12_2")
-FORMATS = {"pairings": 3, "web": 1, "router": 1, "book-places": 1}
+FORMATS = {"pairings": 3, "web": 1, "router": 1, "book-places": 1, "sendspin": 1}
 EXPECTED = {"installed_player": {"": {"name": "Debian 13", "minimum": 10}},
             "going_back": {suffix: {"name": f"Debian 13{suffix}".replace("_", " "), "minimum": 10}
                            for suffix in ("_amd64", "_arm64")},

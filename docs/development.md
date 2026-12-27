@@ -196,7 +196,7 @@ run instrumented tests from that host. Prefer real devices for discovery and
 Cast.
 
 `android/check-app` builds the app, runs lint and the JVM tests, and checks that the
-app has no library, and no permission or component that nobody asked for. It needs JDK 17 or
+app has no library but ZXing core, and no permission or component that nobody asked for. It needs JDK 17 or
 later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
 every file that Gradle downloads must match a recorded SHA-256. The
 [Android app job](../.github/workflows/android-app.yml) runs the same script.
@@ -226,8 +226,8 @@ The app has its sources in two places. `android/app/src/main/java` holds plain J
 compiles without Android resources, because the packaging probe below compiles every file
 there. `android/app/src/player` holds the manifest, the resources and all new code.
 The app pairs with the [local player](local-player.md#pairing-devices), shows what plays, controls
-it and browses its folders. There is only a debug build so far. Its name in the repository,
-`example.synthetic.cassist`, is made up.
+it and browses its folders. Its name in the repository, `example.synthetic.cassist`, is
+made up. [`android/build-release`](../android/play/README.md) builds the bundle for Google Play.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
 packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
@@ -375,17 +375,17 @@ and `None` on Core 2026.11 and later. The tests supply temporary Core loader
 and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
 
-Each hosted profile runs four resolver checks, seven checks of its downloads, 27 direct-client tests, eight
+Each hosted profile runs four resolver checks, nine checks of its downloads, 30 direct-client tests, eight
 low-level lifecycle tests and two manager cases, each in a fresh interpreter.
 It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 17, 96 | The connection, against a fake engine made from the contract's examples |
+| `test_player_wire.py`, `test_player_link.py` | 17, 98 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
 | `test_media_player.py`, `test_sensor.py` | 38, 8 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 110, 52 | Reconnecting, the quiet minute and repairs, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 111, 56 | Reconnecting, the quiet minute and repairs, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 77, 60 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 23 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |

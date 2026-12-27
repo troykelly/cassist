@@ -1577,3 +1577,62 @@ fn a_faulty_service_never_disturbs_the_player() {
     // It has ended nothing for good.
     assert_eq!(device.ask("localplayer.command", &play), accepted);
 }
+
+/// After an update that failed, the player goes back and the service does not.
+#[test]
+fn a_newer_service_is_told_from_a_broken_one() {
+    use std::os::unix::net::UnixListener;
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    fs::create_dir(fixture.path("cache")).unwrap();
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.track("own.flac", LONG);
+    let folder = fixture.runtime.join("cassist/source");
+    fs::create_dir_all(&folder).unwrap();
+    let listener = UnixListener::bind(folder.join("source.sock")).unwrap();
+    // Ends with the test process.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 4096];
+            let length = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..length]).into_owned();
+            let answer = if request.contains("\"browse\"") {
+                // With fields that nobody knows yet.
+                r#"{"rows":{"rows":[{"name":"b-1","title":"New","directory":true,"later":1}],"truncated":false,"later":2}}"#
+            } else if request.contains("\"ready\"") {
+                r#"{"missing":{}}"#
+            } else {
+                "{\"waiting\":{}}\n{\"later\":{}}"
+            };
+            let _ = writeln!(stream, "{answer}");
+        }
+    });
+    fixture.start();
+    let mut device = network::paired_with(&fixture, &address, "Cassist-Player-Preparing: 1\r\n");
+    let root = device.ask("localplayer.browse", &json!({}));
+    let [server, own] = [0, 1].map(|index| root["items"][index]["id"].clone());
+    let accepted = json!({"outcome": "accepted"});
+    let play = |id: &Value| json!({"kind": "play", "id": id});
+    assert_eq!(device.ask("localplayer.command", &play(&own)), accepted);
+    fixture.wait("music", |fixture| fixture.position() > 0);
+
+    let books = device.ask("localplayer.browse", &json!({ "id": server }));
+    assert_eq!(books["items"][0]["title"], "New");
+    assert_eq!(fixture.status().get("source"), None);
+    let book = play(&books["items"][0]["id"]);
+    assert_eq!(device.ask("localplayer.command", &book), accepted);
+    device.until("a failure", |shown| shown["preparing"]["state"] == "failed");
+    // A word that no device knows would cost it the whole picture.
+    assert_eq!(device.shown["preparing"]["error"], "source_unavailable");
+    let status = fixture.status();
+    assert_eq!(status["source"], "source_other_version");
+    assert_eq!(status["state"], "playing");
+    let before = fixture.position();
+    fixture.wait("more music", |fixture| fixture.position() > before);
+
+    // It is what the last answer was, and not for ever.
+    device.ask("localplayer.browse", &json!({ "id": server }));
+    assert_eq!(fixture.status().get("source"), None);
+}

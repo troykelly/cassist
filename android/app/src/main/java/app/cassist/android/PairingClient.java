@@ -63,7 +63,7 @@ final class PairingClient implements AutoCloseable {
     private boolean started;
     private volatile boolean closed;
     private long firstSend;
-    private boolean unproven;
+    private boolean unproven, tooOld;
 
     PairingClient(DirectLocalSession.Binding binding) {
         this.binding = java.util.Objects.requireNonNull(binding);
@@ -71,7 +71,10 @@ final class PairingClient implements AutoCloseable {
     }
 
     /** Blocking worker operation. Caller supplies separately authenticated envelope bytes, not raw QR text. */
-    Credential redeemTrustedEnvelope(byte[] authenticated) throws Failure {
+    Credential redeemTrustedEnvelope(byte[] authenticated) throws Failure { return redeemTrustedEnvelope(authenticated, ""); }
+
+    /** @param introduction more fields of the request, as JSON that begins with a comma: who this is */
+    Credential redeemTrustedEnvelope(byte[] authenticated, String introduction) throws Failure {
         synchronized (this) {
             if (started || closed || !binding.valid()) throw new Failure(Failure.Outcome.UNAVAILABLE);
             started = true;
@@ -90,7 +93,7 @@ final class PairingClient implements AutoCloseable {
             String grant = WatchJson.string(envelope.get("grant"), SECRET);
             RANDOM.nextBytes(nonce);
             body = ("{\"grant\":\"" + grant + "\",\"retryNonce\":\"" +
-                    Base64.getUrlEncoder().withoutPadding().encodeToString(nonce) + "\"}").getBytes(StandardCharsets.US_ASCII);
+                    Base64.getUrlEncoder().withoutPadding().encodeToString(nonce) + "\"" + introduction + "}").getBytes(StandardCharsets.UTF_8);
             boolean ambiguous = false;
             long notBefore = System.nanoTime();
             for (;;) {
@@ -105,6 +108,7 @@ final class PairingClient implements AutoCloseable {
                         notBefore = System.nanoTime() + TimeUnit.SECONDS.toNanos(response.delay);
                         continue;
                     }
+                    if (response.status == 400 && !ambiguous) tooOld = true;
                     if (response.status != 201) throw new Failure(response.status < 400 || response.status >= 500 || ambiguous
                             ? Failure.Outcome.UNCERTAIN : Failure.Outcome.UNAVAILABLE);
                     Credential credential;
@@ -146,6 +150,8 @@ final class PairingClient implements AutoCloseable {
 
     /** Whether the last peer did not prove that it is the engine of the envelope. For the worker, after a failure. */
     boolean unproven() { return unproven; }
+    /** The engine did not understand the request, and used no code. This app checks its own part before, so the engine is too old. */
+    boolean tooOld() { return tooOld; }
 
     private record Response(int status, byte[] body, int delay) {}
 

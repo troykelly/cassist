@@ -31,7 +31,8 @@ CHECKS = {"check": "player, libraries, licences of the source code and tools, on
 EXPECTED_TESTS = "release/flow/hosted-tests.json"
 # Every store of the engine, by the word that `--on-trial` uses, and the source with the number of its format.
 STORES = {"pairings": "engine/src/lan/persist.rs", "web": "engine/src/acme/store.rs",
-          "router": "engine/src/router/state/kept.rs", "book-places": "engine/src/router/state/places.rs"}
+          "router": "engine/src/router/state/kept.rs", "book-places": "engine/src/router/state/places.rs",
+          "sendspin": "engine/src/sendspin/store.rs"}
 PREVIOUS = ("version", "commit", "player_protocol", "pairing_format", "formats")
 NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
 RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
@@ -200,6 +201,7 @@ def public_engines(entries):
         gone = entry["formats"].keys() - STORES.keys()
         require(not gone, f"{entry['version']} has a store that this release does not know: {', '.join(sorted(gone))}")
         formats = ",".join(f"{name}={entry['formats'].get(name, 0)}" for name in STORES)
+        require(len(formats) <= 200, "the formats of the stores are longer than the 200 signs that the package reads")
         lines += [f"{entry['engines'][target]} {ENGINES[target][0]} {entry['version']} {formats}\n"
                   for target in sorted(entry["engines"])]
     return "".join(lines).encode()

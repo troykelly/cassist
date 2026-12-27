@@ -153,6 +153,21 @@ const FAULTS: [Fault; 6] = [
 /// Splits every file here into several reads and writes.
 const SHORT: usize = 300;
 const GOLDEN: &str = concat!(
+    r#"{"version":4,"checksum":"b65244c901e391f8dfb7e186e6857be4"#,
+    r#"622899849d2388a7f330470cd07814ed","#,
+    r#""body":{"origin":"https://engine.example:8443","#,
+    r#""pin":"0707070707070707070707070707070707070707070707070707070707070707","#,
+    r#""passed":10,"clock":1800000000,"wasOff":null,"nextNumber":100,"everPaired":true,"records":["#,
+    r#"{"number":2,"name":"Kitchen","#,
+    r#""controllerId":"AQEBAQEBAQEBAQEBAQEBAQ","grantId":"ZWVlZWVlZWVlZWVlZWVlZQ","#,
+    r#""tokenDigest":"ababababababababababababababababababababababababababababababab01","#,
+    r#""right":"control","outputs":"all","browserAt":null,"claims":"home_assistant","#,
+    r#""codeFrom":"engine","used":true,"movedAt":null,"#,
+    r#""lastUse":1,"pairedAt":501,"lastUsedAt":601}]}}"#,
+    "\n"
+);
+/// A complete file of version 3. Only our own trials ever wrote one.
+const VERSION_3: &str = concat!(
     r#"{"version":3,"checksum":"2197ba10ae48c26c3c27201bfc020f3b"#,
     r#"8d19d8927a4da48405436a0816be5850","#,
     r#""body":{"origin":"https://engine.example:8443","#,
@@ -296,18 +311,35 @@ fn record(number: u8) -> Record {
         claims: [Some(Claim::Other), Some(Claim::HomeAssistant), None][usize::from(number % 3)],
         used: number % 2 == 1,
         paired_at: 500 + u64::from(number),
-        expires_at: 1_000 + u64::from(number),
+        last_use: u64::from(number),
+        last_used_at: (number % 2 == 1).then_some(600 + u64::from(number)),
+        outputs: Outputs::All,
+        moved_at: None,
     }
 }
 
-/// A wall time of 0 stands for a store that was never saved, or was reset.
-fn content(numbers: &[u8], wall_high_water: u64) -> Loaded {
+/// A passed time of 0 stands for a store that was never saved, or was reset.
+fn content(numbers: &[u8], passed: u64) -> Loaded {
+    let content = match passed {
+        0 => Content::EMPTY,
+        _ => of(numbers.iter().copied().map(record).collect(), passed, NEXT),
+    };
     Loaded {
-        records: numbers.iter().copied().map(record).collect(),
-        wall_high_water,
-        next_number: if wall_high_water == 0 { 1 } else { NEXT },
-        ever_paired: !numbers.is_empty(),
+        content,
         moved: false,
+    }
+}
+
+fn of(records: Vec<Record>, passed: u64, next_number: u32) -> Content {
+    Content {
+        ever_paired: !records.is_empty(),
+        records,
+        kept: Kept {
+            passed,
+            clock: Some(1_800_000_000),
+        },
+        was_off: None,
+        next_number,
     }
 }
 
@@ -316,12 +348,7 @@ fn old() -> Loaded {
 }
 
 fn save(store: &mut Store, content: &Loaded) -> Result<(), Error> {
-    store.save(
-        &content.records,
-        content.wall_high_water,
-        content.next_number,
-        content.ever_paired,
-    )
+    store.save(content.content.clone())
 }
 
 fn failed(cause: Cause, durable: Durable) -> Result<(), Error> {
@@ -365,9 +392,26 @@ fn round_trip_keeps_every_field_and_the_file_is_private() {
 #[test]
 fn the_format_is_fixed() {
     assert_eq!(decoded(GOLDEN.as_bytes()), Ok(old()));
-    let bytes = encode(&identity(), &old().records, 10, NEXT, true).unwrap();
+    let bytes = encode(&identity(), &old().content).unwrap();
     assert_eq!(std::str::from_utf8(&bytes).unwrap(), GOLDEN);
     assert_eq!(sealed(golden_body()), GOLDEN.as_bytes());
+}
+
+/// What a later version writes, or what only some stores have.
+#[test]
+fn a_limit_a_move_and_a_long_time_off_are_kept() {
+    let mut expected = old().content;
+    expected.records[0].outputs = Outputs::Only(vec!["b1".into(), "a".into()]);
+    expected.records[0].moved_at = Some(600);
+    expected.was_off = Some(WasOff { since: 5, found: 9 });
+    let sealed = sealed(
+        &golden_body()
+            .replace(r#""outputs":"all""#, r#""outputs":["b1","a"]"#)
+            .replace(r#""movedAt":null"#, r#""movedAt":600"#)
+            .replace(r#""wasOff":null"#, r#""wasOff":{"since":5,"found":9}"#),
+    );
+    assert_eq!(decoded(&sealed).unwrap().content, expected);
+    assert_eq!(encode(&identity(), &expected).unwrap().to_vec(), sealed);
 }
 
 #[test]
@@ -390,14 +434,26 @@ fn the_largest_content_fits_without_growing_a_buffer() {
             },
             claims: Some(Claim::HomeAssistant),
             used: false,
-            paired_at: MAX_WIRE_INTEGER - 1,
-            expires_at: MAX_WIRE_INTEGER,
+            last_use: MAX_WIRE_INTEGER,
+            paired_at: MAX_WIRE_INTEGER,
+            last_used_at: Some(MAX_WIRE_INTEGER),
+            moved_at: Some(MAX_WIRE_INTEGER),
             ..record(u8::try_from(number).unwrap())
         })
         .collect();
-    let bytes = encode(&identity, &records, MAX_WIRE_INTEGER, u32::MAX, true).unwrap();
-    assert!(bytes.len() <= ENCODED_CAPACITY);
-    assert_eq!(decode(&bytes, &identity).unwrap().records, records);
+    let mut content = of(records, MAX_WIRE_INTEGER, u32::MAX);
+    content.kept.clock = Some(MAX_WIRE_INTEGER);
+    content.was_off = Some(WasOff {
+        since: MAX_WIRE_INTEGER,
+        found: MAX_WIRE_INTEGER,
+    });
+    let ids = |number| format!("{number:0MAX_OUTPUT_ID$}");
+    for record in &mut content.records {
+        record.outputs = Outputs::Only((0..MAX_OUTPUTS).map(ids).collect());
+    }
+    let bytes = encode(&identity, &content).unwrap();
+    assert!(bytes.len() <= ENCODED_CAPACITY, "{}", bytes.len());
+    assert_eq!(decode(&bytes, &identity).unwrap().content, content);
 }
 
 #[test]
@@ -495,16 +551,16 @@ fn every_fault_while_the_origin_changes_leaves_the_old_or_the_new_one() {
         fault::start(plan, SHORT);
         let result = Store::open(directory.descriptor(), &other).and_then(|(mut store, loaded)| {
             assert!(loaded.moved);
-            assert_eq!(loaded.records, old().records);
+            assert_eq!(loaded.content.records, old().content.records);
             save(&mut store, &loaded)
         });
         (directory, result, fault::finish())
     };
     let stored = |directory: &Directory, identity: &Identity| {
         let (_, loaded) = Store::open(directory.descriptor(), identity).unwrap();
-        assert_eq!(loaded.records, old().records);
-        assert_eq!(loaded.next_number, NEXT);
-        assert_eq!(loaded.wall_high_water, 10);
+        assert_eq!(loaded.content.records, old().content.records);
+        assert_eq!(loaded.content.next_number, NEXT);
+        assert_eq!(loaded.content.kept.passed, 10);
         !loaded.moved
     };
     let (directory, result, calls) = attempt(None);
@@ -539,7 +595,7 @@ fn a_changed_origin_is_told_until_it_is_saved() {
         for saves in [false, true] {
             let (mut store, loaded) = Store::open(directory.descriptor(), origin).unwrap();
             assert!(loaded.moved);
-            assert_eq!(loaded.records, old().records);
+            assert_eq!(loaded.content.records, old().content.records);
             if saves {
                 save(&mut store, &loaded).unwrap();
             }
@@ -566,7 +622,7 @@ fn an_origin_whose_save_only_seemed_to_fail_is_kept() {
     drop(store);
     let (_, loaded) = Store::open(directory.descriptor(), &other).unwrap();
     assert!(!loaded.moved);
-    assert_eq!(loaded.records, old().records);
+    assert_eq!(loaded.content.records, old().content.records);
 }
 
 #[test]
@@ -659,7 +715,7 @@ fn opening_does_not_settle_what_an_earlier_store_left_unknown() {
         assert_eq!(loaded, content(&[2], 10));
         assert_eq!(fail_at(&mut store, Step::CreateTemporary, &[3]), unknown);
         assert_eq!(
-            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false),
+            store.save(of(Vec::new(), MAX_WIRE_INTEGER + 1, NEXT)),
             failed(Cause::Invalid, Durable::Unknown)
         );
         save(&mut store, &loaded).unwrap();
@@ -676,9 +732,7 @@ fn a_reset_empties_any_file_that_is_ours() {
         pin: [8; 32],
         ..identity()
     };
-    let foreign = encode(&other, &old().records, 10, NEXT, true)
-        .unwrap()
-        .to_vec();
+    let foreign = encode(&other, &old().content).unwrap().to_vec();
     for (name, bytes) in [
         ("missing", None),
         ("intact", Some(GOLDEN.as_bytes().to_vec())),
@@ -686,7 +740,8 @@ fn a_reset_empties_any_file_that_is_ours() {
         ("oversized", Some(vec![b' '; MAX_FILE + 1])),
         ("version 1", Some(VERSION_1.as_bytes().to_vec())),
         ("version 2", Some(VERSION_2.as_bytes().to_vec())),
-        ("later version", Some(br#"{"version":4}"#.to_vec())),
+        ("version 3", Some(VERSION_3.as_bytes().to_vec())),
+        ("later version", Some(br#"{"version":5}"#.to_vec())),
         ("other identity", Some(foreign)),
     ] {
         let directory = Directory::new();
@@ -698,13 +753,13 @@ fn a_reset_empties_any_file_that_is_ours() {
         assert_eq!(directory.open().unwrap_err(), Error::InUse, "{name}");
         assert_eq!(directory.names(), [FILE], "{name}");
         assert_eq!(
-            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false),
+            store.save(of(Vec::new(), MAX_WIRE_INTEGER + 1, NEXT)),
             failed(Cause::Invalid, Durable::Old),
             "{name}"
         );
         drop(store);
 
-        // The wall time starts again too.
+        // The passed time starts again too.
         let (mut store, loaded) = directory.open().unwrap();
         assert_eq!(loaded, content(&[], 0), "{name}");
         save(&mut store, &content(&[2], 5)).unwrap();
@@ -795,12 +850,13 @@ fn any_truncation_or_flipped_bit_is_an_error() {
     for length in 0..good.len() {
         assert_eq!(decoded(&good[..length]), Err(Error::Damaged), "{length}");
     }
-    let version = GOLDEN.find('3').unwrap();
+    let version = GOLDEN.find('4').unwrap();
     for index in 0..good.len() {
         for bit in 0..8 {
             let mut bytes = good.to_vec();
             bytes[index] ^= 1 << bit;
-            let expected = if index == version && bytes[index].is_ascii_digit() {
+            // 5 and 6. There never was a version 0.
+            let expected = if index == version && matches!(bytes[index], b'5'..=b'9') {
                 Error::UnsupportedVersion
             } else {
                 Error::Damaged
@@ -859,15 +915,12 @@ fn a_refused_file_is_reported_and_left_alone() {
         ),
         (
             "duplicate version",
-            text(r#""version":3"#, r#""version":3,"version":3"#),
+            text(r#""version":4"#, r#""version":4,"version":4"#),
             Error::Damaged,
         ),
         (
             "duplicate body field",
-            body(
-                r#""wallHighWater":10"#,
-                r#""wallHighWater":10,"wallHighWater":10"#,
-            ),
+            body(r#""passed":10"#, r#""passed":10,"passed":10"#),
             Error::Damaged,
         ),
         (
@@ -919,11 +972,6 @@ fn a_refused_file_is_reported_and_left_alone() {
         (
             "nothing about claims",
             body(r#""claims":"home_assistant","#, ""),
-            Error::Damaged,
-        ),
-        (
-            "a move, which this version does not know",
-            body(r#""movedAt":null"#, r#""movedAt":600"#),
             Error::Damaged,
         ),
         (
@@ -984,8 +1032,8 @@ fn a_refused_file_is_reported_and_left_alone() {
             Error::Damaged,
         ),
         (
-            "no expiry",
-            body(r#""expiresAt":1001"#, r#""expiresAt":0"#),
+            "used later than now",
+            body(r#""lastUse":1,"#, r#""lastUse":11,"#),
             Error::Damaged,
         ),
         ("space", body(r#""pin":"#, r#" "pin":"#), Error::Damaged),
@@ -1025,28 +1073,38 @@ fn a_refused_file_is_reported_and_left_alone() {
             Error::Damaged,
         ),
         (
-            "no time of pairing",
-            body(r#""pairedAt":501"#, r#""pairedAt":0"#),
+            "nothing about the last use",
+            body(r#""lastUse":1,"#, ""),
             Error::Damaged,
         ),
         (
-            "paired at its expiry",
-            body(r#""pairedAt":501"#, r#""pairedAt":1001"#),
+            "nothing about the clock",
+            body(r#""clock":1800000000,"#, ""),
+            Error::Damaged,
+        ),
+        (
+            "off, but found later than now",
+            body(r#""wasOff":null"#, r#""wasOff":{"since":5,"found":11}"#),
             Error::Damaged,
         ),
         (
             "version 1",
             VERSION_1.as_bytes().to_vec(),
-            Error::UnsupportedVersion,
+            Error::OldVersion,
         ),
         (
             "version 2",
             VERSION_2.as_bytes().to_vec(),
-            Error::UnsupportedVersion,
+            Error::OldVersion,
+        ),
+        (
+            "version 3",
+            VERSION_3.as_bytes().to_vec(),
+            Error::OldVersion,
         ),
         (
             "next version",
-            text(r#""version":3"#, r#""version":4"#),
+            text(r#""version":4"#, r#""version":5"#),
             Error::UnsupportedVersion,
         ),
         (
@@ -1227,10 +1285,10 @@ fn a_second_opener_is_told_that_the_store_is_in_use() {
 }
 
 #[test]
-fn the_wall_high_water_never_decreases() {
+fn the_passed_time_never_decreases() {
     let directory = Directory::seeded();
     let (mut store, _) = directory.open().unwrap();
-    store.save(&[], 5, NEXT, false).unwrap();
+    store.save(of(Vec::new(), 5, NEXT)).unwrap();
     drop(store);
     let (mut store, loaded) = directory.open().unwrap();
     assert_eq!(loaded, content(&[], 10));
@@ -1238,10 +1296,12 @@ fn the_wall_high_water_never_decreases() {
     // A time seen by a failed save counts. One that was refused does not.
     let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
     fault::start(Some(plan), usize::MAX);
-    assert!(store.save(&[], 50, NEXT, false).is_err());
+    assert!(store.save(of(Vec::new(), 50, NEXT)).is_err());
     fault::finish();
-    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false).is_err());
-    store.save(&[], 20, NEXT, false).unwrap();
+    assert!(store
+        .save(of(Vec::new(), MAX_WIRE_INTEGER + 1, NEXT))
+        .is_err());
+    store.save(of(Vec::new(), 20, NEXT)).unwrap();
     drop(store);
     assert_eq!(directory.loaded(), content(&[], 50));
 }
@@ -1250,20 +1310,22 @@ fn the_wall_high_water_never_decreases() {
 fn the_next_number_never_decreases() {
     let directory = Directory::new();
     let (mut store, loaded) = directory.open().unwrap();
-    assert_eq!(loaded.next_number, 1);
+    assert_eq!(loaded.content.next_number, 1);
     // One seen by a failed save counts. One that was refused does not.
     let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
     fault::start(Some(plan), usize::MAX);
-    assert!(store.save(&[], 5, 7, false).is_err());
+    assert!(store.save(of(Vec::new(), 5, 7)).is_err());
     fault::finish();
-    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, 50, false).is_err());
-    store.save(&[], 5, 3, false).unwrap();
+    assert!(store
+        .save(of(Vec::new(), MAX_WIRE_INTEGER + 1, 50))
+        .is_err());
+    store.save(of(Vec::new(), 5, 3)).unwrap();
     drop(store);
-    assert_eq!(directory.loaded().next_number, 7);
+    assert_eq!(directory.loaded().content.next_number, 7);
 
     // Only a reset starts again.
     drop(Store::reset(directory.descriptor(), &identity()).unwrap());
-    assert_eq!(directory.loaded().next_number, 1);
+    assert_eq!(directory.loaded().content.next_number, 1);
 }
 
 #[test]
@@ -1285,9 +1347,9 @@ fn every_valid_name_can_be_loaded_again() {
             ..record(number)
         })
         .collect();
-    store.save(&records, 20, NEXT, true).unwrap();
+    store.save(of(records.clone(), 20, NEXT)).unwrap();
     drop(store);
-    assert_eq!(directory.loaded().records, records);
+    assert_eq!(directory.loaded().content.records, records);
 }
 
 #[test]
@@ -1299,12 +1361,12 @@ fn content_that_could_not_be_loaded_is_not_saved() {
         .map(|number| record(u8::try_from(number).unwrap()))
         .collect();
     assert_eq!(
-        store.save(&many, 20, NEXT, true),
+        store.save(of(many, 40, NEXT)),
         failed(Cause::TooLarge, Durable::Old)
     );
 
     type Change = fn(&mut Record);
-    let changes: [Change; 16] = [
+    let changes: [Change; 18] = [
         |r| r.made_for.kind = Kind::Browser { at: String::new() },
         |r| r.number = 0,
         |r| r.number = NEXT,
@@ -1312,21 +1374,23 @@ fn content_that_could_not_be_loaded_is_not_saved() {
         |r| r.name = "n".repeat(MAX_NAME + 1),
         |r| r.name.push('\t'),
         |r| r.name.push('\u{2066}'),
-        |r| r.paired_at = 0,
-        |r| r.paired_at = r.expires_at,
+        |r| r.last_use = 21,
+        |r| r.paired_at = MAX_WIRE_INTEGER + 1,
+        |r| r.last_used_at = Some(MAX_WIRE_INTEGER + 1),
+        |r| r.moved_at = Some(MAX_WIRE_INTEGER + 1),
         |r| r.controller_id = record(1).controller_id,
         |r| r.grant_id = record(1).grant_id,
         |r| r.token_digest = record(1).token_digest,
         |r| r.controller_id.clear(),
         |r| r.grant_id.push('A'),
-        |r| r.expires_at = 0,
-        |r| r.expires_at = MAX_WIRE_INTEGER + 1,
+        |r| r.outputs = Outputs::Only(vec!["a".into(), "a".into()]),
+        |r| r.outputs = Outputs::Only(vec!["a b".into()]),
     ];
     for (index, change) in changes.into_iter().enumerate() {
         let mut records = [record(1), record(2)];
         change(&mut records[1]);
         assert_eq!(
-            store.save(&records, 20, NEXT, true),
+            store.save(of(records.into(), 20, NEXT)),
             failed(Cause::Invalid, Durable::Old),
             "{index}"
         );
@@ -1355,6 +1419,7 @@ fn categories_are_distinct_and_nothing_prints_content() {
         Error::TooLarge,
         Error::Damaged,
         Error::UnsupportedVersion,
+        Error::OldVersion,
         Error::OtherIdentity,
         Error::Unavailable(Errno::EIO),
         save(Cause::Invalid, Durable::Old),

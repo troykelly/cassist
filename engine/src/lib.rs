@@ -17,6 +17,8 @@ pub mod broadcast_clock;
 #[cfg(target_os = "linux")]
 pub mod cards;
 pub mod cast_discovery;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod clock;
 pub mod dns_sd;
 pub mod emby;
 pub mod fanout;
@@ -37,6 +39,7 @@ pub mod private_engine;
 pub mod processing;
 pub mod rate;
 pub mod rtp;
+pub mod sendspin;
 pub mod session;
 mod session_control;
 pub mod shared_time;
