@@ -33,15 +33,37 @@ test('every page is whole, has one heading and carries nothing that could run or
 
 test('each state says what is true and offers the right button',()=>{
   const expect=(name,words,buttons)=>{const page=billingPage(states[name],mark);for (const word of words) assert.ok(text(page).includes(word),`${name}: ${word}`);assert.deepEqual(forms(page),buttons,name);};
-  expect('none',['US$40 per year','US$4 per month','does not need one'],['/billing/buy']);
+  expect('none',['US$40 per year','US$4 per month','Local use is free'],['/billing/buy']);
   expect('started',['We have not seen a payment yet','you do not pay twice'],['/billing/refresh','/billing/buy']);
   expect('confirming',['Please do not pay again','stays off until'],['/billing/refresh']);
-  expect('unpaid',['Payment didn’t go through','Remote access is off'],['/billing/manage','/billing/refresh']);
+  expect('unpaid',['Payment didn’t go through','Remote access off'],['/billing/manage','/billing/refresh']);
   expect('month',['Active · paid monthly','US$4 per month','Next renewal 18 December 2027'],['/billing/manage']);
   expect('year',['Active · paid annually','US$40 per year'],['/billing/manage']);
   expect('ending',['Active until 18 December 2027 · will not renew','was cancelled'],['/billing/manage']);
   expect('renewing',['renewing now','There is nothing to do'],['/billing/manage']);
   expect('twice',['You have two plans','Cancel the one that you do not want there'],['/billing/manage']);
+});
+
+test('explain the remote plan and its limits before choosing or paying',()=>{
+  for (const view of [states.none,states.started]) {
+    const page=billingPage(view,mark,null,'month');
+    const before=page.split('action="/billing/buy"')[0];
+    assert.match(text(before),/Control speakers, sources, mixes and sessions remotely\. Sound stays at home\. Local use is free\./);
+    assert.match(page,/<svg class="route" [^>]*aria-hidden="true"/);
+    assert.match(page,/name="plan" value="month" checked/);
+    assert.doesNotMatch(page,/name="plan" value="year" checked/);
+    assert.match(text(page),/Remote access starts when Cassist has confirmed your plan/);
+  }
+});
+
+test('only show the off heading when paid time and the renewal grace period have ended',()=>{
+  for (const [name,view] of Object.entries(states)) {
+    const page=billingPage(view,mark);
+    assert.equal(page.includes('Remote access off'),['unpaid','endable'].includes(name),name);
+    if (view.state==='unpaid' && !view.twice) {
+      assert.match(text(page),/Remote access off .*Remote access comes back as soon as it is paid.*Update payment in Stripe/);
+    }
+  }
 });
 
 test('one button stands out on each page, and it is the right one',()=>{

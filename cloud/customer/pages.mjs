@@ -12,7 +12,7 @@ const html=(parts,...values)=>new Markup(parts.reduce((out,part,i)=>{
 }));
 
 const plans=Object.freeze({
-  year:Object.freeze({name:'Annual',price:'US$40',per:'per year',note:'Saves US$8 a year compared with monthly',paid:'paid annually'}),
+  year:Object.freeze({name:'Annual',price:'US$40',per:'per year',note:'Save US$8 a year',paid:'paid annually'}),
   month:Object.freeze({name:'Monthly',price:'US$4',per:'per month',note:'Billed each month',paid:'paid monthly'}),
 });
 const day=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'});
@@ -21,8 +21,6 @@ const date=time=>html`<time datetime="${new Date(time).toISOString()}">${day.for
 const shapes={
   brand:'M3 9v6M7.5 5.5v13M12 2.5v19M16.5 5.5v13M21 9v6',
   billing:'M4 5h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 10h20M5 16h5',
-  shield:'M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6',
-  check:'M5 12l5 5L20 7',
   arrow:'M8 5l7 7-7 7',
   back:'M15 5l-7 7 7 7',
   refresh:'M20 12A8 8 0 1 1 17 6l2 2M20 3v6h-6',
@@ -49,15 +47,17 @@ function page({title,signedIn=true,body}) {
   const menu=signedIn?html`<nav aria-label="Portal"><a href="/billing" aria-current="page">${icon('billing')}<span>Billing</span></a>
 ${button('/_auth/logout','Sign out',{kind:'plain',shape:'leave'})}</nav>`:'';
   return `<!doctype html>\n${html`<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="dark"><title>${title} · Cassist</title><link rel="stylesheet" href="/portal.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light"><title>${title} · Cassist</title><link rel="stylesheet" href="/portal.css"></head>
 <body><a class="skip" href="#main">Skip to content</a>
 <header><a class="brand" href="/"><span>${icon('brand')}</span>Cassist</a><p>Customer portal</p>${menu}</header>
 <main id="main" tabindex="-1">${body}</main></body></html>`.text}\n`;
 }
 
-const included=html`<section class="card" aria-labelledby="included"><h2 id="included">${icon('shield')}What’s included</h2>
-<ul><li>${icon('check')}Check your Cassist system from anywhere</li><li>${icon('check')}Control speakers, sources, mixes and sessions</li></ul>
-<p class="quiet rule">You cannot listen from elsewhere: sound stays on your home network. Using Cassist at home needs no plan.</p></section>`;
+// Illustration, not a report of connected devices. No media or external resources.
+const route=html`<svg class="route" viewBox="0 0 188 64" aria-hidden="true" focusable="false">
+<path d="M45 34h38m34 0h31M61 30l4 4-4 4m66-8 4 4-4 4M5 29l20-9 20 9v11l-20 9-20-9zM5 29l20 9 20-9M25 38v11M83 29l17-8 17 8v12l-17 8-17-8zM83 29l17 8 17-8M100 37v12M93 25l15 7m-9-10 15 7M148 18l11-5 23 7v30l-11 5-23-7zM148 18l23 7 11-5M171 25v30"/>
+<ellipse cx="25" cy="29" rx="10" ry="4"/><circle cx="159" cy="30" r="2"/><circle cx="159" cy="40" r="6"/><path d="M88 37l6 3"/></svg>`;
+const benefits='Check your system from anywhere. Control speakers, sources, mixes and sessions remotely. Sound stays at home. Local use is free.';
 
 const heading=(title,text)=>html`<div class="title"><h1>${title}</h1>${text?html`<p>${text}</p>`:''}</div>`;
 
@@ -72,12 +72,11 @@ function choose(state,mark,chosen,failed,blocked) {
   const waiting=state==='started', unsure=waiting || failed;
   return html`${waiting && !failed?note('wait','We have not seen a payment yet','Already paid? Press “Refresh plan status”. Not paid? Choose a plan below. We ask Stripe first, so you do not pay twice.'):''}
 ${unsure?button('/billing/refresh','Refresh plan status',{mark,kind:blocked?'outline':'primary',shape:'refresh'}):''}
-<div class="columns"><form class="card" method="post" action="/billing/buy">${field(mark)}<fieldset><legend><h2>Choose your plan</h2></legend>
-${Object.entries(plans).map(([value,plan])=>html`<label class="plan"><input type="radio" name="plan" value="${value}"${value===chosen?html` checked`:''}><span><b>${plan.name}</b>
-<strong>${plan.price} <small>${plan.per}</small></strong><em>${plan.note}</em></span></label>`)}</fieldset>
+<form class="card" method="post" action="/billing/buy">${field(mark)}<fieldset><legend>Choose your plan</legend>
+${Object.entries(plans).map(([value,plan])=>html`<label class="plan"><input type="radio" name="plan" value="${value}"${value===chosen?html` checked`:''}><span><b>${plan.name}</b><em>${plan.note}</em></span>
+<strong>${plan.price} <small>${plan.per}</small></strong></label>`)}</fieldset>
 <button class="${unsure || blocked?'outline':'primary'}">${icon('arrow')}<span>Continue to Stripe</span></button>
-<p class="quiet">You review and pay on Stripe’s page. Remote access starts when Cassist has confirmed your plan. You can cancel at any time and keep it to the end of the time you paid for.</p></form>
-${included}</div>`;
+<p class="quiet">Review and pay in Stripe. Remote access starts when Cassist has confirmed your plan. Cancel anytime and keep access through the paid period.</p></form>`;
 }
 
 const both=(...buttons)=>html`<div class="actions">${buttons}</div>`;
@@ -93,7 +92,7 @@ ${both(manage(mark,'Update payment in Stripe'),retry(mark),end?ending('outline',
   if (failed) return html`${note('bad','A change of your plan was not paid',html`Remote access stays on until ${date(until)}, the end of the time you have paid for. A new card pays for that change.`)}
 ${both(manage(mark),retry(mark))}${local}`;
   const leaving=state==='ending', renewing=state==='renewing';
-  return html`<div class="columns"><section class="card" aria-labelledby="plan"><h2 id="plan">${icon('billing')}Remote access</h2>
+  return html`<section class="card" aria-labelledby="plan"><h2 id="plan">${icon('billing')}Remote access</h2>
 <p class="state ${leaving?'':'good'}">${leaving?html`Active until ${date(until)} · will not renew`:renewing?'Active · renewing now':`Active · ${paid}`}</p>
 <p class="price">${price} <small>${per}</small></p>
 ${leaving?'':html`<dl><dt>${renewing?'Paid until':'Next renewal'}</dt><dd>${date(until)}</dd></dl>`}
@@ -101,14 +100,14 @@ ${leaving?html`<p>This plan was cancelled and will not renew. Changed your mind?
   renewing?html`<p>Your next payment is due now. There is nothing to do.</p>`:''}
 ${other?html`<p>You also have a plan that was cancelled. It runs until ${date(other)} and does not renew.</p>`:''}
 ${leaving?manage(mark,'Keep my plan in Stripe'):manage(mark)}<p class="quiet">Opens Stripe’s secure billing page.</p></section>
-${included}</div>`;
+<p class="quiet">${benefits}</p>`;
 }
 
 const waiting=mark=>html`${note('wait','Confirming your plan','We are waiting for Stripe to confirm the payment. Please do not pay again. This can take a few minutes, with some banks longer.')}
 ${button('/billing/refresh','Refresh plan status',{mark,shape:'refresh'})}
 <p>Remote access stays off until your plan is confirmed.</p>${local}`;
 
-const unpaid=(mark,end)=>html`${note('bad','Payment didn’t go through',`Remote access is off. ${again}`)}
+const unpaid=(mark,end)=>html`${note('bad','Remote access off',`Payment didn’t go through. ${again}`)}
 ${both(manage(mark,'Update payment in Stripe'),retry(mark),end?ending('outline',1):'')}${local}`;
 
 // view: what billing.view() says. error: what went wrong with the last button, or null.
@@ -124,7 +123,7 @@ ${button('/billing/refresh','Look again',{mark,shape:'refresh'})}${local}`;
   else if (twice==='owed') body=html`${note('bad',paid?'You have two plans, and one is not paid':'You have two plans that are not paid',paid?html`Remote access stays on until ${date(view.until)}. ${end?'End the unpaid one here, so that your card is not charged for it.':''}`:`Remote access is off. ${end===2?'Neither has paid time left. End both here, then choose one new plan.':''}`)}${end?ending('primary',end):''}${local}`;
   else if (twice) body=html`${note('wait','You have two plans',html`Both renew. Stripe’s page shows both, with price and date. Cancel the one that you do not want there. It then runs to the end of its paid time and is not charged again. Nothing is paid back. Remote access stays on as long as one plan is paid.`)}
 ${manage(mark,'See both plans in Stripe')}${local}`;
-  return page({title:selling?'Remote access':'Billing',body:html`${selling && !twice?heading('Remote access','Choose a plan. Using Cassist at home does not need one.'):heading('Billing','Your plan for remote access.')}
+  return page({title:selling?'Remote access':'Billing',body:html`${selling && !twice?html`<div class="title">${route}<h1>Remote access</h1><p>${benefits}</p></div>`:heading('Billing','Your plan for remote access.')}
 ${error?html`<div role="alert">${note('bad',chosen===null?'That did not work':'No new purchase was made',billingMessage(error),'problem')}</div>`:''}
 ${body}`});
 }
