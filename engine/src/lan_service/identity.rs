@@ -1,3 +1,7 @@
+use crate::{
+    clock::Time,
+    lan::{ClockSample, PairingError},
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::{
     crypto::ring::sign::any_supported_type,
@@ -11,6 +15,7 @@ use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard},
+    time::Duration,
 };
 use tokio_rustls::TlsAcceptor;
 use x509_parser::parse_x509_certificate;
@@ -26,6 +31,7 @@ pub(super) struct Identity {
     /// Of the origin.
     port: u16,
     certificates: Arc<Certificates>,
+    time: Time,
     /// `None` if it listens on one address.
     everywhere: Option<Everywhere>,
 }
@@ -295,6 +301,7 @@ impl Identity {
             address,
             authority: authority.to_owned(),
             port,
+            time: Time::new(Duration::ZERO),
             certificates: Arc::new(Certificates {
                 own: RwLock::new(Own {
                     certified: None,
@@ -406,7 +413,8 @@ impl Identity {
         leaf: CertificateDer<'static>,
         key: &PrivateKeyDer<'static>,
     ) -> io::Result<(Self, TlsAcceptor)> {
-        Self::configure_with(address, origin, leaf, key, Arc::default())
+        let time = Time::new(Duration::ZERO);
+        Self::configure_with(address, origin, leaf, key, Arc::default(), time)
     }
 
     pub(super) fn configure_with(
@@ -415,12 +423,13 @@ impl Identity {
         leaf: CertificateDer<'static>,
         key: &PrivateKeyDer<'static>,
         web: Arc<WebName>,
+        time: Time,
     ) -> io::Result<(Self, TlsAcceptor)> {
         if key.secret_der().len() > 8 * 1024 {
             return Err(bad("local key too large"));
         }
         let mut identity = Self::public(address, origin, &leaf)?;
-        identity.check_now()?;
+        identity.time = time;
         let signing = any_supported_type(key).map_err(|_| bad("invalid local signing key"))?;
         let certified = CertifiedKey::new(vec![leaf], signing);
         certified
@@ -448,12 +457,9 @@ impl Identity {
         Ok((identity, TlsAcceptor::from(Arc::new(tls))))
     }
 
-    fn check_now(&self) -> io::Result<()> {
-        let now = super::ClockSample::now().map_err(|_| bad("local clock unavailable"))?;
-        if !self.valid_at(now.unix_seconds) {
-            return Err(bad("local certificate is not currently valid"));
-        }
-        Ok(())
+    /// The time that this service goes by. Take it with the authority locked.
+    pub(super) fn now(&self) -> Result<ClockSample, PairingError> {
+        self.time.sample()
     }
 
     /// Shows another certificate of the same key from the next handshake on. Paired
@@ -463,7 +469,6 @@ impl Identity {
         if new.pin != self.pin {
             return Err(bad("the renewed certificate has another key"));
         }
-        new.check_now()?;
         let certificates = &self.certificates;
         let mut own = certificates
             .own
@@ -485,7 +490,8 @@ impl Identity {
         shown.is_some_and(|shown| shown.cert.first() == Some(leaf))
     }
 
-    /// When it begins and ends, in Unix seconds. With several, the time that they share.
+    /// When it begins and ends, in Unix seconds. With several, the time that they share. Only
+    /// for a renewal: no answer depends on it, as each device judges the certificate itself.
     pub(super) fn validity(&self) -> (i64, i64) {
         let own = self.certificates.own().validity;
         let Some(everywhere) = &self.everywhere else {
@@ -523,13 +529,6 @@ impl Identity {
         let digest = Sha256::digest(certified.cert.first()?);
         let pairs: Vec<_> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
         Some(pairs.join(":"))
-    }
-
-    /// Whether it has not ended. If it begins later, the clock here is behind, and the
-    /// devices, whose clocks are right, still accept it.
-    pub(super) fn valid_at(&self, unix_seconds: u64) -> bool {
-        let until = self.certificates.own().validity.1;
-        i64::try_from(unix_seconds).is_ok_and(|now| now <= until)
     }
 
     pub(super) fn accepts_sni(&self, sni: Option<&str>) -> bool {
@@ -734,6 +733,38 @@ fn canonical_dns(host: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Only the renewal looks at the dates of the certificate. Whoever needs them somewhere
+    /// else has to say here why nobody is refused by them.
+    #[test]
+    fn no_answer_depends_on_the_dates_of_the_certificate() {
+        let source = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lan_service"));
+        let mut folders = vec![source.to_owned(), source.with_extension("rs")];
+        let mut found = Vec::new();
+        while let Some(path) = folders.pop() {
+            if path.is_dir() {
+                folders.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let name = path.display().to_string();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let words = ["validity()", "not_before", "not_after", "valid_at"];
+            if !name.contains("tests") && words.iter().any(|word| text.contains(word)) {
+                found.push(name.split("/src/").nth(1).unwrap().to_owned());
+            }
+        }
+        found.sort_unstable();
+        let expected = [
+            // For the owner of the service, who renews it.
+            "lan_service.rs",
+            // Where they are read.
+            "lan_service/identity.rs",
+            // Tells that owner that it does not fit the clock.
+            "lan_service/pairing.rs",
+        ];
+        assert_eq!(found, expected);
+    }
+
     #[test]
     fn rejects_noncanonical_origin_spellings() {
         for good in [
@@ -795,7 +826,8 @@ mod tests {
         let configure = |origin: &str, port| {
             let address = SocketAddr::new([192, 168, 1, 20].into(), port);
             let web = Arc::clone(&web);
-            Identity::configure_with(address, origin, own.clone(), &own_key, web)
+            let time = Time::new(Duration::ZERO);
+            Identity::configure_with(address, origin, own.clone(), &own_key, web, time)
                 .unwrap()
                 .0
         };

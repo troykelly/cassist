@@ -96,8 +96,22 @@ class StartTest(unittest.TestCase):
                 self.do("reset", "--quiet", "--hard", "HEAD^")
 
     def test_files_outside_release_are_never_loaded(self):
-        names = ("sitecustomize.py", "usercustomize.py", "conftest.py", "json.py", "argparse.py", "release.py", "x.pth")
+        names = ("sitecustomize.py", "usercustomize.py", "conftest.py", "release.py", "x.pth", "docs/json.py")
         self.reached(self.commit(dict.fromkeys(names, PLANTED)))
+
+    def test_names_that_a_tool_would_load(self):
+        for path, named in (("zipfile.py", "zipfile.py"), ("json.py", "json.py"), ("textwrap/__init__.py", "textwrap"),
+                            ("hashlib.cpython-313-x86_64-linux-gnu.so", "hashlib.cpython-313-x86_64-linux-gnu.so"),
+                            ("zlib.so", "zlib.so"), ("argparse", "argparse"),
+                            *((folder + name, folder + name) for folder in ("", "engine/", "engine/src/x/")
+                              for name in ("rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml", ".cargo/config"))):
+            with self.subTest(path=path):
+                self.refused_before(self.commit({path: PLANTED}), f"a tool could load this by its name: {named}$")
+                self.do("reset", "--quiet", "--hard", "HEAD^")
+
+    def test_attributes_may_be_committed(self):
+        """The build compares its checkout with the commit, so they cannot change anything unnoticed."""
+        self.reached(self.commit({".gitattributes": "graph.json merge=synthetic\n"}))
 
     def test_working_copy_is_never_loaded(self):
         for path in ("release/versions.py", "release/flow/run.py", "release/flow/start.py", "release/versions/__init__.py"):

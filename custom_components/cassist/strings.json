@@ -19,9 +19,14 @@
         "description": "Pairing worked, but Home Assistant could not open the player. Check that the music computer is on and the player is running. Then select **Try again**.",
         "submit": "Try again"
       },
+      "no_access": {
+        "title": "Paired, but no access now",
+        "description": "Pairing worked and Cassist answers, but it gives this device no access now. You do not need a new code. Keep this window open and select **Try again** within 30 minutes. If you close it, you need a new code.",
+        "submit": "Try again"
+      },
       "reauth_removed": {
-        "title": "Access no longer works",
-        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "title": "Access no longer works: {name}",
+        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for about 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "[%key:component::cassist::config::step::user::data::address%]",
           "code": "[%key:component::cassist::config::step::user::data::code%]"
@@ -54,9 +59,10 @@
       "invalid_code": "This code is not complete. Copy all of it and paste it again.",
       "code_refused": "The player did not accept this code. It is wrong, too old or already used. Get a new one with the command above.",
       "cannot_reach": "No answer from this address. Check that the music computer is on, the player is running and both are on your network. The code was not used, so you can paste it again.",
-      "not_confirmed": "Could not confirm that this is your player, so nothing was sent to it. Check the address, and the date and time on both devices.",
+      "not_confirmed": "Could not confirm that this is your player, so nothing was sent to it. Get a new code from the player and try again. If it happens again, another device may have this address.",
       "other_player": "This code is from a different player. If you set up the player again from the start, remove it from Home Assistant and add it as new.",
       "still_closed": "Still no answer. Check the music computer, then try again.",
+      "still_no_access": "Still no access. Try again in a few minutes.",
       "address_mismatch": "This address does not belong to the code. The code was not used. Copy both from the player again."
     },
     "abort": {
@@ -70,7 +76,7 @@
       "no_player_again": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**."
     },
     "create_entry": {
-      "default": "Paired. The pairing stays valid while it is used. It ends 90 days after the last use, or when you remove it on the computer that plays."
+      "default": "Paired. The pairing stays valid while it is used. It ends about 90 days after the last use, or when you remove it on the computer that plays."
     }
   },
   "issues": {
@@ -80,12 +86,12 @@
         "step": {
           "confirm": {
             "title": "Cannot confirm your player",
-            "description": "The device at the saved address did not prove that it is {name}. Home Assistant sent it nothing and stopped connecting.\n\n- **Same address:** check the date and time on both devices, then select **Try again**.\n- **New address:** go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.\n- **Player set up again from the start:** remove it from Home Assistant and add it as new.",
+            "description": "The device at the saved address did not prove that it is {name}. Home Assistant sent it nothing and stopped connecting.\n\n- **Same address:** select **Try again**.\n- **New address:** go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.\n- **Player set up again from the start:** remove it from Home Assistant and add it as new.",
             "submit": "Try again"
           }
         },
         "error": {
-          "still_not_confirmed": "Still not confirmed, and nothing was sent. Check the address, date and time, or pair again with Reconfigure.",
+          "still_not_confirmed": "Still not confirmed, and nothing was sent. Check the address, or pair again with Reconfigure.",
           "no_answer": "No answer from the saved address. Check that the music computer is on and the player is running."
         }
       }
@@ -233,6 +239,8 @@
           "not_confirmed": "Not connected. See Repairs",
           "update_needed": "Cassist versions do not match. Update both",
           "no_answer": "No answer. Check the player, then reload Cassist",
+          "limit_unknown": "No access. This Cassist does not know our limits",
+          "no_access_now": "This device has no access now",
           "failed_missing": "File is gone. Choose another",
           "failed_no_permission": "File may not be read. Change its permissions",
           "failed_not_playable": "Not a playable file. Choose another",

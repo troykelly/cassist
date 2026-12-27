@@ -54,6 +54,21 @@ public final class PairingClientTest {
         assertTrue(client.sent());
     }
 
+    /** The clock of the engine or of this phone is wrong: the certificate has ended, or begins later. */
+    @Test public void pairsWhateverTheDatesOfTheCertificateAre() throws Exception {
+        for (String begins : new String[]{"-30d", "+30d"}) {
+            stop();
+            player = new PairingPlayer(new PairingPlayer.Identity(TEMPORARY.newFolder(), begins));
+            client = new PairingClient(PairingPlayer.loopback());
+            pairs(PairingPlayer.receipt());
+        }
+    }
+
+    /** The value is an estimate by a clock that can be wrong. */
+    @Test public void pairsWithAnEndInThePast() throws Exception {
+        pairs(PairingPlayer.receipt(1));
+    }
+
     @Test public void waitsForASaveThatGoesOn() throws Exception { pairs(PairingPlayer.SAVING, PairingPlayer.receipt()); }
 
     @Test public void waitsForAPlace() throws Exception { pairs(PairingPlayer.BUSY, PairingPlayer.receipt()); }

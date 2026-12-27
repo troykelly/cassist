@@ -10,19 +10,19 @@ use super::{
     addresses::{self, NoHome, Reachable},
     announce::{self, Announced},
     audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
-    backup::{spool, Archive},
     identity::{self, Access, Folder, When},
-    protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
+    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, RemovedEntry, Response},
     server::thread_builder,
     volume::Saved,
     LanListener, LanOptions,
 };
 use crate::{
     cards::{self, Cards},
+    clock::{self, Time, Trust},
     lan::{
-        last_used, AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused,
-        ControllerId, GrantId, PairedController, PairingError, Permission, RedeemError, Removals,
-        GRANT_SECS, MAX_PAIRINGS,
+        AccessList, AccessReason, AccessRefused, AccessState, CodeRefused, ControllerId, GrantId,
+        NoAccess, PairedController, PairingError, Permission, RedeemError, Removals, GRANT_SECS,
+        MAX_PAIRINGS,
     },
     lan_service::{
         networks::{self, Networks},
@@ -48,7 +48,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, watch, Semaphore},
+    sync::{oneshot, watch},
     time::{sleep, timeout, Instant},
 };
 use zeroize::Zeroizing;
@@ -88,9 +88,6 @@ const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
 /// The system had no thread to spare, which can pass within moments.
 const NO_THREAD: &str = "lan_no_thread";
-const CLOCK_WRONG: &str = "identity_clock_wrong";
-const CLOCK_AHEAD: &str = "pairing_clock_ahead";
-const STORED_CLOCK_AHEAD: &str = "pairing_stored_clock_ahead";
 const UNAVAILABLE: &str = "lan_unavailable";
 /// It was in use, or its disk was slow, when the player had to start. Lasts until
 /// the next start.
@@ -132,8 +129,8 @@ const SLOW_SAVE: Duration = Duration::from_secs(3);
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
 /// Between two tries to save the certificates of the addresses.
 const LONGEST_SAVE_PAUSE: Duration = Duration::from_secs(60 * 60);
-/// A clock before this was never set.
-const EARLIEST_CLOCK: u64 = crate::BUILT;
+
+const DAY: u64 = 24 * 60 * 60;
 
 struct Timing {
     /// How long the player waits at its start for each lock and for the state
@@ -155,37 +152,9 @@ struct Timing {
     /// For how long the clock must have gone on without a jump before that. Otherwise,
     /// one that is years ahead for a moment would lock devices out.
     steady: Duration,
-    /// The same before a start replaces a certificate that seems to have ended.
+    /// The same before the clock is believed at all, and so before a certificate is replaced
+    /// that the clock calls ended or too early.
     settled: Duration,
-}
-
-/// Notices if the clock jumps, by the time since the computer started, which goes on
-/// while it sleeps.
-#[derive(Default)]
-struct Clock {
-    /// The clock and that time when both were first seen, or since the last jump.
-    since: Option<(u64, Duration)>,
-    has_jumped: bool,
-}
-
-impl Clock {
-    /// Looks at both now. Returns for how long they have gone on together.
-    fn look(&mut self, now: u64, up: Duration) -> Duration {
-        const JUMP: u64 = 60 * 60;
-        // Before this it was never set, so its first jump is none.
-        if now < EARLIEST_CLOCK {
-            return Duration::ZERO;
-        }
-        if let Some((then, start)) = self.since {
-            let passed = up.saturating_sub(start);
-            if now.abs_diff(then + passed.as_secs()) <= JUMP {
-                return passed;
-            }
-            self.has_jumped = true;
-        }
-        self.since = Some((now, up));
-        Duration::ZERO
-    }
 }
 
 const TIMING: Timing = Timing {
@@ -197,7 +166,7 @@ const TIMING: Timing = Timing {
     look_again: Duration::from_secs(60),
     look_at_certificate: Duration::from_secs(24 * 60 * 60),
     steady: Duration::from_secs(20 * 60 * 60),
-    settled: Duration::from_secs(10 * 60),
+    settled: clock::SETTLED,
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -209,12 +178,6 @@ fn may_pass(category: &str) -> bool {
             | LISTENER_FAILED
             | SERVICE_ENDED
             | NO_THREAD
-            // Many small computers have no battery for their clock. It is right
-            // once the time has come over the network, often after this start.
-            // The other two compare it with the time in the saved pairings.
-            | CLOCK_WRONG
-            | CLOCK_AHEAD
-            | STORED_CLOCK_AHEAD
             | IDENTITY_IN_USE
             | STORE_IN_USE
             // The first save of a start. The disk can have room again a minute later, and
@@ -247,11 +210,8 @@ const SYSTEM: System = System {
     settle: identity::Unsettled::settle,
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
-    now: || ClockSample::now().ok().map(|now| now.unix_seconds),
-    up: || {
-        let clock = nix::time::ClockId::CLOCK_BOOTTIME;
-        clock.now().map_or(Duration::ZERO, Duration::from)
-    },
+    now: clock::system_clock,
+    up: clock::running,
 };
 
 enum Source {
@@ -377,11 +337,6 @@ pub(crate) struct Lan {
     moved_with: Arc<AtomicU32>,
     /// The private directory of the socket.
     runtime: PathBuf,
-    /// The time and the pairings of the backup that was handed over last, until the
-    /// command says that it is on a disk.
-    exported: Mutex<Option<HandedOver>>,
-    /// For `status`: see `full_report`.
-    looks: Arc<Semaphore>,
     /// Locked exclusively while the state folder is opened, and then shared with
     /// every helper. `None` if it could not be made.
     barrier: Option<File>,
@@ -403,7 +358,7 @@ pub(crate) struct Lan {
     web: Arc<WebName>,
     /// Whom any service of this process has removed, for the next one.
     removals: Arc<Removals>,
-    clock: Arc<Mutex<Clock>>,
+    time: Time,
     certifying: tokio::sync::Mutex<()>,
     /// For announcements. See `reachable`.
     reachable: watch::Sender<Vec<Reachable>>,
@@ -423,11 +378,6 @@ pub(crate) struct Lan {
 }
 
 type Claimed = Result<Arc<Folder>, &'static str>;
-
-struct HandedOver {
-    time: u64,
-    pairings: Option<Zeroizing<Vec<u8>>>,
-}
 
 enum Phase {
     Starting,
@@ -450,8 +400,6 @@ impl Running {
     fn trouble(&self) -> Option<&'static str> {
         if self.service.is_terminated() {
             Some(SERVICE_ENDED)
-        } else if !self.service.certificate_fits() {
-            Some(CLOCK_WRONG)
         } else {
             None
         }
@@ -559,11 +507,17 @@ pub(crate) struct AccessDevice {
     /// The device chose it. Cleaned, and can be empty.
     pub(crate) name: String,
     pub(crate) right: Permission,
-    pub(crate) paired_at: u64,
-    /// `None` if it was never used.
+    /// `None` if the clock was not set then.
+    pub(crate) paired_at: Option<u64>,
+    pub(crate) used: bool,
+    /// Only if a clock was believed at that moment.
     pub(crate) last_used: Option<u64>,
+    /// Whole days without a use until it ends.
+    pub(crate) ends_after_days: u64,
     /// It has no access any more, but a restart may bring it back.
     pub(crate) removed: bool,
+    /// Why it has none, although nobody has removed it.
+    pub(crate) no_access: Option<NoAccess>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,7 +555,6 @@ pub(crate) enum AccessTrouble {
     Starting,
     /// A device is being paired just now. Try again in a moment.
     Saving,
-    Clock,
     /// The pairings cannot be used, or network control failed.
     Pairings,
     /// No place for another device.
@@ -615,7 +568,6 @@ impl From<Refusal> for AccessTrouble {
     fn from(refusal: Refusal) -> Self {
         match refusal.error {
             "lan_starting" => Self::Starting,
-            "clock_not_set" | "clock_behind" | "certificate_renewing" => Self::Clock,
             "pairing_no_place" => Self::Full,
             HOME_UNKNOWN | NO_HOME | NO_PRIVATE_ADDRESS => Self::Network,
             _ => Self::Pairings,
@@ -672,7 +624,7 @@ impl Off {
             reason: Some(reason.to_owned()),
             address: None,
             fingerprint: None,
-            last_backup: None,
+            unsaved_removal: false,
             cards: Vec::new(),
             closed: Vec::new(),
             saw: Vec::new(),
@@ -713,6 +665,7 @@ impl Lan {
         system: System,
         log: Log,
     ) -> Self {
+        let time = Time::with(timing.settled, system.now, system.up);
         Self {
             source,
             state,
@@ -725,8 +678,6 @@ impl Lan {
             latest_code: Mutex::default(),
             moved_with: Arc::default(),
             runtime: PathBuf::new(),
-            exported: Mutex::default(),
-            looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: Mutex::default(),
             volume: Arc::default(),
@@ -736,7 +687,7 @@ impl Lan {
             phase: Mutex::new(Phase::Starting),
             web: Arc::default(),
             removals: Arc::default(),
-            clock: Arc::default(),
+            time,
             certifying: tokio::sync::Mutex::default(),
             reachable: watch::Sender::default(),
             networks: Arc::default(),
@@ -1085,7 +1036,7 @@ impl Lan {
         let player = Arc::clone(player);
         let web = Arc::clone(&self.web);
         let removals = Arc::clone(&self.removals);
-        let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
+        let time = self.time.clone();
         let everywhere = address.ip().is_unspecified();
         let cards = everywhere.then(|| self.cards().clone());
         let last_own = Arc::clone(&self.last_own);
@@ -1115,13 +1066,6 @@ impl Lan {
                 listener()
             };
             let folder = claimed.unwrap_or_else(|| unclaimed(&state, owner))?;
-            // A clock that jumped for a moment must not cost devices the certificate that
-            // is still right for them. It is tried again soon.
-            let now = (system.now)().unwrap_or(0);
-            let is_unsettled = {
-                let mut clock = lock(&clock);
-                clock.look(now, (system.up)()) < settled && clock.has_jumped
-            };
             // With all addresses, any of them will do for the first certificate. Keep the
             // one that is there.
             let own = cards.as_ref().map(|cards| {
@@ -1135,9 +1079,6 @@ impl Lan {
                 (cards.clone(), own, first)
             });
             let certified = own.as_ref().map_or(address.ip(), |(_, _, first)| *first);
-            if is_unsettled && folder.has_ended(certified, now) {
-                return Err(CLOCK_WRONG);
-            }
             let address = SocketAddr::new(certified, address.port());
             let own = own.map(|(cards, own, _)| {
                 let mut known = lock(&networks);
@@ -1157,7 +1098,7 @@ impl Lan {
                 (cards, own, networks, listens)
             });
             let mut running = open(
-                folder, address, own, system.now, &player, web, &removals, listener, &log,
+                folder, address, own, time, &player, web, &removals, listener, &log,
             )?;
             // Only for one address. With all of them, `address` is only the one in the first
             // certificate, which this computer may not have any more.
@@ -1207,8 +1148,6 @@ impl Lan {
         }
         let category = tokio::select! {
             () = service.terminated() => SERVICE_ENDED,
-            // The clock was changed after the certificate was made.
-            () = service.certificate_unfit() => CLOCK_WRONG,
             () = self.opened_again() => STATE_OPENED,
             category = self.keep_certificate(&service, Arc::clone(&folder)) => category,
             never = self.follow_cards(&service, folder) => match never {},
@@ -1227,65 +1166,66 @@ impl Lan {
     /// and without ending a connection. Never returns: a failure is tried again.
     async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
         let mut said = None;
+        // The start replaces none unless the clock is believed already. A computer that is on
+        // for some hours each day has no other time for it than this.
+        let mut is_first = true;
         loop {
-            let begun = |now: u64| {
-                let from = service.certificate_validity().0;
-                i64::try_from(now).is_ok_and(|now| now >= from)
+            let fits = |now: u64| {
+                let (from, until) = service.certificate_validity();
+                i64::try_from(now).is_ok_and(|now| (from..=until).contains(&now))
             };
-            let look = || {
-                let now = (self.system.now)().unwrap_or(0);
-                (now, lock(&self.clock).look(now, (self.system.up)()))
+            // Browsers refuse one that does not fit, so that cannot wait for a day.
+            let pause = match is_first {
+                true => self.timing.settled.min(self.timing.look_at_certificate),
+                false => self.timing.look_at_certificate,
             };
-            // Devices refuse one that begins later, so that cannot wait for a day.
-            let is_early = tokio::select! {
-                () = sleep(self.timing.look_at_certificate) => false,
-                () = service.certificate_early() => true,
+            let is_unfit = tokio::select! {
+                () = sleep(pause) => false,
+                () = service.certificate_unfit() => true,
             };
-            if is_early {
-                look();
-                sleep(self.timing.settled).await;
+            if is_unfit {
+                // Only what is missing: the clock was watched before that too.
+                let (_, steady) = self.time.steady();
+                sleep(self.timing.settled.saturating_sub(steady)).await;
             }
-            let (now, steady) = look();
-            // If the clock is behind after all, devices still accept what is made then,
-            // unless it is behind by more than the certificate lives.
-            let needed = match begun(now) {
+            let (now, steady) = self.time.steady();
+            let needed = match fits(now) && !is_first {
                 true => self.timing.steady,
                 false => self.timing.settled,
             };
-            if steady < needed || !Folder::is_due(service.certificate_validity(), now) {
-                continue;
-            }
+            is_first = is_first && steady < needed && !is_unfit;
             let (address, validity) = service.own_certificate();
-            let is_everywhere = service.local_addr().ip().is_unspecified();
-            if is_everywhere && !Folder::is_due(validity, now) {
-                let failed = self
-                    .certify_all(service, &folder, When::Renewal)
-                    .await
-                    .err();
-                if let Some(category) = failed.filter(|_| said != failed) {
-                    self.log.say(category);
-                }
-                said = failed;
+            let is_own_due = Folder::is_due(validity, now);
+            let is_due = is_own_due || Folder::is_due(service.certificate_validity(), now);
+            if steady < needed || !is_due {
                 continue;
             }
-            let own = Arc::clone(&folder);
-            let loaded = on_a_thread(move || own.renew(address, now)).await;
-            let mut failed = match loaded {
-                Ok(Ok(leaf)) => {
-                    let shown = service.renew_certificate(leaf.into());
-                    shown.is_err().then_some(UNAVAILABLE)
-                }
-                Ok(Err(error)) => Some(error.category()),
-                Err(error) => Some(error.category()),
-            };
-            if is_everywhere {
-                let others = self.certify_all(service, &folder, When::Renewal).await;
+            // From here on, only this `now` counts. The clock can jump at any moment.
+            let mut failed = None;
+            if is_own_due {
+                let own = Arc::clone(&folder);
+                let loaded = on_a_thread(move || own.renew(address, now)).await;
+                failed = match loaded {
+                    Ok(Ok(leaf)) => {
+                        let shown = service.renew_certificate(leaf.into());
+                        shown.is_err().then_some(UNAVAILABLE)
+                    }
+                    Ok(Err(error)) => Some(error.category()),
+                    Err(error) => Some(error.category()),
+                };
+            }
+            if service.local_addr().ip().is_unspecified() {
+                let others = self.certify_all(service, &folder, Some(now)).await;
                 failed = failed.or(others.err());
             }
             if let Some(category) = failed.filter(|_| said != failed) {
                 self.log.say(category);
             }
             said = failed;
+            // One that does not fit is told every second, and a full disk stays full.
+            if is_unfit {
+                sleep(self.timing.settled).await;
+            }
         }
     }
 
@@ -1309,7 +1249,7 @@ impl Lan {
                 let _ = self.log.0.try_send(Line::Text(PUBLIC_CARD.into()));
             }
             is_told = shuts_out;
-            let failed = self.certify_all(service, &folder, When::Change).await.err();
+            let failed = self.certify_all(service, &folder, None).await.err();
             if let Some(category) = failed.filter(|_| said != failed) {
                 self.log.say(category);
             }
@@ -1435,12 +1375,13 @@ impl Lan {
         Ok((leaves.len(), own))
     }
 
-    /// Shows a certificate at each present address, and at no other one.
+    /// Shows a certificate at each present address, and at no other one. `renewal` is the time
+    /// for one, by a clock that the caller has watched for long enough.
     async fn certify_all(
         &self,
         service: &LocalService,
         folder: &Arc<Folder>,
-        when: When,
+        renewal: Option<u64>,
     ) -> Result<(), &'static str> {
         let _one_at_a_time = self.certifying.lock().await;
         let mut cards = self.cards().clone();
@@ -1459,14 +1400,18 @@ impl Lan {
         stable.sort_unstable();
         let is_saved = !*self.unsaved.borrow() && *lock(&self.stored_for) == stable;
         // `own` is in use already, as all addresses have their certificates.
-        if is_same && is_saved && when == When::Change {
+        if is_same && is_saved && renewal.is_none() {
             if own.is_some() {
                 self.note_own(service, before, own);
             }
             return Ok(());
         }
 
-        let (folder, now) = (Arc::clone(folder), (self.system.now)().unwrap_or(0));
+        let folder = Arc::clone(folder);
+        let (when, now) = match renewal {
+            Some(now) => (When::Renewal, (now, true)),
+            None => (When::Change, dated(&self.time)),
+        };
         let mut made = pin!(on_a_thread(move || {
             folder.certify_all(&wanted, &shown, when, now)
         }));
@@ -1605,6 +1550,8 @@ impl Lan {
             .map(|address| format!("https://{address}"));
         let (mut fingerprint, mut cards, mut saw) = (None, Vec::new(), Vec::new());
         let mut closed = Vec::new();
+        // Of any service of this process: a start could still bring them back.
+        let unsaved_removal = !self.removals.is_empty();
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some(self.explain(category).to_owned())),
@@ -1636,7 +1583,7 @@ impl Lan {
             reason,
             address,
             fingerprint,
-            last_backup: None,
+            unsaved_removal,
             cards,
             closed,
             saw,
@@ -1740,11 +1687,12 @@ impl Lan {
             id: entry.controller_id,
             name: entry.name.clone(),
             right: entry.permission,
-            paired_at: entry.paired_at_unix_seconds,
-            last_used: entry
-                .used
-                .then(|| last_used(entry.paired_at_unix_seconds, entry.expires_at_unix_seconds)),
+            paired_at: Some(entry.paired_at_unix_seconds).filter(|at| *at > 0),
+            used: entry.used,
+            last_used: entry.last_used_at_unix_seconds,
+            ends_after_days: entry.ends_after_seconds / DAY,
             removed,
+            no_access: entry.no_access,
         };
         let lists = self.with_service(|running| running.service.all_controllers().map_err(refusal));
         let (removed, paired) = lists.map_err(AccessTrouble::from)?;
@@ -1796,24 +1744,12 @@ impl Lan {
         })
     }
 
-    /// Whether a code could be used now.
+    /// Whether a code could be used now. The clock has no say in it, nor have the dates of the
+    /// certificate: a device that has the code looks at the key.
     fn may_pair(&self, running: &Running) -> Result<(), Refusal> {
         let service = &running.service;
         if !service.offers_player() {
             return Err(NOT_OFFERED.into());
-        }
-        if (self.system.now)().is_none_or(|now| now < EARLIEST_CLOCK) {
-            return Err("clock_not_set".into());
-        }
-        // Devices would refuse such a certificate. It is made again within minutes.
-        let from = service.certificate_validity().0;
-        let now = (self.system.now)().and_then(|now| i64::try_from(now).ok());
-        if now.is_some_and(|now| now < from) {
-            return Err("certificate_renewing".into());
-        }
-        // The same check as when a device uses the code: it would be refused.
-        if service.pairing_health().map_err(refusal)?.clock_behind {
-            return Err("clock_behind".into());
         }
         if let Some(why) = self.no_home(running) {
             return Err(why.into());
@@ -1853,7 +1789,6 @@ impl Lan {
             code,
             expires_in_seconds: GRANT_SECS,
             new_key,
-            clock_warning: false, // A wrong clock gets no code at all.
         })
     }
 
@@ -1883,8 +1818,13 @@ impl Lan {
     fn list(&self, stuck: bool) -> Response {
         let latest = *self.latest_code();
         respond(self.with_service(|running| {
-            let controllers = running.service.paired_controllers().map_err(refusal)?;
+            let (removed, controllers) = running.service.all_controllers().map_err(refusal)?;
             let health = running.service.pairing_health().map_err(refusal)?;
+            let was_off_since = health.was_off_since;
+            let removed = removed.into_iter().map(|entry| RemovedEntry {
+                number: entry.number,
+                name: entry.name,
+            });
             let mut health = health_names(&health, controllers.len(), stuck);
             let moved_with = self.moved_with.load(Ordering::Relaxed);
             if controllers.iter().any(|entry| entry.number <= moved_with) {
@@ -1892,6 +1832,8 @@ impl Lan {
             }
             Ok(LanAnswer::Paired {
                 health,
+                removed: removed.collect(),
+                was_off_since,
                 pairings: controllers
                     .iter()
                     .map(|controller| PairingEntry {
@@ -1901,114 +1843,14 @@ impl Lan {
                         claims: controller.claims,
                         used: controller.used,
                         paired_at: controller.paired_at_unix_seconds,
-                        expires_at: controller.expires_at_unix_seconds,
+                        last_used: controller.last_used_at_unix_seconds,
+                        ends_after_days: controller.ends_after_seconds / DAY,
                         latest_code: latest == Some(controller.grant_id),
+                        no_access: controller.no_access,
                     })
                     .collect(),
             })
         }))
-    }
-
-    /// The report with the last backup, which needs the disk. Left out if that is
-    /// slow, as `status` must always answer.
-    pub(crate) async fn full_report(&self) -> Option<LanReport> {
-        let mut report = self.report()?;
-        if let Some(folder) = self.folder() {
-            // One look at a time, or they would pile up on a disk that hangs.
-            let look = Arc::clone(&self.looks)
-                .try_acquire_owned()
-                .ok()
-                .map(|permit| {
-                    on_a_thread(move || {
-                        let found = folder.last_backup();
-                        drop(permit);
-                        found
-                    })
-                });
-            let found = match look {
-                Some(look) => timeout(Duration::from_millis(200), look).await.ok(),
-                None => None,
-            };
-            // Left out if nobody can tell now.
-            report.last_backup = match found.and_then(Result::ok) {
-                Some(Ok(Some((time, pairings_changed)))) => Some(LastBackup {
-                    time: Some(time),
-                    pairings_changed,
-                }),
-                Some(Ok(None)) => Some(LastBackup {
-                    time: None,
-                    pairings_changed: false,
-                }),
-                Some(Err(_)) | None => None,
-            };
-        }
-        Some(report)
-    }
-
-    /// The backup of that time is safely on a disk.
-    pub(crate) async fn backed_up(&self, time: u64) -> Response {
-        // Another backup may have been handed over since. That one stays.
-        let made = lock(&self.exported).take_if(|made| made.time == time);
-        let folder = self.with_service(|running| Ok(Arc::clone(&running.folder)));
-        let noted = match (made, folder) {
-            (Some(HandedOver { pairings, .. }), Ok(folder)) => {
-                on_a_thread(move || {
-                    let pairings = pairings.as_ref().map(|bytes| bytes.as_slice());
-                    folder.note_backup(time, pairings).is_ok()
-                })
-                .await
-            }
-            _ => Ok(false),
-        };
-        respond(match noted {
-            Ok(true) => Ok(LanAnswer::Backup {}),
-            _ => Err("backup_not_noted".into()),
-        })
-    }
-
-    /// Writes everything that a restore needs into the file that the command made.
-    pub(crate) async fn backup(&self, file: String) -> Response {
-        respond(self.save_and_export(file).await)
-    }
-
-    async fn save_and_export(&self, file: String) -> Result<LanAnswer, Refusal> {
-        const NOT_MADE: &str = "backup_not_made";
-        let end = Instant::now() + REMOVAL_WAIT;
-        // Before the save: whatever is removed after this can be in it.
-        let time = (self.system.now)().filter(|now| *now >= EARLIEST_CLOCK);
-        let time = time.ok_or("clock_not_set")?;
-        // A device that was removed must not be in it.
-        let (save, folder) = self.with_service(|running| {
-            let save = running.service.save_pairings(Self::reopen(running));
-            Ok((save.map_err(refusal)?, Arc::clone(&running.folder)))
-        })?;
-        if !matches!(saved_by(save, end).await, RemovalSave::Saved) {
-            return Err("backup_pairings_not_saved".into());
-        }
-        let (runtime, owner) = (self.runtime.clone(), self.owner);
-        let written = on_a_thread(move || -> Result<_, &'static str> {
-            let archive = Archive {
-                time,
-                content: folder.export().map_err(identity::Error::category)?,
-            };
-            let content = archive.encode()?;
-            let mut file = spool::take(&runtime, &file, owner).map_err(|_| NOT_MADE)?;
-            // For example, the memory is full. The file is gone with this process and
-            // the command, and the command reports nothing.
-            file.write_all(&content)
-                .map_err(|_| "backup_spool_failed")?;
-            Ok(archive.content.pairings)
-        });
-        let left = end.saturating_duration_since(Instant::now()) + SETTLE_WAIT;
-        match timeout(left, written).await {
-            Ok(Ok(Ok(pairings))) => {
-                *lock(&self.exported) = Some(HandedOver { time, pairings });
-                Ok(LanAnswer::Backup {})
-            }
-            // Network control itself still runs.
-            Ok(Ok(Err(category))) => Err(category.into()),
-            Ok(Err(_)) | Err(_) => Err(NOT_MADE.into()),
-        }
     }
 
     pub(crate) async fn unpair(&self, pairing: &str) -> Response {
@@ -2136,7 +1978,6 @@ fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<Strin
         (full, "storage_full"),
         (health.save_error.is_some() && !full, "save_failed"),
         (slow, "storage_slow"),
-        (health.clock_behind, "clock_behind"),
         (paired >= MAX_PAIRINGS, "pairing_no_place"),
         (failed_pairing && !full, "pairing_failed"),
     ]
@@ -2182,6 +2023,14 @@ fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
     folder.map(Arc::new).map_err(identity::Error::category)
 }
 
+/// The clock, and whether it is believed.
+fn dated(time: &Time) -> (u64, bool) {
+    let now = time.sample();
+    now.map_or((0, false), |now| {
+        (now.unix_seconds, now.trust == Trust::Believed)
+    })
+}
+
 /// Opens the key and the store, and starts the service. Blocks on the disk,
 /// without a limit.
 #[allow(
@@ -2192,16 +2041,16 @@ fn open(
     folder: Arc<Folder>,
     address: SocketAddr,
     everywhere: Option<(watch::Receiver<Cards>, Option<IpAddr>, Networks, IpAddr)>,
-    now: fn() -> Option<u64>,
+    time: Time,
     player: &PlayerLink,
     web: Arc<WebName>,
     removals: &Arc<Removals>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
-    let now = now().ok_or(CLOCK_WRONG)?;
+    let (now, is_sure) = dated(&time);
     let identity = folder
-        .load(address.ip(), now)
+        .load(address.ip(), now, is_sure)
         .map_err(identity::Error::category)?;
     if identity.created {
         log.say("identity_key_created");
@@ -2221,6 +2070,7 @@ fn open(
             pairings,
             Some(player),
             web,
+            time,
             removals,
             listener,
         ),
@@ -2229,7 +2079,7 @@ fn open(
             // The network can change at any moment, also between two looks at it.
             let own = own.filter(|own| wanted.iter().any(|wanted| wanted.address == *own));
             let (leaves, failed) = folder
-                .certify_all(&wanted, &Vec::new(), When::Start, now)
+                .certify_all(&wanted, &Vec::new(), When::Start, (now, is_sure))
                 .map_err(identity::Error::category)?;
             if let Some(error) = failed {
                 log.say(error.category());
@@ -2248,7 +2098,7 @@ fn open(
             };
             let player = Some(player);
             LocalService::start_everywhere(
-                everywhere, leaf, key, pairings, player, web, removals, listener,
+                everywhere, leaf, key, pairings, player, web, time, removals, listener,
             )
         }
     };

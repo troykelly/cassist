@@ -138,11 +138,6 @@ impl Engine {
         self.request("GET /v1/capabilities", &headers, "").0
     }
 
-    /// The app socket, with the player extension that the reply must confirm.
-    fn open(&self, token: &str) -> Device {
-        self.open_with(token, "")
-    }
-
     /// `more` is one more header line that the engine must echo.
     fn open_with(&self, token: &str, more: &str) -> Device {
         let mut tls = self.connect(&self.pin).unwrap();
@@ -455,116 +450,6 @@ fn a_device_pairs_and_controls_the_running_player() {
         fixture.track(&format!("album/{name}.flac"), LONG);
     }
     pair_and_control(fixture, &address, 3_600_000);
-}
-
-/// The computer is lost. Its successor has the backup, and the device notices only
-/// that the player was away.
-#[test]
-fn a_paired_device_connects_again_after_a_restore() {
-    let (mut fixture, address) = networked();
-    fixture.wait("network control", |fixture| {
-        fixture.status()["lan"]["state"] == "running"
-    });
-    let none = json!({"time": null, "pairingsChanged": false});
-    fixture.wait("a look at the last backup", |fixture| {
-        fixture.status()["lan"]["lastBackup"] == none
-    });
-    let pair = |fixture: &Fixture| {
-        let engine = Engine::from_code(&code(fixture, &address, &["pair"]));
-        let (status, receipt) = engine.pair();
-        assert_eq!(status, 201);
-        let token = receipt["accessToken"].as_str().unwrap().to_owned();
-        (engine, token)
-    };
-    let (engine, kept) = pair(&fixture);
-    let (_, removed_before) = pair(&fixture);
-    let (_, removed_after) = pair(&fixture);
-    assert!(fixture.client(&["unpair", "2"]).0);
-
-    let file = fixture.path("player.backup");
-    let file = file.to_str().unwrap();
-    let (made, _, stderr) = fixture.client(&["backup", file]);
-    assert!(made, "{stderr}");
-    // Left out if the disk is slow at that moment.
-    let until = |changed: bool| {
-        fixture.wait("the last backup", |fixture| {
-            let last = &fixture.status()["lan"]["lastBackup"];
-            last["time"].is_u64() && last["pairingsChanged"] == changed
-        });
-    };
-    until(false);
-    assert!(fixture.client(&["unpair", "3"]).0);
-    until(true);
-    fixture.signal_server(Signal::SIGTERM);
-
-    let state = fixture.path("state");
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::remove_dir_all(&state).unwrap();
-    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
-    let state = state.to_str().unwrap();
-    let options = ["restore", "--state", state, "--with-pairings", file];
-    let (restored, stdout, stderr) = fixture.client(&options);
-    assert!(restored, "{stderr}");
-    assert!(stdout.contains("ID 1, control") && stdout.contains("ID 3, control"));
-    assert!(!stdout.contains("ID 2,"), "{stdout}");
-
-    fixture.start();
-    fixture.wait("network control again", |fixture| {
-        fixture.status()["lan"]["state"] == "running"
-    });
-    // The same key, which the device still has from its code, and the same token.
-    assert_eq!(engine.capabilities(&kept), 200);
-    let mut device = engine.open(&kept);
-    device.start_watch();
-    assert_eq!(device.shown["state"], "stopped");
-    // As the command warns: only what was removed before the backup stays so.
-    assert_eq!(engine.capabilities(&removed_before), 401);
-    assert_eq!(engine.capabilities(&removed_after), 200);
-    let (_, log) = fixture.signal_server(Signal::SIGTERM);
-    assert_eq!(log, "", "no new key");
-}
-
-/// The player answers only once a removal is saved, and saves again before it reads.
-#[test]
-fn a_removal_beside_a_backup_is_never_lost() {
-    let (fixture, address) = networked();
-    fixture.wait("network control", |fixture| {
-        fixture.status()["lan"]["state"] == "running"
-    });
-    for number in 1..=4 {
-        let engine = Engine::from_code(&code(&fixture, &address, &["pair"]));
-        assert_eq!(engine.pair().0, 201);
-        let file = fixture.path(&format!("{number}.backup"));
-        let id = number.to_string();
-        // A process of its own, and the removal beside it.
-        let mut backup = fixture.command();
-        backup.arg("backup").arg(&file);
-        backup.stdout(Stdio::null()).stderr(Stdio::piped());
-        let began = Instant::now();
-        let backup = backup.spawn().unwrap();
-        let (is_removed, _, unpair_said) = fixture.client(&["unpair", &id]);
-        let removal_took = began.elapsed();
-        let backup = backup.wait_with_output().unwrap();
-        let both_took = began.elapsed();
-        // Neither prints a secret there. Say which one failed, and why.
-        let backup_said = String::from_utf8_lossy(&backup.stderr);
-        assert!(
-            is_removed && backup.status.success(),
-            "round {number}\nunpair {is_removed} after {removal_took:?}: {unpair_said}\n\
-             backup {:?} after {both_took:?}: {backup_said}",
-            backup.status.code()
-        );
-        // Whatever this one holds, the next one does not hold the device.
-        let next = fixture.path(&format!("{number}.next"));
-        assert!(fixture.client(&["backup", next.to_str().unwrap()]).0);
-        fs::set_permissions(&next, fs::Permissions::from_mode(0o400)).unwrap();
-        let held = fs::read(&next).unwrap();
-        // Nor does any of them hold the secret of a code.
-        let grant = engine.grant.as_bytes();
-        assert!(!held.windows(grant.len()).any(|part| part == grant));
-        let id = format!("\"number\":{number},");
-        assert!(!held.windows(id.len()).any(|part| part == id.as_bytes()));
-    }
 }
 
 /// What the installation does, and then the first browser.

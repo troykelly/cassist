@@ -7,9 +7,9 @@
 use super::{
     client::ask,
     lan::NOT_FIRST,
-    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
+    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, RemovedEntry, Request},
 };
-use crate::lan::{last_used, GrantId, Permission};
+use crate::lan::{GrantId, NoAccess, Permission};
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -183,13 +183,8 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
                 code,
                 expires_in_seconds,
                 new_key,
-                clock_warning,
             }),
         ) if is_address(&address) => {
-            // Such a code could not be used.
-            if clock_warning {
-                return Err(refused(command, "clock_behind"));
-            }
             pair_text(*right, &address, &code, expires_in_seconds, new_key)
         }
         (
@@ -213,9 +208,15 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
                 browser_text(*right, &address, &code, expires_in_seconds, &warning)
             }
         }
-        (Request::Paired {}, Some(LanAnswer::Paired { pairings, health })) => {
-            paired_text(&pairings, &health, now)
-        }
+        (
+            Request::Paired {},
+            Some(LanAnswer::Paired {
+                pairings,
+                health,
+                removed,
+                was_off_since,
+            }),
+        ) => paired_text(&pairings, &removed, was_off_since, &health, now),
         (
             Request::Unpair { pairing },
             Some(LanAnswer::Unpair {
@@ -347,7 +348,7 @@ A browser that you pair sees the names of your music folders and files, and what
 plays.
 ",
         may(right),
-        "A pairing ends 90 days after its last use.\n\nOpen this address in the browser:\n\n",
+        "A pairing ends after about 90 days without use.\n\nOpen this address in the browser:\n\n",
         address,
         "\n\n",
         warning,
@@ -378,7 +379,7 @@ fn pair_text(
          music server, it also sees the titles there.\n",
     );
     text.push_str(may(right));
-    text.push_str("A pairing ends 90 days after its last use.\n\n");
+    text.push_str("A pairing ends after about 90 days without use.\n\n");
     if new_key {
         text.push_str(
             "\
@@ -399,7 +400,13 @@ state folder. If that folder is lost, pair those devices again.
     text
 }
 
-fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String {
+fn paired_text(
+    pairings: &[PairingEntry],
+    removed: &[RemovedEntry],
+    was_off_since: Option<u64>,
+    health: &[String],
+    now: u64,
+) -> String {
     let mut text = String::new();
     if pairings.is_empty() {
         text.push_str("No device is paired.\nTo pair one, run: cassist-engine player pair\n");
@@ -417,13 +424,19 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
         let name = if named { "Name" } else { "" };
         row("ID", "Access", "Paired", "Last used", "Ends", name);
         for entry in pairings {
-            let paired = dated(&age(entry.paired_at, now), entry.paired_at);
-            let used = if entry.used {
-                used(last_used(entry.paired_at, entry.expires_at), now)
-            } else {
-                "never".into()
+            let paired = match entry.paired_at {
+                0 => "unknown".into(),
+                time => dated(&age(time, now), time),
             };
-            let ends = remaining(entry.expires_at, now);
+            let used = match (entry.used, entry.last_used) {
+                (false, _) => "never".into(),
+                (true, Some(time)) => used(time, now),
+                (true, None) => "unknown".into(),
+            };
+            let ends = match entry.no_access {
+                None => remaining(entry.ends_after_days),
+                Some(_) => "no access now".into(),
+            };
             row(
                 &entry.number.to_string(),
                 access(entry.right),
@@ -436,8 +449,20 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
                     .unwrap_or_default(),
             );
         }
+        if pairings
+            .iter()
+            .any(|entry| entry.no_access == Some(NoAccess::LimitUnknown))
+        {
+            text.push_str(
+                "\nThis version of Cassist does not know what some devices may use. They have no\n\
+                 access. The newest version of Cassist helps. Nothing has to be paired again.\n",
+            );
+        }
         text.push_str(
-            "\nA pairing ends 90 days after its last use, which is shown to about a day.\n\n",
+            "\nA pairing ends after about 90 days without use. Of a time in which the player is\n\
+             off, at most 7 days count. The dates are as far as known: they are wrong if the\n\
+             clock of this computer was wrong then.\n\
+             A lost device keeps its access until you remove it.\n\n",
         );
         if named {
             text.push_str("Each device chose its name itself.\n");
@@ -453,13 +478,32 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
              cassist-engine player unpair {first}"
         );
     }
+    if !removed.is_empty() {
+        text.push_str(
+            "\nRemoved, but not saved yet. They have no access now. After a restart they could\n\
+             come back:\n",
+        );
+        for entry in removed {
+            let name = Some(entry.name.as_str()).filter(|name| is_plain(name));
+            let line = format!("ID {}  {}", entry.number, name.unwrap_or_default());
+            let _ = writeln!(text, "{}", line.trim_end());
+        }
+    }
+    if let Some(since) = was_off_since {
+        let _ = writeln!(
+            text,
+            "\nBy the clock, Cassist was off since {}. If you put back an old copy\n\
+             of its folder, check this list: devices that you removed since then can be back.",
+            date(since)
+        );
+    }
     for name in health {
         // The text about the restart covers this.
         if name == "unsaved_removal" && health.iter().any(|name| name == "restart_needed") {
             continue;
         }
         text.push('\n');
-        text.push_str(&health_text(name, now));
+        text.push_str(&health_text(name));
         text.push('\n');
     }
     text
@@ -498,10 +542,12 @@ pub(crate) fn used(time: u64, now: u64) -> String {
     }
 }
 
-fn remaining(time: u64, now: u64) -> String {
-    match time.checked_sub(now) {
-        None | Some(0) => "ended".into(),
-        Some(left) => span(left).map_or("in under a minute".into(), |span| format!("in {span}")),
+/// Whole days without a use.
+fn remaining(days: u64) -> String {
+    match days {
+        0 => "in under a day".into(),
+        1 => "in 1 day".into(),
+        _ => format!("in {days} days"),
     }
 }
 
@@ -538,52 +584,20 @@ pub(crate) fn access(right: Permission) -> &'static str {
 }
 
 fn describe(entry: &PairingEntry, now: u64) -> String {
+    if entry.paired_at == 0 {
+        return access(entry.right).to_owned();
+    }
     let (age, date) = (age(entry.paired_at, now), date(entry.paired_at));
     format!("{}, paired {age}, {date} UTC", access(entry.right))
 }
 
-/// Correcting the clock is not enough if it was far ahead before: the player's
-/// own time never goes back, and the difference stays while the player runs.
-const CLOCK_WAS_AHEAD: &str = "\
-If they are already right, the clock was ahead before. Then:
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   The command \"player stop\" only ends the music and is not enough.
-2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
-   cassist-player in the folder that XDG_STATE_HOME names.
-   Otherwise it is what the option --state names.
-   In it, rename the folder \"pairings\" to an unused name, such as
-   \"pairings-old\".
-3. Close the folder again, with: chmod 400 FOLDER
-   Then start the player.
-   With the installer's service: systemctl --user start cassist-player
-   Otherwise: start it with --state and --lan-address as before.
-   Then pair every device again.";
-
-fn clock_wrong(now: u64) -> String {
-    let clock = clock_now(now);
-    format!("{clock}\nUntil then, the player refuses to pair a device.\n{CLOCK_WAS_AHEAD}")
-}
-
-fn clock_now(now: u64) -> String {
-    let (hour, minute) = (now % DAY / HOUR, now % HOUR / MINUTE);
-    format!(
-        "\
-This computer's clock seems to be wrong. It says {} {hour:02}:{minute:02} UTC.
-Correct the date and time, then run the pair command.",
-        date(now)
-    )
-}
-
-fn health_text(name: &str, now: u64) -> Cow<'static, str> {
+fn health_text(name: &str) -> Cow<'static, str> {
     Cow::Borrowed(match name {
         "unsaved_removal" => {
             "\
-A removal is not saved. If the player restarts, the removed device may be paired
-again. Run this again in a minute. If this note stays, run the unpair command
-again with the ID that you removed."
+A removed device has no access now, but that is not saved yet. After a restart it
+could come back. The player tries again about every minute. If this note stays,
+check the disk, and run the unpair command again with the ID that you removed."
         }
         "storage_full" => {
             "\
@@ -605,15 +619,12 @@ Run this again in a minute. If this note stays, check the disk."
 Pairings can no longer be saved. A removed device may be paired again later.
 Restart the player, check this list, and remove devices again if needed."
         }
-        "clock_behind" => return clock_wrong(now).into(),
         "address_changed" => {
             "\
 The address of this player was changed. The pairings are still valid. If a device
 still uses the old address, enter the new one there, or pair it again.
 To see the address, run: cassist-engine player status
-Home Assistant asks for a new code too: select Reconfigure there.
-If you restored a backup, check this list: devices that you removed since then
-may be paired again."
+Home Assistant asks for a new code too: select Reconfigure there."
         }
         "pairing_no_place" => {
             "\
@@ -653,8 +664,11 @@ To see the pairings, run: cassist-engine player paired"
     }
     let id = number.map_or_else(|| given.to_owned(), |number| number.to_string());
     let which = which.map_or_else(String::new, |which| format!(" ({which})"));
+    let is_saved = matches!(saved, RemovalSave::Saved);
     let done = match (found, number) {
-        (true, Some(_)) => format!("Pairing {id}{which} is removed."),
+        // Only the word waits for the disk. The access has ended in any case.
+        (true, Some(_)) if is_saved => format!("Pairing {id}{which} is removed."),
+        (true, Some(_)) => format!("Pairing {id}{which} has no access now."),
         // The grant ID of a code that nobody has used.
         (true, None) => "This code can no longer be used.".into(),
         // Removed, ended, or never paired as its save failed: nobody knows.
@@ -667,21 +681,22 @@ To see the pairings, run: cassist-engine player paired"
         RemovalSave::Saved => return Ok(format!("{done}\nThis is saved.\n")),
         RemovalSave::NotSaved => format!(
             "\
-But this is not saved. If the player restarts, the device may be paired again.
-Run this again:
+But that is not saved yet. After a restart it could come back. The player tries
+again about every minute. To try at once, run this again:
 {again}
 If that does not help, this shows more: cassist-engine player paired"
         ),
         RemovalSave::StillSaving => format!(
             "\
-But the player is still saving this. If it restarts too early, the device may be
-paired again. To check that it is saved, run this again:
+But that is not saved yet. The player is still saving it. After a restart it could
+come back. To check that it is saved, run this again:
 {again}"
         ),
         RemovalSave::DirectoryReplaced => format!(
             "\
-But a restart of the player may bring the device back: the player's state folder
-was replaced, or could not be checked. Check that folder. Then run this again:
+But that is not saved for sure. After a restart it could come back: the player's
+state folder was replaced, or could not be checked. Check that folder. Then run
+this again:
 {again}"
         ),
         RemovalSave::RemovedBefore => "\
@@ -733,21 +748,6 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
                 .into()
         }
-        "certificate_renewing" => {
-            return "\
-The clock of this computer was changed. The player is making a new certificate for
-devices, which takes about 10 minutes.
-Check that the date and time are right, and leave the player running. Then run this
-again. The pairings stay as they are.
-No code was made."
-                .into()
-        }
-        "clock_behind" => {
-            return format!(
-                "{}\n{CLOCK_WAS_AHEAD}\nNo code was made.",
-                clock_now(unix_now())
-            )
-        }
         "lan_failed" => return lan_failed("lan_unavailable"),
         "lan_unavailable" => {
             return "\
@@ -787,12 +787,6 @@ Remove one first. To see them, run: cassist-engine player paired"
             return "\
 Too many codes were made in the last few minutes, and not used.
 Wait 5 minutes. Then run this again."
-                .into()
-        }
-        "clock_not_set" => {
-            return "\
-This computer's clock is not set, so no device can be paired.
-Correct the date and time. Then run this again."
                 .into()
         }
         "home_network_unknown" => {
@@ -957,27 +951,18 @@ Wait a few seconds. Then run this again."
              It is the right one if the browser shows this SHA-256 fingerprint:\n{fingerprint}"
         );
     }
-    if lan.state == "running" {
-        let last = lan.last_backup.as_ref();
-        text.push_str(&match last.map(|last| (last.time, last.pairings_changed)) {
-            None => String::new(),
-            Some((None, _)) => "\
-\nThis player knows of no backup of its key. To make one, run:\n\
-                 cassist-engine player backup FILE"
-                .to_owned(),
-            Some((Some(time), true)) => format!(
-                "\nLast backup: {} UTC. The list of pairings has changed since then.\n\
-                 Make a new one: cassist-engine player backup FILE",
-                date(time)
-            ),
-            Some((Some(time), false)) => format!("\nLast backup: {} UTC.", date(time)),
-        });
+    if lan.unsaved_removal {
+        text.push_str(
+            "\nA removed device has no access now, but that is not saved yet. After a restart it\n\
+             could come back. To see which one, run: cassist-engine player paired",
+        );
     }
     text.push('\n');
     text
 }
 
 /// What is wrong with the state folder, for commands that need no player.
+#[allow(dead_code, reason = "for the version that brings a backup")]
 pub(crate) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
     let (cause, step) = lan_reason(reason)?;
     let step = match step {
@@ -1039,14 +1024,11 @@ If there is a folder in its folders \"identity\" or \"pairings\", move it out.
 Mount nothing in it, and give the folder's real path, not a link to it.
 When you are done, run chmod 400 FOLDER, unless the folder is empty.
 Until this is solved, a damaged music file could reach the player's key.";
-    const BACKUP: &str = "\
-Do you have a backup of the player? Stop the player itself, and run:
-cassist-engine player restore FILE
-It explains the next steps. Without a backup, make a new key and pair your
-devices again: see the player's guide.
-After a restore, check the list of pairings: devices that you removed since that
-backup may be paired again.";
-    const CLOCK: &str = "Correct the date and time.";
+    const LOST: &str = "\
+Cassist has no backup yet. If you have a copy of the whole folder, stop the
+player itself and put it back. Then check the list of pairings: devices that you
+removed since that copy may be paired again. Without a copy, make a new key and
+pair your devices again: see the player's guide.";
     const DISK: &str = "Check the disk with the player's state folder.";
     let (cause, step) = match reason {
         "lan_address_missing" => (
@@ -1186,11 +1168,9 @@ installer, run its command \"lan on --address ADDRESS --port PORT\".",
             "The player's state folder does not exist.",
             Restart(
                 "\
-If it is on another disk, connect that disk. If you have a backup, run:
-cassist-engine player restore FILE
-Otherwise create an empty folder; with the installer, its command
-\"lan on --address ADDRESS\" does that. An empty folder means a new key: every
-device must then be paired again.",
+If it is on another disk, connect that disk. Otherwise create an empty folder;
+with the installer, its command \"lan on --address ADDRESS\" does that. An empty
+folder means a new key: every device must then be paired again.",
             ),
         ),
         "state_directory_refused"
@@ -1270,30 +1250,45 @@ damaged music file could reach the player's key until this is solved.",
         ),
         "identity_key_missing" => (
             "The player's key is missing from its state folder.",
-            Restart(BACKUP),
+            Restart(LOST),
         ),
-        "identity_key_damaged" => ("The player's key is damaged.", Restart(BACKUP)),
+        "identity_key_damaged" => ("The player's key is damaged.", Restart(LOST)),
         "restore_unfinished" => (
             "The music plays. A backup was not restored completely into the state folder.",
-            Follow(
+            Restart(
                 "\
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   The command \"player stop\" only ends the music and is not enough.
-2. Run the same \"player restore\" command again, with the same backup file and
-   the same options. It goes on where it stopped. If it refuses, follow the
-   reason that it gives.
-3. Start the player only once the restore says that everything is back.
-   With the installer's service: systemctl --user start cassist-player",
+This version cannot go on with that. Make a new key and pair your devices again:
+see the player's guide.",
             ),
         ),
         "pairing_store_damaged" | "pairing_store_too_large" | "pairing_store_invalid_identity" => {
-            ("The saved pairings are damaged.", Restart(BACKUP))
+            ("The saved pairings are damaged.", Restart(LOST))
         }
         "pairing_store_unsupported_version" => (
-            "The saved pairings are from another version of the player.",
-            Restart("Install the version that you used before, or a newer one."),
+            "\
+The saved pairings were written by a newer version of Cassist. They were not
+changed.",
+            Restart("Install the newest version."),
+        ),
+        "pairing_store_old_version" => (
+            "\
+The saved pairings were written by an earlier version of Cassist, and this one
+cannot read them. They were not changed.",
+            Follow(
+                "\
+Every device must be paired again.
+With the installer's service: run the installer's command \"begin-anew\", in the
+same way as you ran \"install\". It keeps the old list aside and does the rest.
+Otherwise:
+1. Stop the player itself: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Open the player's state folder, with: chmod 700 FOLDER
+   FOLDER is what the option --state names. In it, rename the folder
+   \"pairings\" to an unused name, such as \"pairings-old\". Do not put it back
+   later: removed devices could come back.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player with --state and --lan-address as before.",
+            ),
         ),
         "pairing_store_other_identity" => (
             "\
@@ -1309,7 +1304,7 @@ Usually, only a part of that folder was restored or replaced.",
    With the installer's service, FOLDER is ~/.local/state/cassist-player, or
    cassist-player in the folder that XDG_STATE_HOME names.
    Otherwise it is what the option --state names.
-   To keep the pairings, restore that whole folder from one backup. Its folders
+   To keep the pairings, put back a copy of that whole folder. Its folders
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
@@ -1317,42 +1312,13 @@ Usually, only a part of that folder was restored or replaced.",
    Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
-   After a restore, check the list of pairings: devices that you removed since
-   that backup may be paired again.",
+   If you put back a copy, check the list of pairings: devices that you removed
+   since that copy may be paired again.",
             ),
         ),
         "identity_clock_wrong" => (
             "This computer's clock is not set, or was just corrected.",
             Retries("Check the date and time, or wait until this computer has set them."),
-        ),
-        "pairing_clock_ahead" => (
-            "This computer's clock is far ahead of the time in the saved pairings.",
-            Retries(CLOCK),
-        ),
-        "pairing_stored_clock_ahead" => (
-            "The time in the saved pairings is far ahead of this computer's clock.",
-            Follow(
-                "\
-This is normal until this computer has set its clock after a start. The player
-tries again by itself. To check, run: cassist-engine player status
-If the date or time is wrong, correct it. Only if both are right and this
-message stays, the clock was far ahead before, and every device must be paired
-again:
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   The command \"player stop\" only ends the music and is not enough.
-2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
-   cassist-player in the folder that XDG_STATE_HOME names.
-   Otherwise it is what the option --state names.
-   In it, rename the folder \"pairings\" to an unused name, such as
-   \"pairings-old\". Change nothing else there.
-3. Close the folder again, with: chmod 400 FOLDER
-   Then start the player.
-   With the installer's service: systemctl --user start cassist-player
-   Otherwise: start it with --state and --lan-address as before.",
-            ),
         ),
         "identity_no_space" => (
             "The disk with the player's state folder is full.",
@@ -1388,7 +1354,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 54] = [
+    const REASONS: [&str; 53] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -1434,10 +1400,9 @@ mod tests {
         "pairing_store_too_large",
         "pairing_store_invalid_identity",
         "pairing_store_unsupported_version",
+        "pairing_store_old_version",
         "pairing_store_other_identity",
         "pairing_store_unavailable",
-        "pairing_clock_ahead",
-        "pairing_stored_clock_ahead",
         "pairing_save_unknown",
         "pairing_save_failed",
         "pairing_save_invalid",
@@ -1521,23 +1486,23 @@ mod tests {
     #[test]
     fn shows_whole_units_and_never_zero() {
         const NOW: u64 = 1_797_966_840;
-        for (seconds, ago, left) in [
-            (1, "just now", "in under a minute"),
-            (59, "just now", "in under a minute"),
-            (60, "1 minute ago", "in 1 minute"),
-            (HOUR - 1, "59 minutes ago", "in 59 minutes"),
-            (HOUR, "1 hour ago", "in 1 hour"),
-            (DAY - 1, "23 hours ago", "in 23 hours"),
-            (DAY, "1 day ago", "in 1 day"),
-            (30 * DAY - 1, "29 days ago", "in 29 days"),
+        for (seconds, ago) in [
+            (1, "just now"),
+            (59, "just now"),
+            (60, "1 minute ago"),
+            (HOUR - 1, "59 minutes ago"),
+            (HOUR, "1 hour ago"),
+            (DAY - 1, "23 hours ago"),
+            (DAY, "1 day ago"),
+            (30 * DAY - 1, "29 days ago"),
         ] {
             assert_eq!(age(NOW - seconds, NOW), ago);
-            assert_eq!(remaining(NOW + seconds, NOW), left);
         }
         assert_eq!(age(NOW, NOW), "just now");
         assert_eq!(age(NOW + 1, NOW), "in the future");
-        assert_eq!(remaining(NOW, NOW), "ended");
-        assert_eq!(remaining(NOW - 1, NOW), "ended");
+        for (days, left) in [(0, "in under a day"), (1, "in 1 day"), (89, "in 89 days")] {
+            assert_eq!(remaining(days), left);
+        }
     }
 
     #[test]
@@ -1557,51 +1522,46 @@ mod tests {
         ] {
             assert_eq!(date(time), shown);
         }
-        assert!(clock_now(1_797_966_840).contains("It says 2026-12-22 19:14 UTC.\n"));
     }
 
     #[test]
     fn lists_pairings_in_columns() {
         const NOW: u64 = 1_797_966_840;
-        let entry = |number, right, paired_at, expires_at, latest_code| PairingEntry {
-            number,
-            right,
-            name: String::new(),
-            claims: None,
-            used: true,
-            paired_at,
-            expires_at,
-            latest_code,
+        let entry = |number, right, ago, used_ago: Option<u64>, ends_after_days, latest_code| {
+            PairingEntry {
+                number,
+                right,
+                name: String::new(),
+                claims: None,
+                used: true,
+                paired_at: NOW - ago,
+                last_used: used_ago.map(|ago| NOW - ago),
+                ends_after_days,
+                latest_code,
+                no_access: None,
+            }
         };
+        let (setup, control, view) = (Permission::Setup, Permission::Control, Permission::Read);
         let mut list = [
-            entry(
-                12,
-                Permission::Setup,
-                NOW - 5 * MINUTE,
-                NOW + 90 * DAY - 5 * MINUTE,
-                true,
-            ),
-            entry(
-                7,
-                Permission::Control,
-                NOW - 200 * DAY,
-                NOW + 87 * DAY,
-                false,
-            ),
-            // From before uses counted, and not used since.
-            entry(3, Permission::Read, NOW - 21 * DAY, NOW + 9 * DAY, false),
+            entry(12, setup, 5 * MINUTE, Some(0), 89, true),
+            entry(7, control, 200 * DAY, Some(3 * DAY), 87, false),
+            // Used while the clock was not set.
+            entry(3, view, 21 * DAY, None, 9, false),
         ];
         assert_eq!(
-            paired_text(&list, &[], NOW),
+            paired_text(&list, &[], None, &[], NOW),
             "\
 Pairings, newest first:
 
 ID  Access     Paired                           Last used        Ends
 12  setup      5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
 7   control    200 days ago (2026-06-05 UTC)    3 days ago       in 87 days
-3   view only  21 days ago (2026-12-01 UTC)     21 days ago      in 9 days
+3   view only  21 days ago (2026-12-01 UTC)     unknown          in 9 days
 
-A pairing ends 90 days after its last use, which is shown to about a day.
+A pairing ends after about 90 days without use. Of a time in which the player is
+off, at most 7 days count. The dates are as far as known: they are wrong if the
+clock of this computer was wrong then.
+A lost device keeps its access until you remove it.
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
@@ -1612,7 +1572,7 @@ cassist-engine player unpair 12
         list[0].used = false;
         // The player never sends such a name.
         list[1].name = "\u{1b}[2J".into();
-        let text = paired_text(&list, &[], NOW);
+        let text = paired_text(&list, &[], None, &[], NOW);
         let lines: Vec<_> = text.lines().skip(2).collect();
         assert_eq!(
             lines[..3],
@@ -1623,5 +1583,52 @@ cassist-engine player unpair 12
             ]
         );
         assert!(text.contains("\nEach device chose its name itself.\n"));
+        assert!(!text.contains("does not know what"));
+        list[2].no_access = Some(NoAccess::LimitUnknown);
+        list[2].paired_at = 0;
+        let text = paired_text(&list, &[], Some(NOW - 30 * DAY), &[], NOW);
+        let row =
+            "3   view only  unknown                          unknown          no access now\n";
+        assert!(text.contains(row), "{text}");
+        assert_eq!(describe(&list[2], NOW), "view only");
+        assert!(text.contains("\nThis version of Cassist does not know what some devices may use."));
+        let off = "\nBy the clock, Cassist was off since 2026-11-22. If you put back an old copy";
+        assert!(text.contains(off), "{text}");
+        assert!(text.lines().skip(6).all(|line| line.len() <= 80), "{text}");
+    }
+
+    #[test]
+    fn a_removal_that_is_not_saved_shows_in_the_status_and_in_the_list() {
+        let report = |unsaved_removal| LanReport {
+            state: "running".into(),
+            reason: None,
+            program: None,
+            address: None,
+            fingerprint: None,
+            unsaved_removal,
+            cards: Vec::new(),
+            closed: Vec::new(),
+            saw: Vec::new(),
+        };
+        let line = "\
+A removed device has no access now, but that is not saved yet. After a restart it
+could come back. To see which one, run: cassist-engine player paired\n";
+        assert!(lan_status(&report(true)).contains(line));
+        assert!(!lan_status(&report(false)).contains("removed device"));
+        let removed = |name: &str| RemovedEntry {
+            number: 7,
+            name: name.into(),
+        };
+        let shown = "\
+Removed, but not saved yet. They have no access now. After a restart they could
+come back:
+ID 7";
+        for (name, end) in [
+            ("Synthetic phone", "  Synthetic phone\n"),
+            ("\u{1b}[2J", "\n"),
+        ] {
+            let text = paired_text(&[], &[removed(name)], None, &[], 0);
+            assert!(text.ends_with(&format!("{shown}{end}")), "{text}");
+        }
     }
 }

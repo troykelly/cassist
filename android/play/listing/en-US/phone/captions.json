@@ -1,0 +1,6 @@
+{
+  "1-playing.png": "Now playing, with position, pause, next, previous and stop. Simulated player without sound.",
+  "2-library.png": "The music folders of a player. Simulated player with made-up music.",
+  "3-folder.png": "A folder with three tracks and the button Play these tracks. Simulated player with made-up music.",
+  "4-dark.png": "Now playing in the dark theme. Simulated player without sound."
+}

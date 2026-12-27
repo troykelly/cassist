@@ -99,6 +99,7 @@ class SyntheticRuntime:
         self.volumes = []
         self.browsed = []
         self.copies_first = self.copy_failed_last = False
+        self.no_access = None
         self.reply = Reply("accepted")
         self.waiting = {}  # command kind: an event to wait for
         self.listing = page()

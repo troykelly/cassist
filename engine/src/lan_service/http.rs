@@ -4,7 +4,7 @@ use super::{keepalive::Connection, library, sessions, ws, State};
 #[cfg(target_os = "linux")]
 use crate::lan::Typist;
 use crate::lan::{
-    AccessError, Claim, ClockSample, ControllerId, Introduction, PairingError, Permission, Secret,
+    AccessError, Claim, ControllerId, Introduction, PairingError, Permission, Secret,
 };
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
@@ -16,6 +16,8 @@ pub(super) const MAX_BODY: usize = 4096;
 const MAX_GRAPH_BODY: usize = 24 * 1024;
 const MAX_FIELDS: usize = 32;
 const MAX_TARGET: usize = 1024;
+/// In seconds. A device is back soon after the update that can read its limit.
+pub(super) const NO_ACCESS_WAIT: u64 = 60;
 
 #[cfg_attr(test, derive(Debug))]
 pub(super) enum Problem {
@@ -33,6 +35,8 @@ pub(super) enum Problem {
     UnsupportedMedia,
     RateLimited,
     Unavailable,
+    /// The credential is good, and this version cannot tell what it allows.
+    NoAccessNow,
     Forbidden,
     InvalidState,
     UnsupportedCommand,
@@ -54,6 +58,7 @@ impl From<AccessError> for Problem {
             AccessError::NotFound => Self::NotFound,
             AccessError::Forbidden => Self::Forbidden,
             AccessError::Unavailable => Self::Unavailable,
+            AccessError::LimitUnknown => Self::NoAccessNow,
         }
     }
 }
@@ -188,9 +193,19 @@ impl Problem {
                 "Unavailable",
                 "Retry-After: 1\r\n",
             ),
+            Self::NoAccessNow => (
+                "503 Service Unavailable",
+                "no_access_now",
+                "No access now",
+                "Retry-After: 60\r\n",
+            ),
+        };
+        let why = match self {
+            Self::NoAccessNow => r#","noAccess":"limit_unknown""#,
+            _ => "",
         };
         let body = format!(
-            r#"{{"type":"/problems/{kind}","title":"{title}","status":{}}}"#,
+            r#"{{"type":"/problems/{kind}","title":"{title}","status":{}{why}}}"#,
             &status[..3]
         );
         send(
@@ -821,10 +836,7 @@ async fn pairing_reply(state: &Arc<State>, request: PairingRequest) -> Result<Pa
 /// right that it needs.
 fn paired(state: &State, bearer: &Secret) -> Option<ControllerId> {
     let mut authority = state.authority().ok()?;
-    let now = ClockSample::now().ok()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return None;
-    }
+    let now = state.now().ok()?;
     let user = authority.authenticate(now, bearer).ok()?;
     Some(user.controller_id())
 }
@@ -836,10 +848,7 @@ fn redeem(
     request: &PairingRequest,
 ) -> Result<Result<Paired, PairingError>, Problem> {
     let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
-    }
+    let now = state.now()?;
     let receipt = match authority.redeem(now, &request.grant, &request.retry_nonce) {
         Ok(receipt) => receipt,
         Err(error) => return Ok(Err(error)),

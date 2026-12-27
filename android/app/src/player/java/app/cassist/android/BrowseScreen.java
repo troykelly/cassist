@@ -21,6 +21,8 @@ final class BrowseScreen {
     private Shown.Press press = Shown.Press.HIDDEN;
     private int opened, newRow = -1;
     private final ListView list;
+    /** Other rows are under the finger now. */
+    private final Runnable moved;
     private final View top, stop, reconnect;
 
     private final BaseAdapter adapter = new BaseAdapter() {
@@ -40,8 +42,9 @@ final class BrowseScreen {
         }
     };
 
-    BrowseScreen(View root, Home home, Consumer<View> header) {
+    BrowseScreen(View root, Home home, Consumer<View> header, Runnable moved) {
         this.home = home;
+        this.moved = moved;
         list = root.findViewById(R.id.list);
         opened = home.opened - 1;
         message = root.findViewById(R.id.message);
@@ -97,6 +100,7 @@ final class BrowseScreen {
         stale = view.stale();
         viewOnly = view.viewOnly();
         press = Shown.play(view);
+        if (!items.equals(latest)) moved.run();
         items = latest;
         // Without need, this would drop a tap that is just being made.
         if (!same) adapter.notifyDataSetChanged();

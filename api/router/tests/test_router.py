@@ -260,7 +260,7 @@ class Router(unittest.TestCase):
         for name, operation in DOC['operations'].items():
             for where in ('answer', 'event'):
                 self.assertFalse([field for field, one in fields(operation.get(where, {})) if isinstance(one, dict) and one.get('writeOnly')], name)
-        with_code = {name for name, one in DOC['operations'].items() for path, _ in fields(one['answer']) if path.endswith('.code') and name not in ('apply', 'transport', 'add_network', 'certificate')}
+        with_code = {name for name, one in DOC['operations'].items() for path, _ in fields(one['answer']) if path.endswith('.code') and name not in ('apply', 'transport', 'output', 'add_network', 'certificate')}
         self.assertEqual(with_code, {'make_code'})  # The others have the code of a warning or a problem.
         self.assertNotIn('code', DOC['operations']['certificate']['answer']['properties'])
         given = DOC['operations']['set_certificate']['request']['properties']
@@ -343,14 +343,42 @@ class Router(unittest.TestCase):
         for one in found:
             self.assertGreater(one.get('ageMs', 0), 0, one)
 
+    def test_every_id_comes_with_its_age(self):
+        """The forms let it be missing, because a Stop without it is still done. An example shows that only where it is meant."""
+        def commands(value):
+            if isinstance(value, dict):
+                if 'requestId' in value:
+                    yield value
+                for one in value.values():
+                    yield from commands(one)
+            elif isinstance(value, list):
+                for one in value:
+                    yield from commands(one)
+        good = [one for _, _, _, cases in self.parts() for one in commands(cases['valid'])]
+        self.assertGreater(len(good), 8)
+        for one in good:
+            self.assertNotEqual('ageMs' in one, 'check' in one, one)
+        without = [step for case in EXAMPLES['repeats']['engine'] for step in case['steps'] if 'requestId' in step['body'] and 'ageMs' not in step['body']]
+        self.assertEqual([(step['gives'], step.get('warns')) for step in without], [('done', 'age_missing'), ('invalid_request', None), ('repeated', None)])
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('**`ageMs`, the time since the wish, goes with every `requestId`:** at the first try what the client itself needed', 'a client always sends the real age, also 1 or 40, and never rounds it to 0.**', '**If it is missing, only what makes it quieter is done,**',
+                     'is a wish of now: nothing that came before it over another connection or stream is newer,**', '**If two times are the same, the one from the last row counts as the newer one,**', 'if one of them is refused, the whole list is.**', '**The engine also compares the whole before and after:**',
+                     '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Four limits are known.'):
+            self.assertIn(rule, text)
+        for gone in ('order of sending wins', 'and was wished before it'):
+            self.assertNotIn(gone, text)
+
     def test_an_age_belongs_to_an_id(self):
         id = {'requestId': 'r', 'engineInstance': 'e'}
         for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
             part = DOC['operations'][operation]['request']
-            schema(part, {**body, **id, 'ageMs': 1})
+            schema(part, {**body, **id, 'ageMs': 0})
+            schema(part, {**body, **id})  # A Stop without it is still done.
             schema(part, {**body, **id, 'ageMs': 1, 'ask': True})
             with self.assertRaises(ValidationError):
                 schema(part, {**body, 'ageMs': 1})
+            with self.assertRaises(ValidationError):
+                schema(part, {**body, **id, 'ask': True})
         for more in ('ask', 'ageMs'):
             with self.assertRaises(ValidationError):
                 schema(DOC['operations']['apply']['request'], {'changes': [{'kind': 'unroute', 'route': 'r1'}], **id, more: True if more == 'ask' else 1, 'check': True})
@@ -368,6 +396,7 @@ class Router(unittest.TestCase):
                     body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
                     schema(DOC['operations'][step['op']]['request'], body)
                     self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
+                    self.assertIn(step.get('warns', 'age_missing'), DOC['warnings'])
                 self.assertIn(case['then']['state'], DOC['words']['input.state'])
                 self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms', 'volume'})
         for case in EXAMPLES['repeats']['client']:
@@ -377,8 +406,11 @@ class Router(unittest.TestCase):
                 for step in case['steps'][:-1]:
                     kind, = set(step) - {'atMs'}
                     self.assertIn(kind, ('sends', 'hears', 'lost', 'connected', 'then', 'nothing'))
-                    if kind == 'sends' and step['atMs'] and 'ask' not in step['sends']:
-                        self.assertEqual(step['sends'], {'ageMs': step['atMs']})
+                    if kind == 'then':
+                        self.assertIn(step['then'], ('stop', 'pause', 'resume', 'step_up', 'volume'))
+                    if kind == 'sends':
+                        self.assertEqual(step['sends'], {'ageMs': step['atMs'], **({'ask': True} if 'ask' in step['sends'] else {})})
+                    if kind == 'sends' and 'ask' not in step['sends']:
                         self.assertLess(step['atMs'], 10_000)
                     if kind == 'hears':
                         self.assertIn(step['hears'], outcomes | set(DOC['errors']))
@@ -409,7 +441,7 @@ class Router(unittest.TestCase):
             for field in ('outputs', 'add', 'take'):
                 self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
         for name in ('apply', 'transport', 'output'):
-            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
+            self.assertEqual({key: value for key, value in DOC['operations'][name]['request']['dependentRequired'].items() if key not in ('expect', 'from')}, {'ask': ['requestId', 'ageMs'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
         self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):
@@ -452,13 +484,118 @@ class Router(unittest.TestCase):
 
     def test_each_warning_has_its_fixed_sentence(self):
         seen = set()
-        for name in ('apply', 'transport', 'add_network'):
+        for name in ('apply', 'transport', 'output', 'add_network'):
             for case in EXAMPLES[name]['answer']['valid']:
                 for one in [case['body'], *case['body'].get('results', [])]:
                     if one.get('warning'):
                         self.assertEqual(one['warning']['message'], DOC['warnings'][one['warning']['code']], case['note'])
                         seen.add(one['warning']['code'])
         self.assertEqual(seen, set(DOC['warnings']))
+
+    def test_a_silence_that_a_crash_can_end_is_told_by_apply_too(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:**', '`not_saved_yet` never comes in an `apply`', 'are as they were last SAVED', '`may_still_play`, `whole_group`, `still_silent_after_crash`, `members_unknown`, `live_goes_on`, `not_guarded_yet`, `not_saved_yet`, `age_missing`', 'the change itself can be lost'):
+            self.assertIn(rule, text)
+        warned = [case['body'] for case in EXAMPLES['apply']['answer']['valid'] if any((one.get('warning') or {}).get('code') == 'not_guarded_yet' for one in case['body']['results'])]
+        self.assertEqual({one['saved'] for one in warned}, {'still_saving', 'not_on_disk'})
+        self.assertNotIn('not_saved_yet', json.dumps(EXAMPLES['apply']))
+
+    def test_what_could_not_be_saved_is_marked(self):
+        """In the answer and at the route, also as news, so that a second client and one after a reload see it."""
+        saved = [case['body']['saved'] for case in EXAMPLES['apply']['answer']['valid'] if 'saved' in case['body']]
+        self.assertEqual(set(saved), {'not_on_disk', 'still_saving'})
+        self.assertLessEqual(set(saved), set(DOC['words']['saved']))
+        for name in ('route', 'routeChange', 'input', 'inputChange'):
+            self.assertIn('could not save', DOC['defs'][name]['properties']['notOnDisk']['description'])
+        self.assertNotIn('temporary', DOC['defs']['route']['properties'])  # That word means only that somebody wanted it so.
+        self.assertIn('settings_not_kept', DOC['operations']['apply']['errors'])
+
+    def test_an_agent_turns_on_nothing_that_nobody_asked_for(self):
+        """It reads the description of the change, so it must stand there and not only in the text."""
+        route, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'route']
+        fade, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'crossfade']
+        for one in (route, fade):
+            self.assertIn('only if the person asked for this sound', one['description'])
+        # Some clients shorten a schema or load it late, so it stands at the operations too.
+        self.assertIn('turn it on only if the person asked for that sound in this conversation. Never do it to repair the silence.', DOC['operations']['apply']['description'])
+        self.assertIn('ask the person whether they want this sound', DOC['operations']['state']['description'])
+        self.assertTrue(DOC['operations']['apply']['agents'] and DOC['operations']['state']['agents'])
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**No client sends a `route` by itself,** neither after a reconnect nor after a new `engineInstance`', text)
+        rule = text[text.index('Only a new command that sends exactly this line there ends it'):text.index('and no further restart')]
+        for word in ('a `route` for this pair', 'to a group with this room', 'a `crossfade` with the line as `in`', 'no `setRoute`', 'no `setRoutes`', 'no `setGroup`'):
+            self.assertIn(word, rule)
+        silent = [route for case in EXAMPLES['state']['answer']['valid'] for route in case['body'].get('routes', []) if route.get('reason') == 'silent_after_crash']
+        self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)] * 2)
+
+    def test_a_tap_carries_what_the_person_saw(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**Whatever makes sound start, move or get louder carries what the person saw:**', text)
+        self.assertIn('**A plain `stop`, turning down and muting never carry `expect`:** silence is not refused.', text)
+        for name in ('input', 'output', 'bus', 'group'):
+            self.assertIn('revision', DOC['defs'][name]['required'], name)
+        for name in ('apply', 'output'):
+            self.assertIn('stale', DOC['operations'][name]['errors'])
+            self.assertIn('expect', DOC['operations'][name]['request']['properties'])
+        for name in ('apply', 'transport'):
+            self.assertIn('silenced', DOC['operations'][name]['answer']['properties'])
+        schema({'$ref': '#/defs/current'}, {'state': 'playing', 'outputs': ['out-kitchen'], 'revision': 'i-2'})
+        with self.assertRaises(ValidationError):
+            schema({'$ref': '#/defs/current'}, {'state': 'playing', 'revision': 'i-2'})  # Its rooms are what the person has to see.
+        for name in ('apply', 'transport', 'output'):
+            self.assertIn('never put in a newer one', DOC['operations'][name]['request']['properties']['engineInstance']['description'].lower())
+        for case in EXAMPLES['apply']['request']['valid']:  # No example teaches a plain Stop to carry it.
+            kinds = {(one['kind'], one.get('action')) for one in case['body']['changes']}
+            if kinds == {('transport', 'stop')}:
+                self.assertNotIn('expect', case['body'], case['note'])
+
+    def test_a_step_down_makes_nobody_louder(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('has `onlyDown: true`:** it never makes any room louder', text)
+        self.assertIn('every bus that leads to one of them, also an empty one', text)
+        self.assertIn('stays silent, unless a `route` or a `crossfade` in this list fulfils', text)
+        for case in EXAMPLES['output']['request']['valid']:
+            self.assertFalse(case['body'].get('onlyDown') and {'expect', 'from'} & set(case['body']), case['note'])
+            self.assertEqual('expect' in case['body'], 'from' in case['body'], case['note'])  # A step up has both.
+        volume, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'setVolume']
+        self.assertIn('onlyDown', volume['properties'])
+        route = {'changes': [{'kind': 'setRoute', 'route': 'r1', 'onlyDown': True}]}
+        with self.assertRaises(ValidationError):  # Down with what?
+            schema(DOC['operations']['apply']['request'], route)
+        self.assertIn('hidden_part_missing', DOC['words']['field.error'])
+        self.assertNotIn('hidden_part_missing', DOC['words']['field.confirm'])  # Nobody can say yes to it.
+
+    def test_a_step_up_never_jumps(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('never the number that it asked for', 'News counts only once the client shows it to the person', 'quieter now by more than 2',
+                     'at most one step up under way for each output', 'All of these drop the steps up that still wait',
+                     'quieter than was asked, by more than 2', 'the next press in the same direction asks for one step more than the last one did', 'An answer to an older step no longer counts', 'it then takes the quieter one as `from`', 'also the last one of a finger that has left',
+                     'or what it has if the step left it as it was', 'A press in the other direction counts from what it reports'):
+            self.assertIn(rule, text)
+        for name in ('from', 'onlyDown', 'expect'):
+            self.assertIn(name, DOC['operations']['output']['request']['properties'])
+        schema({'$ref': '#/defs/current'}, {'routes': [], 'volume': 10, 'revision': 'k-1'})
+        needs = DOC['operations']['output']['request']['dependentRequired']
+        self.assertEqual((needs['expect'], needs['from']), (['from'], ['expect']))  # Both guards, or none.
+        self.assertIn('volumes', DOC['operations']['output']['answer']['properties'])
+        self.assertIn('volumes', DOC['operations']['apply']['answer']['properties']['results']['items']['properties'])
+
+    def test_a_secret_never_travels_without_its_destination(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**A secret never travels without its destination.**', text)
+        self.assertIn('nothing is stored, neither the secret nor anything else', text)
+        for old in ('goes along again', 'secretFor'):
+            self.assertNotIn(old, text)
+        self.assertIn('missing', DOC['words']['field.error'])
+        self.assertIn('fields_invalid', DOC['operations']['change_line']['errors'])
+
+    def test_the_silence_after_a_crash_ends_only_by_a_command_of_now(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('ends it, and only with a `requestId` and the present `engineInstance`,**', text)
+        said = DOC['warnings']['still_silent_after_crash']
+        self.assertIn('If the person asked for this sound', said)
+        for word in ('requestId', 'engineInstance'):  # An own script learns from it what was missing.
+            self.assertIn(word, said)
 
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
@@ -531,6 +668,26 @@ class Router(unittest.TestCase):
                 for line in [*body.get('lines', []), *([body['line']] if 'line' in body else [])]:
                     self.assertFalse(set(line['settings']) & {*line.get('secrets', []), *made}, case['note'])
 
+    def test_who_sends_is_told_only_to_setup(self):
+        details = DOC['operations']['details']['answer']['properties']
+        for name in ('hearing', 'others'):
+            self.assertIn('Only with the right setup', details[name]['description'])
+        for name, one in DOC['operations'].items():
+            if name != 'details' and one['right'] != 'setup':
+                for word in ('"hearing"', '"others"'):
+                    self.assertNotIn(word, json.dumps(one['answer']), name)
+        self.assertIn('other_sender', DOC['health'])
+        self.assertNotRegex(DOC['health']['other_sender'], r'\d')  # Everybody sees this sentence.
+
+    def test_a_setting_is_never_null(self):
+        """What nobody chose is left out, so whoever sends the settings back changes nothing."""
+        for name in LINES:
+            for case in EXAMPLES[name]['answer']['valid']:
+                for line in [*case['body'].get('lines', []), *([case['body']['line']] if 'line' in case['body'] else [])]:
+                    self.assertNotIn(None, line['settings'].values(), case['note'])
+        with self.assertRaises(ValidationError):
+            schema({'$ref': '#/defs/line'}, {'id': 'a', 'direction': 'input', 'kind': 'vban', 'name': 'A', 'settings': {'delay': None}, 'revision': 'v'})
+
     def test_only_a_person_says_yes(self):
         for name in ('add_line', 'change_line'):
             confirm = DOC['operations'][name]['request']['properties']['confirm']
@@ -560,6 +717,29 @@ class Router(unittest.TestCase):
         for name in ('change_line', 'remove_line'):
             self.assertLessEqual({'id', 'revision'}, set(DOC['operations'][name]['request']['required']))
             self.assertIn('stale', DOC['operations'][name]['errors'])
+
+    def test_no_clock_decides_about_a_pairing(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('**A pairing ends after about 90 days without use.**', '`endsAfterDays`: about so many days without use are left,**', 'No code waits for the clock', 'Nothing is decided by them.'):
+            self.assertIn(rule, text)
+        for gone in ('ended_by_clock', 'clock_changed', 'clock_jumps', 'endsAt'):
+            self.assertNotIn(gone, text + json.dumps(DOC) + json.dumps(EXAMPLES))
+        one = DOC['operations']['pairings']['answer']['properties']['pairings']['items']
+        self.assertIn('endsAfterDays', one['required'])
+        for date in ('pairedAt', 'lastUsed'):
+            self.assertIn({'type': 'null'}, one['properties'][date]['anyOf'])
+
+    def test_what_cannot_be_read_is_no_end_of_a_song(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('never takes that for the end of a song', '**nothing starts by itself when the drive is back:**', '**This stop works like the Pause of a person**', '**The third in a row stops the player,**',
+                     '**No kept place counts for another file,**', 'is never skipped', '**Two reasons at once:** this one goes before `no_output`', 'It has no `reason` until somebody presses Play', 'is looked at before the old sound ends'):
+            self.assertIn(rule, text)
+        words = ('library_gone', 'library_changed', 'library_io', 'path_refused', 'permission_denied', 'file_damaged', 'file_changed', 'file_missing')
+        self.assertLessEqual(set(words), set(DOC['words']['reason']))
+        for operation in ('transport', 'apply'):  # `resume` with `expect` goes in an `apply`.
+            self.assertLessEqual(set(words), set(DOC['operations'][operation]['errors']), operation)
+        for word in words:  # What the player shows and what a refused Play says is one sentence.
+            self.assertIn(f'| `{word}` | "{DOC["errors"][word]["message"]}" |', text)
 
     def test_the_order_of_a_search(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())

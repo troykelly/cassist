@@ -5,7 +5,10 @@
 //! scopes, or share a session. Serialize these operations, authorization and
 //! corresponding resource reads/commits under the same control-plane lock.
 
-use crate::session::reservation::HandoffFence;
+use crate::{
+    clock::{Time, Trust},
+    session::reservation::HandoffFence,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -13,12 +16,14 @@ use std::{
     cell::RefCell,
     fmt,
     net::IpAddr,
-    sync::{Arc, Weak},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::{Duration, Instant},
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod life;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // The errno values in its errors are read only by Debug.
 mod persist;
@@ -38,16 +43,16 @@ const MAX_ID_LEN: usize = 64;
 /// How long a grant can be redeemed.
 pub const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
-/// How long a credential lasts after its last use. Pairing counts as one.
-const CREDENTIAL_SECS: u64 = 90 * 24 * 60 * 60;
-/// The daily save takes all uses along. Only if the stored end of a pairing is this
+/// How long a credential lasts after its last use, as `life` counts. Pairing counts as one.
+pub(crate) const CREDENTIAL_SECS: u64 = 90 * 24 * 60 * 60;
+/// The daily save takes all uses along. Only if the stored use of a pairing is this
 /// far behind, a use makes a save due by itself: a player that loses its power every
 /// evening never gets to the daily one. With less, each use of a device that is used
 /// every few days would be a save of its own.
 pub(crate) const USE_UNSAVED_SECS: u64 = 7 * 24 * 60 * 60;
-/// A stored authority refuses a new pairing that would live for less than this.
-/// Its time never goes back, so a clock behind it shortens new pairings.
-const MIN_CREDENTIAL_SECS: u64 = 7 * 24 * 60 * 60;
+/// How long the owner is told that the player was off for long, in passed time.
+#[cfg(target_os = "linux")]
+const WAS_OFF_SHOWN_SECS: u64 = 30 * 24 * 60 * 60;
 const MAX_WIRE_INTEGER: u64 = (1 << 53) - 1;
 type Hash = [u8; 32];
 
@@ -181,28 +186,62 @@ pub enum AccessError {
     Forbidden,
     NotFound,
     Unavailable,
+    /// The credential is good, and this version cannot tell what it allows. Never answer that
+    /// it is unknown, or the client forgets it.
+    LimitUnknown,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidScope;
 
-/// Clock values sourced by the engine, never from request metadata. Monotonic
-/// values fence grant and recovery durations; Unix values define wire expiry.
+/// Clock values sourced by the engine, never from request metadata. Everything ends by the
+/// time that has passed. The clock only shows dates, and how long the computer was off.
 #[derive(Clone, Copy)]
 pub struct ClockSample {
     pub monotonic: Instant,
     pub unix_seconds: u64,
+    /// Since the computer started, with the time that it slept.
+    pub(crate) running: Duration,
+    /// Whether `unix_seconds` can be believed. See `clock`.
+    pub(crate) trust: Trust,
 }
 impl ClockSample {
+    /// The clock as it is, which is believed at once. The service of the player asks its own
+    /// `Time` instead.
     pub fn now() -> Result<Self, PairingError> {
-        let monotonic = Instant::now();
-        let unix_seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| PairingError::Unavailable)?
-            .as_secs();
-        Ok(Self {
+        Time::new(Duration::ZERO).sample()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(monotonic: Instant, unix_seconds: u64) -> Self {
+        static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        // A year, so that an earlier one than the first fits too.
+        let since = monotonic + Duration::from_secs(365 * 24 * 60 * 60);
+        Self {
             monotonic,
             unix_seconds,
-        })
+            running: since.duration_since(*FIRST.get_or_init(|| monotonic)),
+            trust: match unix_seconds < crate::BUILT {
+                true => Trust::NeverSet,
+                false => Trust::Believed,
+            },
+        }
+    }
+
+    /// So much later on all clocks.
+    #[cfg(test)]
+    pub(crate) fn after(self, seconds: u64) -> Self {
+        let more = Duration::from_secs(seconds);
+        Self {
+            monotonic: self.monotonic + more,
+            unix_seconds: self.unix_seconds + seconds,
+            running: self.running + more,
+            ..self
+        }
+    }
+
+    /// To show, and in the form that a file and a client take.
+    fn date(self) -> u64 {
+        self.unix_seconds.min(MAX_WIRE_INTEGER)
     }
 }
 
@@ -426,7 +465,8 @@ struct Controller {
     grant: GrantId,
     digest: Hash,
     deadline: Instant,
-    expires_at_unix_seconds: u64,
+    /// How much time had passed at the last use. This decides when it ends.
+    last_use: u64,
     permission: Permission,
     acl: AccessList,
     binding_revision: u64,
@@ -440,13 +480,56 @@ impl Controller {
         let stored = self.stored.as_ref();
         stored.map_or(&Kind::Client, |stored| &stored.made_for.kind)
     }
+
+    /// How much time will have passed when it ends without another use.
+    fn end(&self) -> u64 {
+        self.last_use.saturating_add(CREDENTIAL_SECS)
+    }
+
+    /// This version gives access to all outputs or to none.
+    #[cfg(target_os = "linux")]
+    fn is_limit_unknown(&self) -> bool {
+        let stored = self.stored.as_ref();
+        stored.is_some_and(|stored| stored.outputs != persist::Outputs::All)
+    }
 }
 /// The stored controllers that this process has removed and that a start could still find on
 /// the disk. A service that starts again in it leaves them out, however the one before has
 /// ended. IDs are never used again, so one goes from here for good once a complete save is
 /// without it and that save is where the next start looks.
+///
+/// It also counts the time that passes: a service that starts again was not off.
 #[derive(Default)]
-pub struct Removals(std::sync::Mutex<Vec<Removal>>);
+pub struct Removals {
+    list: Mutex<Vec<Removal>>,
+    counting: Mutex<Option<Counting>>,
+}
+
+struct Counting {
+    began: Instant,
+    life: life::Life,
+    /// That the player was off for long, and how much time had passed when that was found. Here
+    /// too, as the save of the service that found it can have failed.
+    long_off: Option<(life::LongOff, u64)>,
+}
+
+impl Counting {
+    fn see(&self, now: ClockSample) -> life::Look {
+        life::Look {
+            awake: now.monotonic.saturating_duration_since(self.began),
+            running: now.running,
+            clock: (now.trust == Trust::Believed).then(|| now.date()),
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Counted {
+    passed: u64,
+    /// The clock was believed for the first time in this process.
+    is_first_date: bool,
+    long_off: Option<life::LongOff>,
+}
 
 struct Removal {
     id: ControllerId,
@@ -456,10 +539,69 @@ struct Removal {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Removals {
+    fn counting(&self) -> std::sync::MutexGuard<'_, Option<Counting>> {
+        // At worst a look is missing, and the next one makes up for it.
+        self.counting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Goes on from what a store has kept, or from what this process knows if that is more.
+    fn begin(&self, kept: life::Kept, now: ClockSample) {
+        let mut counting = self.counting();
+        match &mut *counting {
+            Some(counting) => counting.life.reopen(kept),
+            none => {
+                let began = now.monotonic;
+                let look = life::Look {
+                    awake: Duration::ZERO,
+                    running: now.running,
+                    clock: None,
+                };
+                let life = life::Life::start(kept, look);
+                *none = Some(Counting {
+                    began,
+                    life,
+                    long_off: None,
+                });
+            }
+        }
+    }
+
+    fn count(&self, now: ClockSample) -> Counted {
+        let mut counting = self.counting();
+        let Some(counting) = &mut *counting else {
+            return Counted {
+                passed: 0,
+                is_first_date: false,
+                long_off: None,
+            };
+        };
+        let was_dated = counting.life.is_dated();
+        let look = counting.see(now);
+        let long_off = counting.life.look(look);
+        if let Some(off) = long_off {
+            counting.long_off = Some((off, counting.life.passed()));
+        }
+        Counted {
+            passed: counting.life.passed(),
+            is_first_date: !was_dated && counting.life.is_dated(),
+            long_off,
+        }
+    }
+
+    /// Of the time before this process.
+    fn long_off(&self) -> Option<(life::LongOff, u64)> {
+        self.counting().as_ref()?.long_off
+    }
+
+    fn keep(&self) -> life::Kept {
+        let counting = self.counting();
+        let kept = counting.as_ref().map(|counting| counting.life.keep());
+        kept.unwrap_or_default()
+    }
+
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<Removal>> {
         // A list of numbers cannot be half changed.
-        let list = self.0.lock();
-        list.unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn add(&self, id: ControllerId) {
@@ -482,6 +624,11 @@ impl Removals {
         for gone in self.list().iter_mut() {
             gone.is_saved |= ids.contains(&gone.id);
         }
+    }
+
+    /// Whether a start could still find anybody of them.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list().is_empty()
     }
 
     fn has_saved(&self) -> bool {
@@ -508,9 +655,15 @@ struct Stored {
     paired_at: u64,
     made_for: MadeFor,
     claims: Option<Claim>,
+    #[cfg(target_os = "linux")]
+    outputs: persist::Outputs,
+    #[cfg(target_os = "linux")]
+    moved_at: Option<u64>,
     used: bool,
-    /// The end that the disk certainly has. Later uses may not be there yet.
-    saved_expiry: u64,
+    /// The date of the last use, by the clock of then. Only to show.
+    last_used_at: Option<u64>,
+    /// The last use that the disk certainly has, in passed time.
+    saved_use: u64,
 }
 /// What the engine knows about a pairing by itself, and not from the client.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -649,6 +802,7 @@ struct Prepared {
     access_token: Secret,
     verification: Hash,
     deadline: Instant,
+    last_use: u64,
     expires_at_unix_seconds: u64,
 }
 struct Recovery {
@@ -657,6 +811,8 @@ struct Recovery {
     controller: ControllerId,
     deadline: Instant,
     binding_revision: u64,
+    /// Only an estimate, by the clock at the pairing. The same in every answer.
+    expires_at_unix_seconds: u64,
     key: Option<Box<Zeroizing<Hash>>>,
 }
 
@@ -666,15 +822,13 @@ struct Recovery {
 /// the store saves and restores its `local_player` controllers.
 pub struct LanAuthority {
     last: ClockSample,
-    /// The accepted reading that gives the latest time once the running time
-    /// since it is added. It need not be the highest one. With a store, time
-    /// runs on from here even if the wall clock is behind, so that every
-    /// lifetime ends.
-    anchor: ClockSample,
+    /// How much time has passed for the pairings, in seconds. See `life`.
+    passed: u64,
     // Deletions may leave a hint too early, never too late. Only a due hint
     // needs rebuilding; the one-shot output timer tracks its own deadlines.
     next_record_expiry: Option<Instant>,
-    next_controller_wall_expiry: Option<u64>,
+    /// In passed time.
+    next_controller_end: Option<u64>,
     expired_binding: bool,
     #[cfg(test)]
     expiry_passes: usize,
@@ -729,9 +883,15 @@ pub struct LanAuthority {
     /// The save that runs now is to pair a device.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     saving_pairing: bool,
-    /// The wall time in the last complete save.
+    /// The passed time in the last complete save.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    saved_wall: u64,
+    saved_passed: u64,
+    /// The player was off for longer than what counts of it.
+    #[cfg(target_os = "linux")]
+    was_off: Option<persist::WasOff>,
+    /// The first date of this process waits for a save, which must not wait for the next look.
+    #[cfg(target_os = "linux")]
+    has_new_date: bool,
 }
 
 #[derive(Default)]
@@ -826,14 +986,13 @@ fn find_digest<'a>(values: impl Iterator<Item = &'a Hash>, digest: &Hash) -> Opt
 
 impl LanAuthority {
     pub fn start(now: ClockSample) -> Result<Self, PairingError> {
-        if now.unix_seconds == 0 || now.unix_seconds > MAX_WIRE_INTEGER - CREDENTIAL_SECS {
-            return Err(PairingError::Unavailable);
-        }
+        let removals = Arc::<Removals>::default();
+        removals.begin(life::Kept::default(), now);
         Ok(Self {
             last: now,
-            anchor: now,
+            passed: 0,
             next_record_expiry: None,
-            next_controller_wall_expiry: None,
+            next_controller_end: None,
             expired_binding: false,
             #[cfg(test)]
             expiry_passes: 0,
@@ -842,7 +1001,7 @@ impl LanAuthority {
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
             removed: Vec::new(),
-            removals: Arc::default(),
+            removals,
             code_key: random()?,
             code_tries: [None; 2],
             address_tries: Vec::new(),
@@ -857,7 +1016,11 @@ impl LanAuthority {
             next_number: 1,
             ever_paired: false,
             saving_pairing: false,
-            saved_wall: 0,
+            saved_passed: 0,
+            #[cfg(target_os = "linux")]
+            was_off: None,
+            #[cfg(target_os = "linux")]
+            has_new_date: false,
         })
     }
 
@@ -881,53 +1044,37 @@ impl LanAuthority {
     }
 
     fn observe_clock(&mut self, now: ClockSample) -> Result<(), PairingError> {
-        if now.monotonic < self.last.monotonic
-            || now.unix_seconds == 0
-            || now.unix_seconds > MAX_WIRE_INTEGER
-        {
+        if now.monotonic < self.last.monotonic {
             self.close_outputs();
             return Err(PairingError::Unavailable);
         }
-        let mut unix_seconds = now.unix_seconds.max(self.last.unix_seconds);
+        let counted = self.removals.count(now);
+        self.passed = self.passed.max(counted.passed);
+        self.last = now;
+        #[cfg(target_os = "linux")]
         if self.store.is_some() {
-            // Always the whole time since the anchor, rounded down once: many
-            // small steps lose nothing and add nothing.
-            let ran = now.monotonic.duration_since(self.anchor.monotonic);
-            let expected = self.anchor.unix_seconds.saturating_add(ran.as_secs());
-            // Not at equality: that would drop the part of a second since then.
-            if now.unix_seconds > expected {
-                self.anchor = now;
+            // At once, or a power cut would count the same time off again.
+            self.unsaved |= counted.is_first_date;
+            self.has_new_date |= counted.is_first_date;
+            if let Some(off) = counted.long_off {
+                self.was_off = Some(persist::WasOff {
+                    since: off.since,
+                    found: self.passed,
+                });
             }
-            unix_seconds = unix_seconds.max(expected.min(MAX_WIRE_INTEGER));
+            let is_old = |off: &persist::WasOff| self.passed - off.found >= WAS_OFF_SHOWN_SECS;
+            if self.was_off.as_ref().is_some_and(is_old) {
+                self.was_off = None;
+                self.unsaved = true;
+            }
         }
-        self.last = ClockSample {
-            monotonic: now.monotonic,
-            unix_seconds,
-        };
         Ok(())
-    }
-
-    /// How far the wall clock of this accepted sample is behind our time.
-    fn gap(&self, now: ClockSample) -> u64 {
-        self.last.unix_seconds.saturating_sub(now.unix_seconds)
-    }
-
-    /// Whether the clock is too far behind to start a new pairing.
-    fn clock_behind(&self, now: ClockSample) -> bool {
-        let limit = if self.store.is_some() {
-            CREDENTIAL_SECS - MIN_CREDENTIAL_SECS
-        } else {
-            0
-        };
-        self.gap(now) > limit
     }
 
     fn records_due(&self) -> bool {
         self.next_record_expiry
             .is_some_and(|at| self.last.monotonic >= at)
-            || self
-                .next_controller_wall_expiry
-                .is_some_and(|at| self.last.unix_seconds >= at)
+            || self.next_controller_end.is_some_and(|at| self.passed >= at)
     }
 
     fn expire_records_and_outputs(&mut self) {
@@ -935,10 +1082,10 @@ impl LanAuthority {
         {
             self.expiry_passes += 1;
         }
-        let now = self.last;
+        let (now, passed) = (self.last, self.passed);
         let rebuild = self.records_due();
         let mut next_record = None;
-        let mut next_wall = None;
+        let mut next_end = None;
         let mut retain_deadline = |deadline| {
             let live = now.monotonic < deadline;
             if live && rebuild {
@@ -953,11 +1100,10 @@ impl LanAuthority {
             .retain(|receipt| retain_deadline(receipt.deadline));
         let before = self.controllers.len();
         self.controllers.retain(|controller| {
-            let live = now.unix_seconds < controller.expires_at_unix_seconds
-                && retain_deadline(controller.deadline);
+            let live = passed < controller.end() && retain_deadline(controller.deadline);
             if live {
                 if rebuild {
-                    lower_expiry(&mut next_wall, controller.expires_at_unix_seconds);
+                    lower_expiry(&mut next_end, controller.end());
                 }
             } else {
                 self.unsaved |= controller.stored.is_some();
@@ -980,7 +1126,7 @@ impl LanAuthority {
         }
         if rebuild {
             self.next_record_expiry = next_record;
-            self.next_controller_wall_expiry = next_wall;
+            self.next_controller_end = next_end;
         }
         let controllers = &self.controllers;
         self.outputs.get_mut().filter(|output| {
@@ -1117,9 +1263,6 @@ impl LanAuthority {
             return Ok(receipt);
         }
         let index = self.pending_index(&digest, false)?;
-        if self.clock_behind(now) {
-            return Err(PairingError::Unavailable);
-        }
         if self.store.is_some() && self.pending[index].acl.local_player {
             // Only `PairingStore::redeem` can save this controller first.
             return Err(PairingError::Unavailable);
@@ -1170,7 +1313,7 @@ impl LanAuthority {
         Ok(Some(PairingReceipt {
             controller_id: controller.id,
             access_token,
-            expires_at_unix_seconds: controller.expires_at_unix_seconds,
+            expires_at_unix_seconds: receipt.expires_at_unix_seconds,
             permission: controller.permission,
         }))
     }
@@ -1195,9 +1338,8 @@ impl LanAuthority {
         Ok(())
     }
 
-    /// The expiry counts from the wall clock of this accepted sample, as that is
-    /// what a client compares it with. Our own time may be ahead, and still
-    /// ends the life at that expiry. So the gap shortens the life here.
+    /// The caller has just called `maintain`. The date of the end is only an estimate for the
+    /// client, and depends on a clock that can be wrong or was never set.
     fn prepare(
         &self,
         now: ClockSample,
@@ -1206,9 +1348,6 @@ impl LanAuthority {
         nonce: &Secret,
     ) -> Result<Prepared, PairingError> {
         self.has_room()?;
-        let life = CREDENTIAL_SECS
-            .checked_sub(self.gap(now))
-            .ok_or(PairingError::Unavailable)?;
         let id = ControllerId(*random()?);
         let mut key = Box::new(Zeroizing::new(Hash::default()));
         getrandom::fill(key.as_mut().as_mut()).map_err(|_| PairingError::Unavailable)?;
@@ -1222,12 +1361,9 @@ impl LanAuthority {
             key,
             access_token,
             verification,
-            deadline: deadline(now, life)?,
-            expires_at_unix_seconds: now
-                .unix_seconds
-                .checked_add(CREDENTIAL_SECS)
-                .filter(|expiry| *expiry <= MAX_WIRE_INTEGER)
-                .ok_or(PairingError::Unavailable)?,
+            deadline: deadline(now, CREDENTIAL_SECS)?,
+            last_use: self.passed,
+            expires_at_unix_seconds: (now.date() + CREDENTIAL_SECS).min(MAX_WIRE_INTEGER),
         })
     }
 
@@ -1252,8 +1388,8 @@ impl LanAuthority {
                 .min(receipt_deadline),
         );
         lower_expiry(
-            &mut self.next_controller_wall_expiry,
-            prepared.expires_at_unix_seconds,
+            &mut self.next_controller_end,
+            prepared.last_use.saturating_add(CREDENTIAL_SECS),
         );
         self.consumed.push(Consumed {
             digest: prepared.grant_digest,
@@ -1264,7 +1400,7 @@ impl LanAuthority {
             grant: pending.id,
             digest: prepared.verification,
             deadline: prepared.deadline,
-            expires_at_unix_seconds: prepared.expires_at_unix_seconds,
+            last_use: prepared.last_use,
             permission: pending.permission,
             acl: pending.acl,
             binding_revision: 0,
@@ -1276,6 +1412,7 @@ impl LanAuthority {
             controller: prepared.id,
             deadline: receipt_deadline,
             binding_revision: 0,
+            expires_at_unix_seconds: prepared.expires_at_unix_seconds,
             key: Some(prepared.key),
         });
         Ok(PairingReceipt {
@@ -1413,12 +1550,17 @@ impl LanAuthority {
         let index = find_digest(self.controllers.iter().map(|c| &c.digest), &token.digest())
             .filter(|index| self.controllers[*index].kind().takes(kind))
             .ok_or(AccessError::Unauthenticated)?;
+        #[cfg(target_os = "linux")]
+        if self.controllers[index].is_limit_unknown() {
+            return Err(AccessError::LimitUnknown);
+        }
         self.renew(index);
         Ok(Authenticated(&self.controllers[index], &self.outputs))
     }
 
     /// Counts an open connection as a use, also one on which nothing happens. The
-    /// caller has just called `maintain`, so a controller that has ended is gone.
+    /// caller has just called `maintain`, so a controller that has ended is gone, also if it
+    /// ended while the computer slept.
     pub(crate) fn use_binding(&mut self, id: ControllerId, revision: u64) {
         let found = |c: &Controller| c.id == id && c.binding_revision == revision;
         if let Some(index) = self.controllers.iter().position(found) {
@@ -1426,29 +1568,25 @@ impl LanAuthority {
         }
     }
 
-    /// Counts by our own time, which never goes back. So a clock that is behind
-    /// does not end a pairing in use. This never makes a life shorter. The expiry
-    /// hints may now be too early, which they are allowed to be.
+    /// Counts by the time that has passed, whatever the clock says. The hints may now be too
+    /// early, which they are allowed to be.
     fn renew(&mut self, index: usize) {
-        let now = self.last;
+        let (now, passed) = (self.last, self.passed);
         let controller = &mut self.controllers[index];
-        if let Some(stored) = controller.stored.as_mut().filter(|stored| !stored.used) {
-            // Once in its life, so it need not wait for the daily save.
-            stored.used = true;
-            self.unsaved = true;
+        if let Some(stored) = &mut controller.stored {
+            if !stored.used {
+                // Once in its life, so it need not wait for the daily save.
+                stored.used = true;
+                self.unsaved = true;
+            }
+            if now.trust == Trust::Believed {
+                stored.last_used_at = Some(now.date());
+            }
+            self.unsaved |= passed.saturating_sub(stored.saved_use) >= USE_UNSAVED_SECS;
         }
-        let expiry = now.unix_seconds.saturating_add(CREDENTIAL_SECS);
-        if expiry <= controller.expires_at_unix_seconds || expiry > MAX_WIRE_INTEGER {
-            return;
-        }
-        let Ok(deadline) = deadline(now, CREDENTIAL_SECS) else {
-            return;
-        };
-        controller.expires_at_unix_seconds = expiry;
-        controller.deadline = deadline;
-        #[cfg(target_os = "linux")]
-        if let Some(stored) = &controller.stored {
-            self.unsaved |= expiry.saturating_sub(stored.saved_expiry) >= USE_UNSAVED_SECS;
+        if let Ok(deadline) = deadline(now, CREDENTIAL_SECS) {
+            controller.last_use = passed;
+            controller.deadline = deadline;
         }
     }
 
@@ -1474,31 +1612,19 @@ mod durable {
     //! happen in snapshot order.
 
     use super::{
-        persist::{self, Identity, Loaded, Record, Store, MAX_RECORDS},
+        persist::{self, Content, Identity, Loaded, Outputs, Record, Store, MAX_RECORDS},
         *,
     };
-    use std::{
-        os::fd::OwnedFd,
-        sync::{Mutex, MutexGuard},
-    };
+    use std::{os::fd::OwnedFd, sync::MutexGuard};
 
     /// Player controllers that can be stored at once.
     pub const MAX_PAIRINGS: usize = MAX_RECORDS;
 
-    const YEAR_SECS: u64 = 366 * 24 * 60 * 60;
-    /// No player was off for longer than this: its clock is wrong.
-    const MAX_CLOCK_AHEAD_SECS: u64 = 10 * YEAR_SECS;
-    /// A stored time this far ahead came from a wrong clock.
-    const MAX_CLOCK_BEHIND_SECS: u64 = YEAR_SECS;
-    /// How old the stored time may get while nothing else needs a save.
+    /// How old the stored passed time may get while nothing else needs a save.
     const SAVE_TIME_SECS: u64 = 24 * 60 * 60;
-    /// The same while only the stored time shows how long the player ran.
-    const SAVE_TIME_BEHIND_SECS: u64 = 60 * 60;
-    /// A clock behind by no more than this was only corrected a little.
-    const SMALL_GAP_SECS: u64 = 60 * 60;
-    /// 2026-01-01. A clock before this was never set, as on a machine without
-    /// a battery-backed clock, and proves nothing about the stored time.
-    const CLOCK_WAS_SET: u64 = 1_767_225_600;
+    /// The same while no clock is believed: only the stored time shows then how long the
+    /// player ran.
+    const SAVE_TIME_UNDATED_SECS: u64 = 60 * 60;
 
     /// Why the store could not be opened or saved.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1508,8 +1634,6 @@ mod durable {
     enum Failure {
         Store(persist::Error),
         Authority,
-        ClockAhead,
-        StoredClockAhead,
         OtherRight,
     }
 
@@ -1519,11 +1643,6 @@ mod durable {
             match &self.0 {
                 Failure::Store(error) => error.category(),
                 Failure::Authority => "pairing_authority_unavailable",
-                // Correct the system clock. Only if it is right, reset.
-                Failure::ClockAhead => "pairing_clock_ahead",
-                // The clock was once far ahead, and that time was stored. If
-                // the clock is right now, `PairingStore::reset` is the way out.
-                Failure::StoredClockAhead => "pairing_stored_clock_ahead",
                 Failure::OtherRight => "pairing_right_not_storable",
             }
         }
@@ -1574,24 +1693,12 @@ mod durable {
 
     /// What this module needs from `Store`, so that tests can fail or pause it.
     pub(super) trait Disk: Send {
-        fn save(
-            &mut self,
-            records: &[Record],
-            wall: u64,
-            next_number: u32,
-            ever_paired: bool,
-        ) -> Result<(), persist::Error>;
+        fn save(&mut self, content: &Content) -> Result<(), persist::Error>;
         fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error>;
     }
     impl Disk for Store {
-        fn save(
-            &mut self,
-            records: &[Record],
-            wall: u64,
-            next_number: u32,
-            ever_paired: bool,
-        ) -> Result<(), persist::Error> {
-            Store::save(self, records, wall, next_number, ever_paired)
+        fn save(&mut self, content: &Content) -> Result<(), persist::Error> {
+            Store::save(self, content.clone())
         }
         fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
             Store::is_directory(self, dir)
@@ -1602,8 +1709,8 @@ mod durable {
     /// grant and gave nobody a token. An earlier call may have done both, if
     /// this one repeats a redeemed grant, for example with another nonce.
     ///
-    /// Only `InvalidGrant` is about the request. For `NotSaved`, `ClockBehind`
-    /// and `Unavailable`, answer 503, never 401: the client should try again.
+    /// Only `InvalidGrant` is about the request. For `NotSaved` and
+    /// `Unavailable`, answer 503, never 401: the client should try again.
     /// Answer `Capacity` like a rate limit, with 429 and `Retry-After`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RedeemError {
@@ -1616,11 +1723,6 @@ mod durable {
         /// All 32 stored places are taken. Only an expiry or a revocation
         /// helps. Answer it like `Capacity`.
         NoPlace,
-        /// The clock is over 83 days behind our time, so that a new pairing
-        /// would last less than 7 days. Correct the clock. If it is right,
-        /// reset. In 1970, after a start without a clock battery, a reset does not
-        /// help: the new pairings end as soon as the clock is corrected.
-        ClockBehind,
     }
     impl RedeemError {
         /// A stable name without private values, for logs and messages.
@@ -1632,7 +1734,6 @@ mod durable {
                 Self::NotSaved(error) => error.category(),
                 Self::WouldShrink => "pairing_would_shrink",
                 Self::NoPlace => "pairing_no_place",
-                Self::ClockBehind => "pairing_clock_behind",
             }
         }
     }
@@ -1675,9 +1776,24 @@ mod durable {
         pub made_for: MadeFor,
         pub claims: Option<Claim>,
         pub used: bool,
-        /// The wall clock when it was paired, so wrong if that clock was.
+        /// The clock when it was paired, so wrong if that clock was. 0 if it was never set.
         pub paired_at_unix_seconds: u64,
-        pub expires_at_unix_seconds: u64,
+        /// The same for its last use. `None` if there was none by a clock that was believed.
+        pub last_used_at_unix_seconds: Option<u64>,
+        /// How much time has to pass without a use until it ends.
+        pub ends_after_seconds: u64,
+        /// Why it has no access now, although nobody has removed it.
+        pub no_access: Option<NoAccess>,
+        /// When a browser moved to its present address.
+        pub moved_at_unix_seconds: Option<u64>,
+    }
+
+    /// The words are those of the API.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NoAccess {
+        /// This version does not know what it may use.
+        LimitUnknown,
     }
 
     impl fmt::Debug for PairedController {
@@ -1690,7 +1806,7 @@ mod durable {
                 .field("grant_id", &self.grant_id)
                 .field("permission", &self.permission)
                 .field("paired_at_unix_seconds", &self.paired_at_unix_seconds)
-                .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
+                .field("ends_after_seconds", &self.ends_after_seconds)
                 .finish()
         }
     }
@@ -1865,7 +1981,8 @@ mod durable {
             self.maintain(now)?;
             let mut controllers = self.controllers.iter();
             let maker_is = controllers.find(|c| c.id == maker && c.stored.is_some());
-            if maker_is.is_none_or(|c| c.permission < Permission::Setup) {
+            let may = |c: &Controller| c.permission >= Permission::Setup && !c.is_limit_unknown();
+            if !maker_is.is_some_and(may) {
                 return Err(DeviceCodeRefused::Forbidden);
             }
             if permission > Permission::Control {
@@ -1902,6 +2019,14 @@ mod durable {
             self.pending
                 .retain(|pending| pending.code_from != CodeFrom::Client(maker));
             before != self.pending.len()
+        }
+
+        /// The stored one that this token was made for, whether or not it has access now. So
+        /// everybody can leave.
+        pub(crate) fn whose(&self, token: &Secret, kind: &Kind) -> Option<ControllerId> {
+            let digests = self.controllers.iter().map(|c| &c.digest);
+            let found = &self.controllers[find_digest(digests, &token.digest())?];
+            (found.stored.is_some() && found.kind().takes(kind)).then_some(found.id)
         }
 
         /// The device behind this token, also if it was removed but not on the disk.
@@ -2094,7 +2219,8 @@ mod durable {
             let Some(present) = controllers.find(|controller| controller.id == id) else {
                 return Ok(None);
             };
-            if present.permission > self.pending[index].permission {
+            // One without access has nothing that could be taken from it.
+            if !present.is_limit_unknown() && present.permission > self.pending[index].permission {
                 return Err(RedeemError::WouldShrink);
             }
             Ok(Some(id))
@@ -2102,10 +2228,7 @@ mod durable {
     }
 
     struct Snapshot {
-        records: Vec<Record>,
-        wall: u64,
-        next_number: u32,
-        ever_paired: bool,
+        content: Content,
         /// All of `Removals`. It is without them.
         removed: Vec<ControllerId>,
         /// `LanAuthority::unsaved` before this snapshot.
@@ -2117,17 +2240,14 @@ mod durable {
     impl Snapshot {
         /// Only with the store lock held, or an older one could be saved last.
         fn take(authority: &mut LanAuthority) -> Result<Self, StoreError> {
-            let records = records(authority)?;
+            let content = content(authority)?;
             // From here, a removal during the save sets it again.
             let unsaved = std::mem::take(&mut authority.unsaved);
             let unsaved_removal = std::mem::take(&mut authority.unsaved_removal);
             authority.saving_removal = unsaved_removal;
             authority.saving_since = Some(Instant::now());
             Ok(Self {
-                records,
-                wall: authority.last.unix_seconds,
-                next_number: authority.next_number,
-                ever_paired: authority.ever_paired,
+                content,
                 removed: authority.removals.all(),
                 unsaved,
                 unsaved_removal,
@@ -2135,7 +2255,7 @@ mod durable {
         }
 
         fn save(&self, disk: &mut dyn Disk) -> Result<(), persist::Error> {
-            disk.save(&self.records, self.wall, self.next_number, self.ever_paired)
+            disk.save(&self.content)
         }
 
         fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
@@ -2144,18 +2264,18 @@ mod durable {
             authority.save_error = result.err().map(StoreError::from);
             match result {
                 Ok(()) => {
-                    authority.saved_wall = self.wall;
+                    authority.saved_passed = self.content.kept.passed;
                     // Not those that were removed meanwhile.
                     authority.removals.saved(&self.removed);
                     for removed in &mut authority.removed {
                         removed.is_saved |= self.removed.contains(&removed.controller.id);
                     }
-                    for record in &self.records {
+                    for record in &self.content.records {
                         let mut stored = authority.controllers.iter_mut();
                         let stored = stored
                             .find_map(|c| c.stored.as_mut().filter(|s| s.number == record.number));
                         if let Some(stored) = stored {
-                            stored.saved_expiry = record.expires_at;
+                            stored.saved_use = record.last_use;
                         }
                     }
                 }
@@ -2188,8 +2308,8 @@ mod durable {
     /// The stored side of one authority. Dropping it releases the directory;
     /// the authority then keeps working from memory, and saves nothing.
     ///
-    /// Every method except `instance`, `is_broken` and `clock_behind` may block on the disk,
-    /// without holding the authority lock.
+    /// Every method except `instance` and `is_broken` may block on the disk, without holding
+    /// the authority lock.
     /// Never call one from an async, render or output thread, or while holding
     /// the authority lock. Limit the redemptions that may wait, and keep
     /// separate capacity for revocations, so that these can always start.
@@ -2234,8 +2354,7 @@ mod durable {
 
         /// Discards all stored controllers and the stored time. Only for an
         /// explicit request by the owner. Drop the running `PairingStore` and
-        /// its authority first, and correct the clock: a running store makes
-        /// this fail as in use, and a wrong clock would be stored again.
+        /// its authority first: a running store makes this fail as in use.
         ///
         /// After an error, call `reset` again, never `open`: the old content
         /// may still be there, and `open` would restore it.
@@ -2247,10 +2366,7 @@ mod durable {
         ) -> Result<(LanAuthority, Self), StoreError> {
             let store = Store::reset(dir, &identity(origin, pin))?;
             let empty = Loaded {
-                records: Vec::new(),
-                wall_high_water: 0,
-                next_number: 1,
-                ever_paired: false,
+                content: Content::EMPTY,
                 moved: false,
             };
             LanAuthority::start_persistent(now, store, empty)
@@ -2321,9 +2437,6 @@ mod durable {
                     return Ok(receipt);
                 }
                 let index = authority.pending_index(&digest, for_browser)?;
-                if authority.clock_behind(now) {
-                    return Err(RedeemError::ClockBehind);
-                }
                 authority.replaced(index, browser)?;
                 if !authority.pending[index].acl.local_player {
                     return Ok(authority.redeem(now, grant, nonce)?);
@@ -2340,9 +2453,6 @@ mod durable {
                     return Ok(receipt);
                 }
                 let index = authority.pending_index(&digest, for_browser)?;
-                if authority.clock_behind(now) {
-                    return Err(RedeemError::ClockBehind);
-                }
                 let replaced = authority.replaced(index, browser)?;
                 if authority
                     .controllers
@@ -2358,7 +2468,11 @@ mod durable {
                 let stored = Stored {
                     number,
                     name: introduction.name.clone(),
-                    paired_at: now.unix_seconds,
+                    // The clock as it is may still be wrong, but it is better than nothing.
+                    paired_at: match now.trust {
+                        Trust::NeverSet => 0,
+                        _ => now.date(),
+                    },
                     made_for: MadeFor {
                         kind: browser.map_or(Kind::Client, |browser| Kind::Browser {
                             at: browser.at.clone(),
@@ -2366,8 +2480,11 @@ mod durable {
                         code_from: authority.pending[index].code_from,
                     },
                     claims: introduction.claims,
+                    outputs: Outputs::All,
+                    moved_at: None,
                     used: false,
-                    saved_expiry: prepared.expires_at_unix_seconds,
+                    last_used_at: None,
+                    saved_use: prepared.last_use,
                 };
                 let record = new_record(&authority.pending[index], &prepared, &stored)?;
                 // Used up now, whatever becomes of the save. So a number that
@@ -2375,10 +2492,11 @@ mod durable {
                 authority.next_number = number.checked_add(1).ok_or(PairingError::Unavailable)?;
                 let mut snapshot = Snapshot::take(&mut authority)?;
                 if let Some(replaced) = replaced.map(ControllerId::wire) {
-                    snapshot.records.retain(|r| r.controller_id != replaced);
+                    let records = &mut snapshot.content.records;
+                    records.retain(|r| r.controller_id != replaced);
                 }
-                snapshot.records.push(record);
-                snapshot.ever_paired = true;
+                snapshot.content.records.push(record);
+                snapshot.content.ever_paired = true;
                 authority.saving_pairing = true;
                 let removals = Arc::clone(&authority.removals);
                 (snapshot, prepared, stored, replaced, removals)
@@ -2498,9 +2616,8 @@ mod durable {
         }
 
         /// Saves if a removal is not saved yet, or if the stored time is a day
-        /// old, or an hour while the clock is over an hour behind and there is
-        /// a controller to expire. Returns whether it saved. Call it about once
-        /// a minute.
+        /// old, or an hour while no clock is believed and there is a controller
+        /// to expire. Returns whether it saved. Call it about once a minute.
         ///
         /// A clock failure does not prevent the save, and is returned after it.
         /// If the save fails too, its error is returned instead.
@@ -2512,14 +2629,14 @@ mod durable {
             let (clock, due) = {
                 let mut authority = self.lock_own(authority)?;
                 let clock = authority.observe(clock);
-                let hourly = clock.is_ok_and(|now| authority.gap(now) > SMALL_GAP_SECS)
+                let hourly = clock.is_ok_and(|now| now.trust != Trust::Believed)
                     && authority.controllers.iter().any(|c| c.stored.is_some());
                 let limit = if hourly {
-                    SAVE_TIME_BEHIND_SECS
+                    SAVE_TIME_UNDATED_SECS
                 } else {
                     SAVE_TIME_SECS
                 };
-                let age = authority.last.unix_seconds - authority.saved_wall;
+                let age = authority.passed.saturating_sub(authority.saved_passed);
                 (clock.map(|_| ()), authority.unsaved || age >= limit)
             };
             if due {
@@ -2563,19 +2680,6 @@ mod durable {
             self.save(disk.as_mut(), authority)?;
             clock?;
             Ok(())
-        }
-
-        /// Whether new pairings are refused because the clock is too far behind,
-        /// so that the owner can be told before trying to pair. Never waits for
-        /// the disk: it takes only the authority lock.
-        pub fn clock_behind(
-            &self,
-            authority: &Mutex<LanAuthority>,
-            clock: impl Fn() -> Result<ClockSample, PairingError>,
-        ) -> Result<bool, StoreError> {
-            let mut authority = self.lock_own(authority)?;
-            let now = authority.observe(clock)?;
-            Ok(authority.clock_behind(now))
         }
 
         fn save(
@@ -2626,17 +2730,10 @@ mod durable {
             type Real = std::sync::Arc<Mutex<Option<Box<dyn Disk>>>>;
             struct Paused(Real, std::sync::mpsc::Receiver<()>);
             impl Disk for Paused {
-                fn save(
-                    &mut self,
-                    records: &[Record],
-                    wall: u64,
-                    next_number: u32,
-                    ever_paired: bool,
-                ) -> Result<(), persist::Error> {
+                fn save(&mut self, content: &Content) -> Result<(), persist::Error> {
                     let _ = self.1.recv();
                     let mut real = self.0.lock().unwrap();
-                    let real = real.as_mut().unwrap();
-                    real.save(records, wall, next_number, ever_paired)
+                    real.as_mut().unwrap().save(content)
                 }
                 fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
                     self.0.lock().unwrap().as_ref().unwrap().is_directory(dir)
@@ -2677,9 +2774,12 @@ mod durable {
             right: controller.permission,
             made_for: stored.made_for.clone(),
             claims: stored.claims,
+            outputs: stored.outputs.clone(),
+            moved_at: stored.moved_at,
             used: stored.used,
+            last_use: controller.last_use,
             paired_at: stored.paired_at,
-            expires_at: controller.expires_at_unix_seconds,
+            last_used_at: stored.last_used_at,
         })
     }
 
@@ -2701,29 +2801,47 @@ mod durable {
             right: pending.permission,
             made_for: stored.made_for.clone(),
             claims: stored.claims,
+            outputs: stored.outputs.clone(),
+            moved_at: stored.moved_at,
             used: stored.used,
+            last_use: prepared.last_use,
             paired_at: stored.paired_at,
-            expires_at: prepared.expires_at_unix_seconds,
+            last_used_at: stored.last_used_at,
         })
     }
 
-    fn records(authority: &LanAuthority) -> Result<Vec<Record>, StoreError> {
+    /// What belongs on the disk now, as one: a use can never be later than the passed time.
+    fn content(authority: &LanAuthority) -> Result<Content, StoreError> {
         let controllers = authority.controllers.iter();
         let stored = controllers.filter_map(|c| Some(record(c, c.stored.as_ref()?)));
-        stored.collect()
+        Ok(Content {
+            records: stored.collect::<Result<_, StoreError>>()?,
+            kept: life::Kept {
+                passed: authority.passed,
+                clock: authority
+                    .removals
+                    .keep()
+                    .clock
+                    .map(|at| at.min(MAX_WIRE_INTEGER)),
+            },
+            was_off: authority.was_off,
+            next_number: authority.next_number,
+            ever_paired: authority.ever_paired,
+        })
     }
 
     /// A record names no right, because only `local_player` is ever stored. So
     /// a restored controller has exactly that one, to read or to control.
-    fn restore(record: &Record, now: ClockSample) -> Result<Controller, StoreError> {
+    fn restore(record: &Record, now: ClockSample, passed: u64) -> Result<Controller, StoreError> {
         let damaged = |_| StoreError::from(persist::Error::Damaged);
-        let left = record.expires_at.saturating_sub(now.unix_seconds);
+        let end = record.last_use.saturating_add(CREDENTIAL_SECS);
+        let left = end.saturating_sub(passed);
         Ok(Controller {
             id: ControllerId::parse(&record.controller_id).map_err(damaged)?,
             grant: GrantId::parse(&record.grant_id).map_err(damaged)?,
             digest: record.token_digest,
             deadline: deadline(now, left.min(CREDENTIAL_SECS))?,
-            expires_at_unix_seconds: record.expires_at,
+            last_use: record.last_use,
             permission: record.right,
             acl: AccessList::for_local_player(),
             binding_revision: 0,
@@ -2733,26 +2851,25 @@ mod durable {
                 paired_at: record.paired_at,
                 made_for: record.made_for.clone(),
                 claims: record.claims,
+                outputs: record.outputs.clone(),
+                moved_at: record.moved_at,
                 used: record.used,
-                saved_expiry: record.expires_at,
+                last_used_at: record.last_used_at,
+                saved_use: record.last_use,
             }),
         })
     }
 
-    /// The higher of the current and the stored time, if both are plausible.
-    fn restored_wall(now: u64, stored: u64) -> Result<u64, StoreError> {
-        let latest = MAX_WIRE_INTEGER - CREDENTIAL_SECS;
-        if now > latest
-            || (stored >= CLOCK_WAS_SET && now > stored.saturating_add(MAX_CLOCK_AHEAD_SECS))
-        {
-            return Err(StoreError(Failure::ClockAhead));
-        }
-        if stored > latest
-            || (now >= crate::BUILT && stored > now.saturating_add(MAX_CLOCK_BEHIND_SECS))
-        {
-            return Err(StoreError(Failure::StoredClockAhead));
-        }
-        Ok(now.max(stored))
+    fn no_access(outputs: &Outputs) -> Option<NoAccess> {
+        (*outputs != Outputs::All).then_some(NoAccess::LimitUnknown)
+    }
+
+    /// As a later version may leave them: each has a list that this one does not know.
+    #[cfg(test)]
+    pub(crate) fn limit_all_stored(folder: &std::path::Path) {
+        let path = folder.join("controllers.json");
+        let bytes = persist::with_outputs(&std::fs::read(&path).unwrap(), &["a1", "b2"]);
+        std::fs::write(path, bytes).unwrap();
     }
 
     /// The grants that a store has saved, sorted. `None` if it cannot be read. Says
@@ -2769,14 +2886,14 @@ mod durable {
     }
 
     /// Reads what a store has saved, for example from a backup. Returns the
-    /// controllers, newest first, also expired ones, and the latest time that it
-    /// names. Fails if it is damaged or belongs to another `pin`.
+    /// controllers, newest first, also those that have ended, and the clock at
+    /// that save, or 0. Fails if it is damaged or belongs to another `pin`.
     pub(crate) fn check_stored(
         bytes: &[u8],
         pin: [u8; 32],
     ) -> Result<(Vec<PairedController>, u64), StoreError> {
         // Any address will do. The next start replaces the stored one.
-        let loaded = persist::decode(bytes, &identity("https://127.0.0.1:1", pin))?;
+        let loaded = persist::decode(bytes, &identity("https://127.0.0.1:1", pin))?.content;
         let damaged = |_| StoreError::from(persist::Error::Damaged);
         let mut list = Vec::with_capacity(loaded.records.len());
         for record in &loaded.records {
@@ -2790,14 +2907,31 @@ mod durable {
                 claims: record.claims,
                 used: record.used,
                 paired_at_unix_seconds: record.paired_at,
-                expires_at_unix_seconds: record.expires_at,
+                last_used_at_unix_seconds: record.last_used_at,
+                ends_after_seconds: record
+                    .last_use
+                    .saturating_add(CREDENTIAL_SECS)
+                    .saturating_sub(loaded.kept.passed),
+                no_access: no_access(&record.outputs),
+                moved_at_unix_seconds: record.moved_at,
             });
         }
         list.sort_by_key(|entry| std::cmp::Reverse(entry.number));
-        Ok((list, loaded.wall_high_water))
+        Ok((list, loaded.kept.clock.unwrap_or(0)))
     }
 
     impl LanAuthority {
+        /// Since when the player was off, by the clock, if that was for longer than what counts
+        /// of it. An old copy of the folder looks the same.
+        pub(crate) fn was_off_since(&self) -> Option<u64> {
+            self.was_off.map(|off| off.since)
+        }
+
+        /// Whether the first date of this process has come since the last call.
+        pub(crate) fn take_new_date(&mut self) -> bool {
+            std::mem::take(&mut self.has_new_date)
+        }
+
         /// Whether the disk may still hold a controller that was removed here
         /// before its expiry, also while the save that is to change that runs.
         pub fn removal_unsaved(&self) -> bool {
@@ -2838,15 +2972,18 @@ mod durable {
 
         /// Removed ones without any access, which a restart may bring back. Newest first.
         pub fn removed_controllers(&self) -> Vec<PairedController> {
-            Self::listed(self.removed.iter().map(|removed| &removed.controller))
+            self.listed(self.removed.iter().map(|removed| &removed.controller))
         }
 
         /// The stored controllers, newest first. From memory, not the disk.
         pub fn paired_controllers(&self) -> Vec<PairedController> {
-            Self::listed(self.controllers.iter())
+            self.listed(self.controllers.iter())
         }
 
-        fn listed<'a>(controllers: impl Iterator<Item = &'a Controller>) -> Vec<PairedController> {
+        fn listed<'a>(
+            &self,
+            controllers: impl Iterator<Item = &'a Controller>,
+        ) -> Vec<PairedController> {
             let mut list: Vec<_> = controllers
                 .filter_map(|c| {
                     let stored = c.stored.as_ref()?;
@@ -2860,7 +2997,10 @@ mod durable {
                         claims: stored.claims,
                         used: stored.used,
                         paired_at_unix_seconds: stored.paired_at,
-                        expires_at_unix_seconds: c.expires_at_unix_seconds,
+                        last_used_at_unix_seconds: stored.last_used_at,
+                        ends_after_seconds: c.end().saturating_sub(self.passed),
+                        no_access: no_access(&stored.outputs),
+                        moved_at_unix_seconds: stored.moved_at,
                     })
                 })
                 .collect();
@@ -2879,7 +3019,7 @@ mod durable {
             Ok(now)
         }
 
-        /// Starts from stored controllers, with their original expiry. Grants
+        /// Starts from stored controllers, with their last use. Grants
         /// and receipts are never stored, so none exist after a restart.
         pub(super) fn start_persistent(
             now: ClockSample,
@@ -2895,42 +3035,46 @@ mod durable {
             loaded: &Loaded,
             removals: &Arc<Removals>,
         ) -> Result<(Self, PairingStore), StoreError> {
-            let now = ClockSample {
-                monotonic: now.monotonic,
-                unix_seconds: restored_wall(now.unix_seconds, loaded.wall_high_water)?,
-            };
+            let loaded_from = loaded.moved;
+            let loaded = &loaded.content;
             let mut authority = Self::start(now)?;
             authority.next_number = loaded.next_number;
             authority.ever_paired = loaded.ever_paired;
             authority.removals = Arc::clone(removals);
+            authority.was_off = loaded.was_off;
+            let instance = *random()?;
+            authority.store = Some(instance);
+            // Before anybody is let in: if the clock is believed already, the time off counts.
+            removals.begin(loaded.kept, now);
+            if let Some((off, found)) = removals.long_off() {
+                authority.was_off = Some(persist::WasOff {
+                    since: off.since,
+                    found,
+                });
+            }
+            authority.observe_clock(now)?;
+            let passed = authority.passed;
             // Taken before the records are chosen: only these are surely not in the save below.
             let left_out = removals.all();
             for stored in &loaded.records {
-                if stored.expires_at <= now.unix_seconds || removals.has(&stored.controller_id) {
+                let end = stored.last_use.saturating_add(CREDENTIAL_SECS);
+                if end <= passed || removals.has(&stored.controller_id) {
                     continue;
                 }
-                let controller = restore(stored, now)?;
+                let controller = restore(stored, now, passed)?;
                 lower_expiry(&mut authority.next_record_expiry, controller.deadline);
-                lower_expiry(
-                    &mut authority.next_controller_wall_expiry,
-                    controller.expires_at_unix_seconds,
-                );
+                lower_expiry(&mut authority.next_controller_end, controller.end());
                 authority.controllers.push(controller);
             }
-            let instance = *random()?;
-            authority.store = Some(instance);
             // Opening does not prove that the content is durable. This does.
-            disk.save(
-                &records(&authority)?,
-                now.unix_seconds,
-                authority.next_number,
-                authority.ever_paired,
-            )?;
-            authority.saved_wall = now.unix_seconds;
+            disk.save(&content(&authority)?)?;
+            authority.saved_passed = passed;
+            authority.unsaved = false;
+            authority.has_new_date = false;
             removals.saved(&left_out);
             let store = PairingStore {
                 instance,
-                moved_with: (loaded.moved && !authority.controllers.is_empty())
+                moved_with: (loaded_from && !authority.controllers.is_empty())
                     .then(|| authority.last_pairing_number()),
                 disk: Mutex::new(disk),
             };
@@ -2938,21 +3082,16 @@ mod durable {
         }
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use durable::limit_all_stored;
 #[cfg(target_os = "linux")]
 pub(crate) use durable::{check_stored, stored_grants, stored_origin};
 #[cfg(target_os = "linux")]
 pub use durable::{
     AccessReason, AccessRefused, AccessState, BrowserAt, BrowserCode, CodeRefused, DeviceCode,
-    DeviceCodeRefused, PairedController, PairingStore, RedeemError, Revocation, StoreError, Typist,
-    CODE_TRIES_PER_ADDRESS, CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
+    DeviceCodeRefused, NoAccess, PairedController, PairingStore, RedeemError, Revocation,
+    StoreError, Typist, CODE_TRIES_PER_ADDRESS, CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
 };
-
-/// When a pairing was last used. After a power cut the real time can be about a week
-/// later. A pairing from before uses counted has a shorter life, and gives the time
-/// of pairing until it is used.
-pub(crate) fn last_used(paired_at: u64, expires_at: u64) -> u64 {
-    paired_at.max(expires_at.saturating_sub(CREDENTIAL_SECS))
-}
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);

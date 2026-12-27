@@ -15,20 +15,20 @@ installer. Nothing calls `Acme::start` outside of tests.
 - **Paired devices never see the second one.** Pairing codes name the IP address. A device
   that is given the owner's name refuses the key, on purpose.
 - The own certificate is valid for 800 days, begins 7 days in the past, and is made again
-  from the same key with 200 days left, also while the service runs. Home Assistant and
-  the app check the dates by their own clocks. Macs refuse more than 825 days. While it
-  runs, the clock must have gone on for 20 hours without a jump before that. If the clock
-  jumps so far that the certificate seems to have ended, the service stops, and makes
-  another one only after 10 minutes without a jump.
-- **A clock before the date of the build** was never set. The present certificate is used as
-  it is. If there is none, it begins at the date of the build, and is made again once the
-  clock is right. Releases must set `CASSIST_BUILT` to the time of the commit, in Unix
-  seconds. Without it, the date is 1 January 2026.
-- **A certificate that begins later than now** was made while the clock was ahead, or the
-  clock is behind now. The engine cannot tell. It makes a new one after 10 minutes without a
-  jump, also after a restart, and gives no pairing code until then. The old one is kept
-  beside it. If the new one seems to have ended after a jump, and the old one is valid, the
-  old one is used at once.
+  from the same key with 200 days left, while the service runs. Paired devices look at its key
+  and not at its dates. Browsers do, and Macs refuse more than 825 days.
+- **No answer depends on the dates, only the renewal,** and that goes by a clock that is
+  believed: ten minutes without a jump if the certificate does not fit the clock, and also for
+  the first look after a start; otherwise 20 hours. A start keeps the present certificate,
+  whatever the clock says by then. The service never starts again for this, and gives pairing
+  codes all the time.
+- **A clock before the date of the build** was never set. If there is no certificate, it begins
+  at the date of the build, and is made again once the clock is believed. Releases must set
+  `CASSIST_BUILT` to the time of the commit, in Unix seconds. Without it, the date is 1 January
+  2026.
+- The certificate before the present one is kept beside it. If the present one does not fit the
+  clock at a renewal and the other one does, that one comes back, and browsers are not asked
+  again. With several addresses, that holds for one of them; the others get new ones.
 - A certificate for the name stays in use when it has expired. The browser says so. The
   clock of the engine may be the one that is wrong.
 - `LocalService::authorities` lists every `Host` that counts now. Ask for each request.
@@ -130,14 +130,10 @@ measured: memory, and the size of the program.
 ## Known gaps
 
 - Removing the name and setting it again forgets a wait that the authority asked for.
-- If the clock is more than 7 days ahead when the engine's own certificate is made or
-  renewed at a start, others refuse it until 10 minutes after the clock is right. Home
-  Assistant may have stopped by then, until a person acts. If the clock was more than 23 days
-  ahead, the list of pairings keeps that time, and `clock_behind` stays: see `lan.md`.
+- If a clock that is far ahead is believed, the certificate that is made then begins later than now
+  for everybody else. Browsers warn until 10 minutes after the clock is right. Paired devices go on.
 - A clock that is corrected very slowly, without a jump, cannot be noticed.
 - If a clock was years ahead once, and later jumps to that same time again, the certificate
-  from then is used at once. Devices refuse it until 10 minutes after the clock is right.
-- While a clock was never set, a pairing that ended while the computer was off works again.
-  It is refused within a second once the clock is right.
+  from then is used again. Browsers warn until 10 minutes after the clock is right.
 
 **Not tested:** a real authority, a real Cloudflare account, and a real router.

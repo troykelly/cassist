@@ -222,7 +222,7 @@ To let Home Assistant look but not control, run `cassist-engine player pair --vi
 
 ## Pair again
 
-A pairing stays valid while it is used. It ends 90 days after the last use, or when you remove it. To change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.
+A pairing stays valid while it is used. It ends about 90 days after the last use, or when you remove it. To change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.
 
 Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md#pairing-devices) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
 
@@ -249,6 +249,12 @@ If you remove the pairing on the player, Status can first say that there is no c
 If Status says that the versions do not match, update both sides: the player on the music computer and Cassist in Home Assistant. Then restart Home Assistant. In some cases Home Assistant also finds an updated player by itself, within about 25 minutes.
 
 If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reload**.
+
+If Status says "No access. This Cassist does not know our limits", Cassist on the computer that plays is older than the limit that this device was given. Update it. Home Assistant then connects by itself.
+
+If Status says "This device has no access now", Cassist gives no reason that Home Assistant knows. Ask the person who installed Cassist.
+
+In both cases your pairing is kept, so do not pair again now. A pairing ends after about 90 days without use, and the time without access counts too. If Home Assistant has never been connected with this pairing, select **Reload** as described above once access is back.
 
 ## Who can see your names and titles
 
@@ -323,7 +329,7 @@ There is one exception. If Home Assistant found its list of integrations damaged
 
 Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 90 more days of running. That file is deleted only while Cassist stays installed. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
 
-The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, 90 days after its last use. To remove it at once, run this on the music computer, as the user who runs the player:
+The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, about 90 days after its last use. To remove it at once, run this on the music computer, as the user who runs the player:
 
 ```sh
 cassist-engine player paired      # the list, newest first, with an ID for each

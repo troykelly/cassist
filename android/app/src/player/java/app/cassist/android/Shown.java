@@ -1,5 +1,6 @@
 package app.cassist.android;
 
+import android.view.View;
 import java.util.List;
 import java.util.Objects;
 
@@ -18,6 +19,19 @@ record Shown(int title, int text, boolean problem, boolean offline, int answer, 
      * keyboard, looks dimmed and does nothing. Without this, the focus would jump to Stop.
      */
     enum Press { HIDDEN, DISABLED, BUSY, READY }
+
+    /** WAITING: there is a track, but its length comes only a moment later. The bar keeps its place, so that no button moves. */
+    enum Bar {
+        NONE(View.GONE), WAITING(View.INVISIBLE), THERE(View.VISIBLE);
+        final int visibility;
+        Bar(int visibility) { this.visibility = visibility; }
+    }
+
+    static Bar bar(Player.Snapshot snapshot) {
+        if (snapshot == null || snapshot.track() == null || snapshot.state() == Player.State.FAILED) return Bar.NONE;
+        Long length = snapshot.track().durationMs();
+        return length == null || length <= 0 ? Bar.WAITING : Bar.THERE;
+    }
 
     /** The network that leads to the player. */
     enum Network { FOUND, SEARCHING, NONE }

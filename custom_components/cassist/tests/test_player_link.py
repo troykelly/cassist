@@ -27,7 +27,13 @@ from custom_components.cassist._player_types import (
     RequestFailed,
 )
 from custom_components.cassist.tests.fake_engine import EXAMPLES, HOLD, FakeEngine
-from custom_components.cassist.tests.loopback_fixture import b64
+from custom_components.cassist.tests.loopback_fixture import (
+    NO_ACCESS_LATER,
+    UPGRADE_DENIAL,
+    UPGRADE_RATE_LIMITED,
+    b64,
+    no_access,
+)
 
 ROOT, FOLDER = "R" * 21 + "A", "F" * 21 + "A"
 TRACK, CURSOR = "T" * 21 + "A", "C" * 21 + "A"
@@ -237,6 +243,36 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
             self.engine.upgrade = mode
             self.assertEqual((await self.refused(client.Unavailable)).retry_after, 7)
         self.assertEqual(self.engine.upgrades, 3)
+
+    async def test_no_access_for_now_and_why(self):
+        """The contract's bytes, a later word and a later field: never another version."""
+        for answer, reason in (
+            (no_access(), "limit_unknown"), (NO_ACCESS_LATER, "synthetic_word"),
+            (no_access("}", ',"more":{"new":1}}'), "limit_unknown"), (no_access("limit_unknown", "Not A Word"), ""),
+            (no_access("No access now", "Another title"), "limit_unknown"),
+            (no_access("}", ',"a":-1,"b":1.5,"c":null,"d":%s}' % ("9" * 40)), "limit_unknown"),
+            (no_access('"limit_unknown"', "7"), ""), (no_access(',"noAccess":"limit_unknown"', ""), ""),
+        ):
+            with self.subTest(answer=answer):
+                self.engine.upgrade = answer
+                failure = await self.refused(client.NoAccessNow)
+                self.assertEqual((failure.reason, failure.retry_after), (reason, 60))
+        for answer in (
+            no_access(":503", ":403"), no_access("no_access_now", "something_else"),
+            no_access().replace(b"Retry-After: 60\r\n", b""), no_access().replace(b"503 Service", b"429 Service"),
+        ):
+            with self.subTest(answer=answer):
+                self.engine.upgrade = answer
+                await self.refused(client.ProtocolFailure)
+
+    async def test_only_that_answer_may_hold_any_number(self):
+        for answer in (UPGRADE_DENIAL, UPGRADE_RATE_LIMITED):
+            head, body = answer.split(b"\r\n\r\n")
+            changed = body.replace(b"}", b',"more":1.5}')
+            self.engine.upgrade = head.replace(b"Length: %d" % len(body), b"Length: %d" % len(changed)) + b"\r\n\r\n" + changed
+            # Even if the names of the fields did not matter.
+            with self.subTest(answer=answer), patch.object(client, "_fields", lambda value, _: True):
+                await self.refused(client.ProtocolFailure)
 
     async def test_no_answer_and_no_server(self):
         self.engine.upgrade = "hang"

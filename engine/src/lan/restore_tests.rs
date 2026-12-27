@@ -1,6 +1,7 @@
 use super::{
     durable::Disk,
-    persist::{Cause, Durable, Error, Identity, Loaded, Record, Store, MAX_RECORDS},
+    life::Kept,
+    persist::{self, Cause, Durable, Error, Identity, Loaded, Record, Store, MAX_RECORDS},
     *,
 };
 use std::{
@@ -33,7 +34,8 @@ const FAILURES: [Outcome; 3] = [
 #[derive(Default)]
 struct Content {
     records: Vec<Record>,
-    wall: u64,
+    kept: Kept,
+    was_off: Option<persist::WasOff>,
     /// 0 before the first save.
     next_number: u32,
     ever_paired: bool,
@@ -51,15 +53,10 @@ struct Content {
 struct Fake(Arc<Mutex<Content>>);
 
 impl Disk for Fake {
-    fn save(
-        &mut self,
-        records: &[Record],
-        wall: u64,
-        next_number: u32,
-        ever_paired: bool,
-    ) -> Result<(), Error> {
-        assert!(ever_paired || records.is_empty());
-        assert!(records.iter().all(|record| record.number < next_number));
+    fn save(&mut self, new: &persist::Content) -> Result<(), Error> {
+        assert!(new.ever_paired || new.records.is_empty());
+        assert!(new.records.iter().all(|r| r.number < new.next_number));
+        assert!(new.records.iter().all(|r| r.last_use <= new.kept.passed));
         let during = self.0.lock().unwrap().during.take();
         if let Some(during) = during {
             during();
@@ -68,10 +65,12 @@ impl Disk for Fake {
         content.saves += 1;
         let outcome = content.plan.pop_front().unwrap_or(Outcome::Saved);
         if matches!(outcome, Outcome::Saved | Outcome::Unknown(true)) {
-            content.records = records.to_vec();
-            content.wall = content.wall.max(wall);
-            content.next_number = content.next_number.max(next_number);
-            content.ever_paired = ever_paired;
+            content.records.clone_from(&new.records);
+            let passed = new.kept.passed.max(content.kept.passed);
+            content.kept = Kept { passed, ..new.kept };
+            content.was_off = new.was_off;
+            content.next_number = content.next_number.max(new.next_number);
+            content.ever_paired = new.ever_paired;
         }
         let now = (
             content.records.clone(),
@@ -105,8 +104,9 @@ impl Fake {
         self.0.lock().unwrap().saves
     }
 
-    fn wall(&self) -> u64 {
-        self.0.lock().unwrap().wall
+    /// In seconds, as saved.
+    fn passed(&self) -> u64 {
+        self.0.lock().unwrap().kept.passed
     }
 
     fn count(&self) -> usize {
@@ -127,17 +127,17 @@ impl Fake {
         let loaded = {
             let content = self.0.lock().unwrap();
             Loaded {
-                records: content.records.clone(),
-                wall_high_water: content.wall,
-                next_number: content.next_number.max(1),
-                ever_paired: content.ever_paired,
+                content: persist::Content {
+                    records: content.records.clone(),
+                    kept: content.kept,
+                    was_off: content.was_off,
+                    next_number: content.next_number.max(1),
+                    ever_paired: content.ever_paired,
+                },
                 moved: false,
             }
         };
-        let now = ClockSample {
-            monotonic: Instant::now(),
-            unix_seconds,
-        };
+        let now = ClockSample::at(Instant::now(), unix_seconds);
         let (authority, store) =
             LanAuthority::start_with(now, Box::new(self.clone()), &loaded, &removals)?;
         Ok(Player::new(authority, store, now))
@@ -167,31 +167,44 @@ impl Player {
     fn advance(&self, seconds: u64) {
         let mut now = self.now.lock().unwrap();
         now.monotonic += Duration::from_secs(seconds);
-        now.unix_seconds += seconds;
+        Self::pass(&mut now, seconds);
+    }
+
+    /// The clock can come to a time that can be right.
+    fn pass(now: &mut ClockSample, seconds: u64) {
+        now.running += Duration::from_secs(seconds);
+        let clock = ClockSample::at(now.monotonic, now.unix_seconds + seconds);
+        (now.unix_seconds, now.trust) = (clock.unix_seconds, clock.trust);
     }
 
     fn run(&self, time: Duration) {
-        self.now.lock().unwrap().monotonic += time;
+        let mut now = self.now.lock().unwrap();
+        now.monotonic += time;
+        now.running += time;
+    }
+
+    /// The whole computer sleeps.
+    fn sleep(&self, seconds: u64) {
+        Self::pass(&mut self.now.lock().unwrap(), seconds);
     }
 
     fn set_wall(&self, unix_seconds: u64) {
-        self.now.lock().unwrap().unix_seconds = unix_seconds;
+        let mut now = self.now.lock().unwrap();
+        *now = ClockSample {
+            running: now.running,
+            ..ClockSample::at(now.monotonic, unix_seconds)
+        };
     }
 
-    /// The time that expiry uses.
+    /// How much time has passed for the pairings.
     fn time(&self) -> u64 {
         let mut authority = self.authority.lock().unwrap();
         authority.maintain(self.now()).unwrap();
-        authority.last.unix_seconds
+        authority.passed
     }
 
     fn stop(&self) -> Result<(), StoreError> {
         self.store.stop(&self.authority, || Ok(self.now()))
-    }
-
-    fn clock_behind(&self) -> bool {
-        let clock = || Ok(self.now());
-        self.store.clock_behind(&self.authority, clock).unwrap()
     }
 
     /// An output of this controller. It is revoked when outputs are closed.
@@ -282,10 +295,6 @@ impl Player {
     }
 }
 
-fn category(result: Result<Player, StoreError>) -> &'static str {
-    result.err().expect("must not start").category()
-}
-
 const NOTHING: Scope<'_> = Scope {
     targets: &[],
     sources: &[],
@@ -312,10 +321,7 @@ impl Directory {
     }
 
     fn start(&self) -> Player {
-        let now = ClockSample {
-            monotonic: Instant::now(),
-            unix_seconds: START,
-        };
+        let now = ClockSample::at(Instant::now(), START);
         let (authority, store) = PairingStore::open(self.descriptor(), ORIGIN, PIN, now).unwrap();
         Player::new(authority, store, now)
     }
@@ -381,9 +387,15 @@ fn a_reset_needs_the_running_store_dropped_and_forgets_everything() {
         pin: PIN,
     };
     let (_, loaded) = Store::open(directory.descriptor(), &identity).unwrap();
-    assert!(loaded.records.is_empty());
-    assert_eq!((loaded.wall_high_water, loaded.next_number), (START, 1));
-    assert!(!loaded.ever_paired);
+    let kept = Kept {
+        passed: 0,
+        clock: Some(START),
+    };
+    let content = persist::Content {
+        kept,
+        ..persist::Content::EMPTY
+    };
+    assert_eq!(loaded.content, content);
 }
 
 #[test]
@@ -827,43 +839,40 @@ fn the_stored_limit_keeps_the_grant_and_expiry_makes_room() {
 }
 
 #[test]
-fn a_restart_keeps_the_original_expiry() {
+fn a_restart_keeps_the_last_use() {
     let disk = Fake::default();
-    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Read);
-    let expiry = START + CREDENTIAL_SECS;
-    assert_eq!(receipt.expires_at_unix_seconds, expiry);
-    let player = disk.start(expiry - 10).unwrap();
-    // Time passes on the monotonic clock only: the wall clock is stuck.
-    player.now.lock().unwrap().monotonic += Duration::from_secs(9);
-    assert!(player.lives(&receipt.access_token));
-    player.now.lock().unwrap().monotonic += Duration::from_secs(1);
-    assert!(!player.lives(&receipt.access_token));
-
-    let disk = Fake::default();
-    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Read);
-    let player = disk.start(expiry).unwrap();
-    assert!(!player.lives(&receipt.access_token));
-    assert_eq!(disk.count(), 0, "expired records are dropped on disk too");
+    let player = disk.start(START).unwrap();
+    let (_, receipt) = player.pair(Permission::Read);
+    assert_eq!(receipt.expires_at_unix_seconds, START + CREDENTIAL_SECS);
+    player.advance(CREDENTIAL_SECS - 10);
+    player.stop().unwrap();
+    for (more, lives) in [(9, true), (10, false)] {
+        // The clock stands still, which changes nothing.
+        let player = disk.start(START).unwrap();
+        player.run(Duration::from_secs(more));
+        assert_eq!(player.lives(&receipt.access_token), lives);
+    }
+    let player = disk.start(START).unwrap();
+    player.run(Duration::from_secs(10));
+    player.stop().unwrap();
+    assert_eq!(disk.count(), 0, "whoever has ended goes from the disk too");
 }
 
 #[test]
-fn a_clock_set_back_revives_nothing_and_blocks_new_pairings() {
+fn a_clock_set_back_revives_nobody_and_stops_no_new_pairing() {
     let disk = Fake::default();
     let player = disk.start(START).unwrap();
     let (_, receipt) = player.pair(Permission::Read);
     player.advance(CREDENTIAL_SECS);
     assert_eq!(player.maintain(), Ok(true));
     // Also a machine without a clock, which starts in 1970.
-    for wall in [START, 1_000] {
+    for wall in [START, UNSET] {
         let restarted = disk.start(wall).unwrap();
         assert!(!restarted.accepts(&receipt.access_token));
-        let grant = restarted.issue(Permission::Read);
-        assert_eq!(
-            restarted.redeem(&grant, 1).err(),
-            Some(RedeemError::ClockBehind)
-        );
+        let (_, new) = restarted.pair(Permission::Read);
+        assert!(restarted.accepts(&new.access_token));
     }
-    assert_eq!(disk.wall(), START + CREDENTIAL_SECS);
+    assert_eq!(disk.passed(), CREDENTIAL_SECS);
 }
 
 #[test]
@@ -883,24 +892,7 @@ fn the_stored_time_advances_daily() {
     assert_eq!(player.maintain(), Ok(false));
     player.advance(1);
     assert_eq!(player.maintain(), Ok(true));
-    assert_eq!(disk.0.lock().unwrap().wall, START + DAY);
-}
-
-#[test]
-fn a_clock_far_ahead_has_its_own_categories() {
-    let disk = Fake::default();
-    disk.start(START).unwrap().pair(Permission::Read);
-    let far = START + 100 * 366 * DAY;
-    assert_eq!(category(disk.start(far)), "pairing_clock_ahead");
-    assert_eq!(
-        category(disk.start(MAX_WIRE_INTEGER)),
-        "pairing_clock_ahead"
-    );
-    assert_eq!(disk.count(), 1, "nothing was discarded");
-    disk.0.lock().unwrap().wall = far;
-    let saves = disk.saves();
-    assert_eq!(category(disk.start(START)), "pairing_stored_clock_ahead");
-    assert_eq!(disk.saves(), saves);
+    assert_eq!(disk.passed(), DAY);
 }
 
 /// A machine without a clock battery, which starts in 1970 every time.
@@ -916,13 +908,13 @@ fn a_pairing_expires_even_if_every_start_is_in_1970() {
         player.advance(15 * DAY);
         assert_eq!(player.lives(&receipt.access_token), boot < 6);
         player.stop().unwrap();
-        assert_eq!(disk.wall(), START + boot * 15 * DAY);
+        assert_eq!(disk.passed(), boot * 15 * DAY);
     }
     assert_eq!(disk.count(), 0);
 }
 
 #[test]
-fn a_power_cut_loses_less_than_an_hour_while_the_clock_is_behind() {
+fn a_power_cut_loses_less_than_an_hour_while_no_clock_is_believed() {
     let disk = Fake::default();
     disk.start(START).unwrap().pair(Permission::Control);
     for boot in 1..=3 {
@@ -933,7 +925,7 @@ fn a_power_cut_loses_less_than_an_hour_while_the_clock_is_behind() {
         assert_eq!(player.maintain(), Ok(true));
         player.advance(3_599);
         assert_eq!(player.maintain(), Ok(false));
-        assert_eq!(disk.wall(), START + boot * 3_600);
+        assert_eq!(disk.passed(), boot * 3_600);
     }
 }
 
@@ -949,164 +941,332 @@ fn without_a_stored_controller_the_time_is_saved_daily() {
 }
 
 #[test]
-fn only_a_clock_over_an_hour_behind_saves_hourly() {
-    for (back, hourly) in [(3_600, false), (3_601, true)] {
-        let disk = Fake::default();
-        let player = disk.start(START).unwrap();
-        player.set_wall(START - back);
+fn only_a_player_without_a_clock_saves_hourly() {
+    for (wall, hourly) in [(START, false), (UNSET, true)] {
+        let player = Fake::default().start(wall).unwrap();
         player.pair(Permission::Read);
         player.advance(3_600);
         assert_eq!(player.maintain(), Ok(hourly));
     }
 }
 
+/// A new device can be paired whatever the clock says, also one that is never stored, and
+/// lives as long as any other. The date in the receipt is only an estimate that fits.
 #[test]
-fn pairing_stops_only_if_less_than_seven_days_would_remain() {
-    for (back, behind) in [(83 * DAY, false), (83 * DAY + 1, true)] {
+fn no_clock_stops_a_new_pairing_or_makes_it_shorter() {
+    let far = START + 900 * DAY;
+    for wall in [0, UNSET, START - 200 * DAY, far, MAX_WIRE_INTEGER, u64::MAX] {
         let disk = Fake::default();
+        disk.start(START).unwrap().pair(Permission::Read);
         let player = disk.start(START).unwrap();
-        player.set_wall(START - back);
-        assert_eq!(player.clock_behind(), behind);
-        for acl in [
-            AccessList::for_local_player(),
-            AccessList::for_local_wave([1; 16]),
-        ] {
-            let grant = player.issue_with(Permission::Read, acl);
-            let result = player.redeem(&grant, 1);
-            if behind {
-                let error = result.unwrap_err();
-                assert_eq!(error, RedeemError::ClockBehind);
-                assert_eq!(error.category(), "pairing_clock_behind");
-            } else {
-                assert_eq!(result.unwrap().expires_at_unix_seconds, START + 7 * DAY);
-            }
-        }
-        assert_eq!(disk.count(), usize::from(!behind));
-        if !behind {
-            let (_, last) = player.pair(Permission::Read);
-            player.run(Duration::from_secs(7 * DAY - 1));
-            assert!(player.lives(&last.access_token));
-            player.run(Duration::from_secs(1));
-            assert!(!player.lives(&last.access_token));
-        }
-    }
-}
-
-/// How far a hardware clock in local time is ahead, until it is corrected.
-const AHEAD: u64 = 10 * 60 * 60;
-
-/// Starts with the clock ahead, corrects it, and pairs.
-fn pair_after_correction(disk: &Fake, real: u64) -> (Player, IssuedGrant, PairingReceipt) {
-    let player = disk.start(real + AHEAD).unwrap();
-    player.set_wall(real);
-    let (grant, receipt) = player.pair(Permission::Control);
-    (player, grant, receipt)
-}
-
-#[test]
-fn a_clock_ten_hours_ahead_at_every_start_never_stops_pairing() {
-    let disk = Fake::default();
-    let mut first = None;
-    // Every third day, because the store has only 32 places.
-    for day in (0..100).step_by(3) {
-        let real = START + day * DAY;
-        let (player, _, receipt) = pair_after_correction(&disk, real);
-        assert!(!player.clock_behind());
-        assert_eq!(player.time(), real + AHEAD, "the gap does not add up");
-        assert_eq!(receipt.expires_at_unix_seconds, real + CREDENTIAL_SECS);
-        // Nor does it stop a grant that is never stored.
-        let narrow = player.issue_with(Permission::Read, AccessList::for_local_wave([1; 16]));
-        let narrow = player.redeem(&narrow, 1).unwrap();
-        assert_eq!(narrow.expires_at_unix_seconds, real + CREDENTIAL_SECS);
-        let first = first.get_or_insert(receipt);
-        assert_eq!(player.lives(&first.access_token), day < 90);
-        player.advance(3 * DAY - AHEAD);
+        player.set_wall(wall);
+        let wave = player.issue_with(Permission::Read, AccessList::for_local_wave([1; 16]));
+        let date = player.redeem(&wave, 1).unwrap().expires_at_unix_seconds;
+        assert_eq!(
+            date,
+            wall.saturating_add(CREDENTIAL_SECS).min(MAX_WIRE_INTEGER)
+        );
+        let (grant, receipt) = player.pair(Permission::Control);
+        // Only to show, and nothing is better than 1970.
+        let list = player.authority.lock().unwrap().paired_controllers();
+        let shown = if wall < crate::BUILT {
+            0
+        } else {
+            wall.min(MAX_WIRE_INTEGER)
+        };
+        assert_eq!(list[0].paired_at_unix_seconds, shown);
+        // The same again, also after the clock was corrected.
+        player.set_wall(START);
+        let again = player.redeem(&grant, 1).unwrap();
+        assert_eq!(again.expires_at_unix_seconds, date);
         player.stop().unwrap();
+        let player = disk.start(START).unwrap();
+        player.run(Duration::from_secs(CREDENTIAL_SECS - 1));
+        assert!(player.lives(&receipt.access_token), "{wall}");
+        player.run(Duration::from_secs(1));
+        assert!(!player.lives(&receipt.access_token), "{wall}");
     }
 }
 
 #[test]
-fn an_unused_pairing_after_a_correction_runs_for_less_than_ninety_days() {
-    let disk = Fake::default();
-    let (player, _, receipt) = pair_after_correction(&disk, START);
-    player.advance(CREDENTIAL_SECS - AHEAD - 1);
-    assert!(player.lives(&receipt.access_token));
-    player.advance(1);
-    assert!(!player.lives(&receipt.access_token));
-}
-
-#[test]
-fn a_pairing_after_a_correction_survives_a_restart_with_any_clock() {
-    let later = START + 89 * DAY;
-    for (wall, left, pairs) in [
-        (START, CREDENTIAL_SECS - AHEAD, true),
-        (START + AHEAD, CREDENTIAL_SECS - AHEAD, true),
-        (UNSET, CREDENTIAL_SECS - AHEAD, false),
-        // The same after 89 days switched off, which 1970 does not show.
-        (later, DAY, true),
-        (later + AHEAD, DAY - AHEAD, true),
+fn a_time_off_counts_up_to_a_week_and_a_long_one_is_told_for_a_month() {
+    for (off, counted) in [
+        (16 * 3_600, 16 * 3_600),
+        (7 * DAY, 7 * DAY),
+        (7 * DAY + 1, 7 * DAY),
     ] {
         let disk = Fake::default();
-        let (player, _, receipt) = pair_after_correction(&disk, START);
+        let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
+        let player = disk.start(START + off).unwrap();
+        assert_eq!((player.time(), disk.passed()), (counted, counted));
+        let told = |player: &Player| player.authority.lock().unwrap().was_off_since();
+        let since = (off > 7 * DAY).then_some(START);
+        assert_eq!(told(&player), since);
+        // It stays over a restart, for 30 days of counted time.
+        player.advance(30 * DAY - 1);
         player.stop().unwrap();
-        let player = disk.start(wall).unwrap();
-        assert_eq!(player.clock_behind(), !pairs);
-        let grant = player.issue(Permission::Read);
-        assert_eq!(player.redeem(&grant, 1).is_ok(), pairs);
-        player.run(Duration::from_secs(left - 1));
-        assert!(player.lives(&receipt.access_token));
-        player.run(Duration::from_secs(1));
-        assert!(!player.lives(&receipt.access_token));
-    }
-}
-
-#[test]
-fn the_receipt_shows_the_stored_expiry_and_a_client_accepts_it() {
-    let disk = Fake::default();
-    let (player, grant, receipt) = pair_after_correction(&disk, START);
-    let expiry = receipt.expires_at_unix_seconds;
-    assert_eq!(disk.0.lock().unwrap().records[0].expires_at, expiry);
-    let replay = player.redeem(&grant, 1).unwrap();
-    assert_eq!(replay.expires_at_unix_seconds, expiry);
-    // The check of the Home Assistant client, by the corrected clock and by
-    // one that agrees with the engine's own time.
-    for client in [START, START + AHEAD] {
-        assert!(client < expiry && expiry <= MAX_WIRE_INTEGER);
-    }
-}
-
-#[test]
-fn time_is_the_highest_reading_plus_the_time_run_since() {
-    let disk = Fake::default();
-    let player = disk.start(START).unwrap();
-    for _ in 0..1_000 {
-        player.run(Duration::from_millis(900));
+        let player = disk.start(player.now().unix_seconds).unwrap();
         player.time();
+        assert_eq!(told(&player), since);
+        player.advance(1);
+        player.time();
+        assert_eq!(told(&player), None);
+        assert!(player.lives(&receipt.access_token));
     }
-    assert_eq!(player.time(), START + 900, "no part of a second is lost");
-    player.set_wall(START + 5_000);
-    assert_eq!(player.time(), START + 5_000);
-    player.set_wall(START + 100);
-    assert_eq!(player.time(), START + 5_000);
-    player.run(Duration::from_secs(10));
-    assert_eq!(player.time(), START + 5_010);
+}
+
+#[test]
+fn a_hundred_nights_and_two_years_off_end_nobody_who_comes_back() {
+    let disk = Fake::default();
+    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
+    let mut wall = START;
+    for off in std::iter::repeat_n(16 * 3_600, 100).chain([730 * DAY]) {
+        wall += off;
+        let player = disk.start(wall).unwrap();
+        assert!(player.accepts(&receipt.access_token));
+        player.advance(8 * 3_600);
+        player.stop().unwrap();
+        wall += 8 * 3_600;
+    }
+}
+
+/// The deadline of a socket leaves sleep out, and an open connection counts as a use. So
+/// whoever ends in a sleep has to go first, or his own connection would bring him back.
+#[test]
+fn whoever_ends_while_the_computer_sleeps_is_not_renewed_by_an_open_connection() {
+    for (slept, lives) in [(7 * DAY - 1, true), (7 * DAY, false), (400 * DAY, false)] {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let (_, receipt) = player.pair(Permission::Control);
+        player.advance(83 * DAY);
+        player.time();
+        player.sleep(slept);
+        let mut authority = player.authority.lock().unwrap();
+        authority.maintain(player.now()).unwrap();
+        assert_eq!(authority.expired_binding(), !lives, "its socket is closed");
+        authority.use_binding(receipt.controller_id, 0);
+        drop(authority);
+        assert_eq!(player.accepts(&receipt.access_token), lives, "{slept}");
+    }
+}
+
+#[test]
+fn a_service_that_starts_again_in_the_same_process_was_not_off() {
+    let disk = Fake::default();
+    let removals = Arc::<Removals>::default();
+    let player = disk.start_after(START, Arc::clone(&removals)).unwrap();
+    player.pair(Permission::Control);
     player.stop().unwrap();
+    // Whatever the clock says by now.
+    let again = disk.start_after(START + 60 * DAY, removals).unwrap();
+    assert!(again.time() < 60);
+    assert_eq!(again.authority.lock().unwrap().was_off_since(), None);
+}
 
-    let player = disk.start(UNSET).unwrap();
-    assert_eq!(player.time(), START + 5_010);
-    player.run(Duration::from_secs(7));
-    assert_eq!(player.time(), START + 5_017);
-
-    // Without a store, only the wall clock counts, as before.
-    let now = player.now();
-    let mut memory = LanAuthority::start(now).unwrap();
-    memory
-        .maintain(ClockSample {
-            monotonic: now.monotonic + Duration::from_secs(10),
-            ..now
-        })
+/// The disk fails at the very first save, and the service in the same process tries again. The
+/// time off was counted once, and the owner still has to hear of it.
+#[test]
+fn a_long_time_off_is_told_also_if_the_first_save_fails() {
+    let disk = Fake::default();
+    disk.start(START).unwrap().pair(Permission::Control);
+    let removals = Arc::<Removals>::default();
+    let later = START + 60 * DAY;
+    for outcome in FAILURES {
+        disk.plan(&[outcome]);
+        assert!(disk.start_after(later, Arc::clone(&removals)).is_err());
+    }
+    let player = disk.start_after(later, Arc::clone(&removals)).unwrap();
+    let told = |player: &Player| player.authority.lock().unwrap().was_off_since();
+    assert_eq!(told(&player), Some(START));
+    assert!(player.time() < 7 * DAY + 60, "counted once");
+    player.advance(30 * DAY);
+    player.stop().unwrap();
+    // Neither this process nor the next one says it again.
+    let again = disk
+        .start_after(player.now().unix_seconds, removals)
         .unwrap();
-    assert_eq!(memory.last.unix_seconds, now.unix_seconds);
+    again.now.lock().unwrap().monotonic = player.now().monotonic;
+    again.time();
+    assert_eq!(told(&again), None);
+    assert_eq!(told(&disk.start(player.now().unix_seconds).unwrap()), None);
+}
+
+/// The first date of a process counts the time off, so it is on the disk soon. Less than a day
+/// here, or the daily save would be due anyway.
+#[test]
+fn the_first_clock_that_is_believed_makes_a_save_due() {
+    const OFF: u64 = 16 * 60 * 60;
+    // Before that, the clock was right, or was never set.
+    for (before, off) in [(START, OFF), (UNSET, 0)] {
+        let disk = Fake::default();
+        disk.start(before).unwrap().pair(Permission::Control);
+        let player = disk.start(UNSET).unwrap();
+        player.advance(600);
+        assert_eq!(player.maintain(), Ok(false));
+        let now = START + OFF + 600;
+        player.set_wall(now);
+        assert_eq!(player.maintain(), Ok(true), "{before}");
+        assert_eq!(disk.passed(), off + 600);
+        assert_eq!(disk.0.lock().unwrap().kept.clock, Some(now));
+        assert_eq!(player.maintain(), Ok(false));
+    }
+}
+
+/// Whoever has ended is gone from the start on: before anything looks at the time again, and
+/// also from the first save.
+#[test]
+fn a_start_takes_nobody_over_who_has_ended() {
+    for (passed, left) in [(CREDENTIAL_SECS - 1, 1), (CREDENTIAL_SECS, 0)] {
+        let disk = Fake::default();
+        disk.start(START).unwrap().pair(Permission::Control);
+        disk.0.lock().unwrap().kept.passed = passed;
+        // Nothing here may call `maintain`, which would hide it.
+        let player = disk.start(START).unwrap();
+        assert_eq!((player.controllers(), disk.count()), (left, left));
+    }
+}
+
+/// A later version has given this device only some outputs. This one keeps the list, and
+/// says that the device has no access now. It must not be told to forget its pairing.
+#[test]
+fn a_limit_that_this_version_does_not_know_gives_no_access_and_stays() {
+    let disk = Fake::default();
+    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Setup);
+    let some = persist::Outputs::Only(vec!["abc".into()]);
+    disk.0.lock().unwrap().records[0].outputs = some.clone();
+    let player = disk.start(START).unwrap();
+    player.advance(DAY);
+    let refused = player.allows(&receipt.access_token, Operation::ReadLocalPlayer);
+    assert_eq!(refused, Err(AccessError::LimitUnknown));
+    player.stop().unwrap();
+    let list = player.authority.lock().unwrap().paired_controllers();
+    assert_eq!(list[0].no_access, Some(NoAccess::LimitUnknown));
+    let content = disk.0.lock().unwrap();
+    assert!(content.records[0].outputs == some);
+    assert_eq!(content.records[0].last_use, 0, "that was no use");
+}
+
+/// Thousands of ways through starts, sleeps, power cuts and wrong clocks, against a plain
+/// list of what happened: who lives, who is on the disk, and that a new device always gets in.
+#[test]
+fn whatever_happens_a_pairing_lives_for_ninety_counted_days_after_its_last_use() {
+    const WEEK: u64 = 7 * DAY;
+    #[derive(Clone, Default)]
+    struct Plain {
+        passed: u64,
+        clock: u64,
+        /// The place in the list of tokens, and the last use.
+        devices: Vec<(usize, u64)>,
+    }
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let sizes = [1, 3_599, DAY, 5 * DAY, WEEK, WEEK + 1, 30 * DAY, 400 * DAY];
+    let (mut ended, mut cut, mut wrongs, mut removals) = (0, 0, 0, 0);
+    for _ in 0..1_000 {
+        let disk = Fake::default();
+        let mut tokens: Vec<(Secret, GrantId)> = Vec::new();
+        let mut gone: Vec<usize> = Vec::new();
+        let (mut now, mut on_disk) = (Plain::default(), Plain::default());
+        let (mut real, mut wrong) = (START, 0_i64);
+        let mut player = disk.start(START).unwrap();
+        (now.clock, on_disk.clock) = (START, START);
+        // Whether the time off before this process was counted.
+        let mut is_counted = true;
+        for _ in 0..40 {
+            let (size, saves) = (sizes[random(8) as usize], disk.saves());
+            let mut ran = 0;
+            match random(10) {
+                0 | 1 => {
+                    player.advance(size);
+                    (real, now.passed) = (real + size, now.passed + size);
+                    ran = size;
+                }
+                2 => {
+                    player.sleep(size);
+                    (real, now.passed) = (real + size, now.passed + size.min(WEEK));
+                    ran = size;
+                }
+                3 => {
+                    let by = i64::try_from(size).unwrap();
+                    wrong = [0, by, -by][random(3) as usize];
+                    player.set_wall(real.saturating_add_signed(wrong));
+                    wrongs += u32::from(wrong != 0);
+                }
+                4 | 5 if now.devices.len() < 30 => {
+                    let (grant, receipt) = player.pair(Permission::Control);
+                    player.authority.lock().unwrap().receipts.clear();
+                    player.authority.lock().unwrap().consumed.clear();
+                    now.devices.push((tokens.len(), now.passed));
+                    tokens.push((receipt.access_token, grant.id));
+                }
+                6 if !now.devices.is_empty() => {
+                    let device = random(now.devices.len() as u64) as usize;
+                    let (place, _) = now.devices.remove(device);
+                    assert!(player.revoke(tokens[place].1).found);
+                    gone.push(place);
+                    removals += 1;
+                }
+                7 => {
+                    let _ = player.maintain();
+                }
+                // Off, or a power cut.
+                8 => {
+                    match random(2) {
+                        0 => {
+                            player.stop().unwrap();
+                            on_disk = now.clone();
+                        }
+                        _ => cut += 1,
+                    }
+                    real += size;
+                    let shown = real.saturating_add_signed(wrong);
+                    player = disk.start(shown).unwrap();
+                    now = on_disk.clone();
+                    is_counted = false;
+                }
+                _ => {
+                    for (place, last_use) in &mut now.devices {
+                        if random(2) == 0 {
+                            assert!(player.accepts(&tokens[*place].0));
+                            *last_use = now.passed;
+                        }
+                    }
+                }
+            }
+            // A clock from before the build was never set. Until there is another one, the
+            // kept one goes on with the running time.
+            now.clock += ran;
+            let shown = real.saturating_add_signed(wrong);
+            if shown >= crate::BUILT {
+                if !std::mem::replace(&mut is_counted, true) {
+                    now.passed += shown.saturating_sub(now.clock).min(WEEK);
+                }
+                now.clock = shown;
+            }
+            let before = now.devices.len();
+            let passed = now.passed;
+            now.devices.retain(|(_, at)| passed - at < CREDENTIAL_SECS);
+            ended += before - now.devices.len();
+            assert_eq!(player.time(), now.passed);
+            let mut expected: Vec<_> = now.devices.iter().map(|(place, _)| *place).collect();
+            expected.sort_unstable();
+            let lives = |place: &usize| player.lives(&tokens[*place].0);
+            let found: Vec<_> = (0..tokens.len()).filter(lives).collect();
+            assert_eq!(found, expected);
+            assert!(gone.iter().all(|place| !found.contains(place)));
+            // Every save takes everything along, as it is at that moment.
+            if disk.saves() != saves {
+                on_disk = now.clone();
+            }
+        }
+    }
+    // All of them have really come.
+    assert!(ended > 100 && cut > 100 && wrongs > 100 && removals > 100);
 }
 
 #[test]
@@ -1158,14 +1318,16 @@ fn a_controller_saved_but_not_created_is_removed_later() {
 #[test]
 fn an_idle_player_notices_that_a_restored_controller_expired() {
     let disk = Fake::default();
-    disk.start(START).unwrap().pair(Permission::Read);
-    let expiry = START + CREDENTIAL_SECS;
-    let player = disk.start(expiry - 10).unwrap();
+    let player = disk.start(START).unwrap();
+    player.pair(Permission::Read);
+    player.advance(CREDENTIAL_SECS - 10);
+    player.stop().unwrap();
+    let player = disk.start(player.now().unix_seconds).unwrap();
     let mut authority = player.authority.lock().unwrap();
     // Either hint alone would do here, so check both.
     let end = player.now().monotonic + Duration::from_secs(10);
     assert_eq!(authority.next_record_expiry, Some(end));
-    assert_eq!(authority.next_controller_wall_expiry, Some(expiry));
+    assert_eq!(authority.next_controller_end, Some(CREDENTIAL_SECS));
     player.advance(9);
     assert_eq!(authority.maintain_idle(player.now()), Ok(false));
     player.advance(1);
@@ -1239,34 +1401,6 @@ fn an_unknown_result_makes_another_save_due() {
         assert!(player.revoke(grant.id).saved.is_err());
         let unknown = matches!(outcome, Outcome::Unknown(_));
         assert_eq!(player.maintain(), Ok(unknown));
-    }
-}
-
-#[test]
-fn a_restored_life_is_never_longer_than_a_new_one() {
-    let disk = Fake::default();
-    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Read);
-    disk.0.lock().unwrap().records[0].expires_at = START + 2 * CREDENTIAL_SECS;
-    let player = disk.start(START).unwrap();
-    player.run(Duration::from_secs(CREDENTIAL_SECS - 1));
-    assert!(player.accepts(&receipt.access_token));
-    player.run(Duration::from_secs(1));
-    assert!(!player.accepts(&receipt.access_token));
-}
-
-#[test]
-fn the_limits_between_clock_and_stored_time_are_exact() {
-    let year = 366 * DAY;
-    for (stored, now, expected) in [
-        (START, START + 10 * year, None),
-        (START, START + 10 * year + 1, Some("pairing_clock_ahead")),
-        (START + year, START, None),
-        (START + year + 1, START, Some("pairing_stored_clock_ahead")),
-    ] {
-        let disk = Fake::default();
-        disk.0.lock().unwrap().wall = stored;
-        let error = disk.start(now).err().map(|error| error.category());
-        assert_eq!(error, expected);
     }
 }
 
@@ -1477,41 +1611,11 @@ fn a_pairing_in_use_never_ends_and_an_unused_one_does() {
         }
     }
     player.stop().unwrap();
-    let end = START + 400 * DAY + CREDENTIAL_SECS;
-    let player = disk.start(end - 1).unwrap();
+    let player = disk.start(START + 400 * DAY).unwrap();
+    player.advance(CREDENTIAL_SECS - 1);
     assert!(player.lives(&used.access_token));
     player.advance(1);
     assert!(!player.accepts(&used.access_token), "a use comes too late");
-    assert!(!disk.start(end).unwrap().accepts(&used.access_token));
-}
-
-/// Before uses counted, a pairing ended 30 days after it was made.
-#[test]
-fn a_use_also_extends_a_pairing_from_before_uses_counted() {
-    let disk = Fake::default();
-    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
-    disk.0.lock().unwrap().records[0].expires_at = START + 30 * DAY;
-
-    let player = disk.start(START + 29 * DAY).unwrap();
-    let list = player.authority.lock().unwrap().paired_controllers();
-    let shown = last_used(
-        list[0].paired_at_unix_seconds,
-        list[0].expires_at_unix_seconds,
-    );
-    assert_eq!(shown, START, "no use is known yet");
-    assert!(player.accepts(&receipt.access_token));
-    assert_eq!(player.maintain(), Ok(true));
-    assert_eq!(
-        disk.0.lock().unwrap().records[0].expires_at,
-        START + 29 * DAY + CREDENTIAL_SECS
-    );
-    let player = disk.start(START + 100 * DAY).unwrap();
-    assert!(player.lives(&receipt.access_token));
-
-    // Without a use, the old end holds.
-    disk.0.lock().unwrap().records[0].expires_at = START + 130 * DAY;
-    let player = disk.start(START + 130 * DAY).unwrap();
-    assert!(!player.accepts(&receipt.access_token));
 }
 
 #[test]
@@ -1546,14 +1650,14 @@ fn only_an_accepted_use_counts() {
     let mut authority = player.authority.lock().unwrap();
     let (id, revision) = (receipt.controller_id, 0);
     authority.use_binding(id, revision + 1);
-    let expiry = |authority: &LanAuthority| {
+    let last_use = |authority: &LanAuthority| {
         let mut all = authority.controllers.iter();
-        all.find(|c| c.id == id).unwrap().expires_at_unix_seconds
+        all.find(|c| c.id == id).unwrap().last_use
     };
-    assert_eq!(expiry(&authority), START + CREDENTIAL_SECS);
+    assert_eq!(last_use(&authority), 0);
     // An open connection does, without a request.
     authority.use_binding(id, revision);
-    assert_eq!(expiry(&authority), START + 2 * DAY + CREDENTIAL_SECS);
+    assert_eq!(last_use(&authority), 2 * DAY);
 
     assert!(authority.revoke_grant_immediately(grant.id));
     authority.use_binding(id, revision);
@@ -1585,7 +1689,8 @@ fn a_use_that_was_not_saved_ends_a_pairing_earlier_never_later() {
     player.advance(3 * DAY);
     assert!(player.accepts(&receipt.access_token));
     // The power fails here, before the next save.
-    let player = disk.start(START + CREDENTIAL_SECS - 1).unwrap();
+    let player = disk.start(START + 3 * DAY).unwrap();
+    player.advance(CREDENTIAL_SECS - 3 * DAY - 1);
     assert!(player.lives(&receipt.access_token));
     player.advance(1);
     assert!(!player.accepts(&receipt.access_token));
@@ -1601,12 +1706,11 @@ fn a_use_that_was_not_saved_ends_a_pairing_earlier_never_later() {
     disk.plan(&[FAILURES[0]]);
     assert!(player.maintain().is_err());
     assert_eq!(player.maintain(), Ok(true));
-    let saved = disk.0.lock().unwrap().records[0].expires_at;
-    assert_eq!(saved, START + DAY + CREDENTIAL_SECS);
+    assert_eq!(disk.0.lock().unwrap().records[0].last_use, DAY);
 }
 
 #[test]
-fn a_use_counts_by_the_time_that_never_goes_back() {
+fn a_use_counts_also_without_a_clock() {
     let disk = Fake::default();
     let player = disk.start(START).unwrap();
     let (_, receipt) = player.pair(Permission::Control);
@@ -1619,15 +1723,9 @@ fn a_use_counts_by_the_time_that_never_goes_back() {
         assert!(player.accepts(&receipt.access_token));
         player.stop().unwrap();
     }
-    // The largest time that the interface can express is no way around the end.
-    let mut authority = player.authority.lock().unwrap();
-    authority.last.unix_seconds = MAX_WIRE_INTEGER - 1;
-    let before = authority.controllers[0].expires_at_unix_seconds;
-    authority.use_binding(receipt.controller_id, 0);
-    assert_eq!(authority.controllers[0].expires_at_unix_seconds, before);
 }
 
-/// A restart makes a new deadline from the stored end. So only a player that runs on
+/// A restart makes a new deadline from the stored use. So only a player that runs on
 /// shows whether a use also moves the deadline itself.
 #[test]
 fn a_pairing_in_use_does_not_end_while_the_player_runs_on() {
@@ -2177,9 +2275,12 @@ fn an_unknown_first_pairing_counts_after_a_restart_only_if_it_is_on_the_disk() {
 #[test]
 fn somebody_was_paired_here_also_when_every_pairing_has_ended() {
     let disk = Fake::default();
-    disk.start(START).unwrap().pair(Permission::Read);
+    let player = disk.start(START).unwrap();
+    player.pair(Permission::Read);
+    player.advance(CREDENTIAL_SECS);
+    player.stop().unwrap();
     for _ in 0..2 {
-        let later = disk.start(START + CREDENTIAL_SECS + DAY).unwrap();
+        let later = disk.start(player.now().unix_seconds).unwrap();
         assert!(later.numbers().is_empty());
         let mut authority = later.authority.lock().unwrap();
         let now = later.now();

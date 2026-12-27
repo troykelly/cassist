@@ -5,8 +5,11 @@ import android.net.ConnectivityManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import java.net.URI;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.function.BiFunction;
@@ -14,7 +17,7 @@ import java.util.function.Supplier;
 
 /** The one paired player, and what the user is doing. Everything runs on the main thread. */
 final class Home {
-    enum Page { PLAYER, PAIR, BROWSE, OPTIONS, REMOVE, SIMULATION }
+    enum Page { PLAYER, PAIR, BROWSE, OPTIONS, REMOVE, SIMULATION, ABOUT, PRIVACY, LICENCES }
 
     /** What the user saw last of a folder. */
     private record Level(String id, int row, int offset) { }
@@ -29,6 +32,7 @@ final class Home {
     private final PairingFile file;
     private final PairingFlow.Networks network;
     private final PairingFlow flow;
+    private final Start start;
     private final BiFunction<PairingFile.Pairing, Supplier<DirectLocalSession.Binding>, Player.Opener> openers;
     /** The window that is shown. An older one can end after a newer one has begun. */
     private Object window;
@@ -42,10 +46,11 @@ final class Home {
 
     // What the screens show and keep over a rotation. The code never goes into saved state.
     Page page = Page.PLAYER;
-    String address = "", code = "";
     PairingFlow.Outcome problem;
-    /** Counts the attempts to pair, so that the same problem is told again. */
-    int tries;
+    /** What a Cassist is called that this phone knows. */
+    private String ownName = "Cassist";
+    /** What others may call this phone. The person can change it. */
+    String phone = "";
     CommandResult answer;
     /** How long an answer stays. A reader who needs more time can ask Android for it. */
     int answerMillis = 10_000;
@@ -77,12 +82,16 @@ final class Home {
                 new HomeNetwork(connectivity, handler), Executors.newSingleThreadExecutor(task -> new Thread(task, "Cassist pairing")),
                 handler::post, around(handler),
                 (pairing, binding) -> new PlayerLink.Opener(origin(pairing), pairing.pin(), pairing.bearer(), binding,
-                        handler::post, new AndroidSilence(), SystemClock::elapsedRealtimeNanos));
+                        handler::post, new AndroidSilence(), SystemClock::elapsedRealtimeNanos), new NearbyNetwork(context, handler),
+                new Knock(new KnockTls(), Executors.newCachedThreadPool(task -> new Thread(task, "Cassist search")), handler::post, new SecureRandom()));
+        String name = Settings.Global.getString(context.getContentResolver(), Settings.Global.DEVICE_NAME);
+        if (name != null) phone = name;
+        ownName = context.getString(R.string.start_own_name);
     }
 
     Home(PairingFile file, PairingFlow.Networks network, PairingFlow.Networks forPairing, Executor worker, Executor lane,
          PlayerRuntime.Around around,
-         BiFunction<PairingFile.Pairing, Supplier<DirectLocalSession.Binding>, Player.Opener> openers) {
+         BiFunction<PairingFile.Pairing, Supplier<DirectLocalSession.Binding>, Player.Opener> openers, Nearby.Ears ears, Knock knock) {
         this.file = file;
         this.network = network;
         this.worker = worker;
@@ -91,6 +100,7 @@ final class Home {
         this.openers = openers;
         flow = new PairingFlow(file, forPairing, worker, lane, task -> around.later().call(NETWORK_MS, task),
                 () -> around.wallMillis().getAsLong() / 1000);
+        start = new Start(ears, knock, around.later(), this::pair, this::changed);
         load();
     }
 
@@ -103,6 +113,7 @@ final class Home {
         listener = changes;
         visible = true;
         connect();
+        start.visible(starting() && !pairing());
     }
 
     /** <code>turning</code>: the same window comes back at once, so the connection stays. */
@@ -112,15 +123,24 @@ final class Home {
         if (turning) return;
         window = null;
         visible = false;
+        start.visible(false);
         disconnect();
     }
 
-    private void changed() { listener.run(); }
+    private void changed() {
+        start.visible(visible && starting() && !pairing());
+        listener.run();
+    }
 
     /** Null while the disk is being read. */
     PairingFile.Stored stored() { return stored; }
     PlayerView view() { return runtime == null ? null : runtime.view(); }
     boolean pairing() { return flow.running(); }
+    Start start() { return start; }
+    /** The way to a pairing is shown, and not a message or the player. */
+    boolean starting() {
+        return pairing() || stored != null && problem != PairingFlow.Outcome.UNCERTAIN && (page == Page.PAIR || page == Page.PLAYER && runtime == null);
+    }
     /** The phone is in no network that leads to the player. */
     boolean withoutNetwork() { return withoutNetwork && binding == null; }
     Shown.Network network() {
@@ -133,9 +153,7 @@ final class Home {
         page = next;
         problem = null;
         answer(null);
-        if (next != Page.PAIR) code = "";
-        if (next == Page.PAIR && address.isEmpty() && stored != null && stored.pairing() != null)
-            address = stored.pairing().origin();
+        if (next == Page.PAIR || runtime != null) start.reset();
         if (next == Page.BROWSE && view() != null && view().folder() == null) open("", Move.TOP);
         changed();
     }
@@ -157,6 +175,7 @@ final class Home {
                 runtime = null;
                 stored = next;
                 var pairing = next.pairing();
+                start.nearby().own(pairing == null ? Map.of() : Map.of(pairing.pin(), ownName));
                 if (pairing != null) {
                     runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing), pairing.wasLive());
                     access = null;
@@ -227,12 +246,17 @@ final class Home {
 
     // Pairing
 
-    void pair() {
+    private void pair(PairingCode code) {
+        if (pairing()) return;
         disconnect();
         problem = null;
-        tries++;
-        String once = code;
-        flow.pair(address, once).thenAccept(this::paired);
+        flow.pair(code, phone).thenAccept(this::paired);
+        changed();
+    }
+
+    /** The message about the last attempt was closed. */
+    void understood() {
+        problem = null;
         changed();
     }
 
@@ -245,13 +269,12 @@ final class Home {
             leftoverLater = false; // This one is new.
             undone = null;
         }
-        // Keep the code only if it was certainly not sent.
         switch (outcome) {
-            case INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH, OTHER_PLAYER, NO_LOCAL_NETWORK, CANNOT_REACH,
-                 NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE -> { }
-            default -> code = "";
+            case PAIRED, PAIRED_AGAIN -> { page = Page.PLAYER; start.reset(); }
+            // It was not used and can still work.
+            case NO_LOCAL_NETWORK, CANNOT_REACH, NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE, UPDATE_NEEDED -> { }
+            default -> start.codeIsGone();
         }
-        if (paired) { page = Page.PLAYER; address = ""; }
         load();
     }
 
@@ -263,8 +286,8 @@ final class Home {
     void remove() {
         disconnect();
         runtime = null;
-        address = "";
         page = Page.PLAYER;
+        start.reset();
         change(Undone.REMOVE, file::forget);
     }
 
@@ -350,12 +373,16 @@ final class Home {
     }
 
     /** True if Back stays inside the app. */
-    boolean canGoBack() { return pairing() || page != Page.PLAYER; }
+    boolean canGoBack() { return pairing() || page != Page.PLAYER || starting() && start.canGoBack(); }
 
     void back() {
         if (pairing()) cancelPairing();
+        else if (starting() && start.canGoBack()) {
+            problem = null;
+            start.back();
+        }
         else if (page == Page.BROWSE && !goingBack && !above.isEmpty() && view() != null && !view().stale() && view().folder() != null)
             open(above.getLast().id(), Move.BACK);
-        else go(page == Page.REMOVE ? Page.OPTIONS : Page.PLAYER);
+        else go(page == Page.PRIVACY || page == Page.LICENCES || page == Page.SIMULATION ? Page.ABOUT : page == Page.REMOVE || page == Page.ABOUT && runtime != null ? Page.OPTIONS : Page.PLAYER);
     }
 }
