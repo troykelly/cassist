@@ -47,13 +47,14 @@ impl Drop for Folder {
 }
 
 #[test]
-fn skips_memory_and_unwritable_disk_and_cleans_up() {
+fn skips_memory_and_unusable_parent_and_cleans_up() {
     use std::os::unix::fs::PermissionsExt;
     let disk = Folder::new();
-    let closed = disk.0.join("closed");
-    fs::DirBuilder::new().mode(0o500).create(&closed).unwrap();
+    // Even root cannot create a directory below a regular file.
+    let file = disk.0.join("file");
+    fs::File::create_new(&file).unwrap();
     let path = {
-        let folder = Folder::below(&[Path::new("/dev/shm"), &closed, &disk.0]).unwrap();
+        let folder = Folder::below(&[Path::new("/dev/shm"), &file, &disk.0]).unwrap();
         assert_eq!(folder.0.parent(), Some(disk.0.as_path()));
         assert_eq!(
             fs::metadata(&folder.0).unwrap().permissions().mode() & 0o777,
