@@ -52,6 +52,6 @@ button,.button{display:inline-flex;justify-content:center;min-height:2.75rem;max
 .primary{background:var(--ink);border-color:var(--ink);color:white}
 button:hover,.button:hover,.plan:hover{text-decoration:underline}
 @media(max-width:42rem){header>p,nav svg{display:none}header,nav,.brand{gap:.5rem}nav{font-size:.9rem}.brand{font-size:1.05rem}.brand span{padding:.25rem}main{gap:1rem}.route{width:22vw}.title{gap:.45rem}form.card{padding:0;background:none;border:0}.note,.card{padding:.9rem}.plan{padding:.75rem}.plan small{display:block}.plan strong{font-size:1.2rem}.actions,.actions form,.actions .button,main>form,main>.button,main button{width:100%}}
-@container(max-width:21rem){h1{font-size:1.62rem}.route{width:4rem}}
+@container(max-width:21rem){h1{font-size:1.62rem}.route{display:none}}
 @container(max-width:17rem){.route,.note svg,button svg,.button svg{display:none}.plan{display:grid;grid-template-columns:auto 1fr}.plan strong{grid-column:2}.note,.card,.plan,button,.button{padding:.45rem}}
 @media(forced-colors:active){.plan:has(:checked){border:3px solid Highlight}.primary{border-width:3px}}

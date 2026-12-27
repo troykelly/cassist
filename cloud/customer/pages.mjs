@@ -68,14 +68,14 @@ const again='Update your payment method in Stripe. Stripe then tries the payment
 const ending=(kind,count)=>link('/billing/end',count>1?'End both plans':'End the unpaid plan',{kind,shape:'end'});
 
 // blocked: too many tries, so no button stands out: each would be refused.
-function choose(state,mark,chosen,failed,blocked) {
-  const waiting=state==='started', unsure=waiting || failed;
-  return html`${waiting && !failed?note('wait','We have not seen a payment yet','Already paid? Press “Refresh plan status”. Not paid? Choose a plan below. We ask Stripe first, so you do not pay twice.'):''}
+function choose(state,mark,chosen,blocked) {
+  const waiting=state==='started', unsure=waiting || blocked;
+  return html`${waiting && !blocked?note('wait','We have not seen a payment yet','Already paid? Press “Refresh plan status”. Not paid? Choose a plan below. We ask Stripe first, so you do not pay twice.'):''}
 ${unsure?button('/billing/refresh','Refresh plan status',{mark,kind:blocked?'outline':'primary',shape:'refresh'}):''}
 <form class="card" method="post" action="/billing/buy">${field(mark)}<fieldset><legend>Choose your plan</legend>
 ${Object.entries(plans).map(([value,plan])=>html`<label class="plan"><input type="radio" name="plan" value="${value}"${value===chosen?html` checked`:''}><span><b>${plan.name}</b><em>${plan.note}</em></span>
 <strong>${plan.price} <small>${plan.per}</small></strong></label>`)}</fieldset>
-<button class="${unsure || blocked?'outline':'primary'}">${icon('arrow')}<span>Continue to Stripe</span></button>
+<button class="${unsure?'outline':'primary'}">${icon('arrow')}<span>Continue to Stripe</span></button>
 <p class="quiet">Review and pay in Stripe. Remote access starts when Cassist has confirmed your plan. Cancel anytime and keep access through the paid period.</p></form>`;
 }
 
@@ -113,9 +113,19 @@ ${both(manage(mark,'Update payment in Stripe'),retry(mark),end?ending('outline',
 // view: what billing.view() says. error: what went wrong with the last button, or null.
 // chosen: the plan, if that button was the one for buying.
 export function billingPage(view,mark,error=null,chosen=null) {
+  // A rate limit leaves the previous choices intact. Otherwise the last view may be
+  // stale: check the status before offering another payment or plan change.
+  const blocked=['wait','tomorrow'].includes(error?.code);
+  if (error && !blocked) {
+    const title=error.code==='confirming'?'Confirming payment':error.code==='two'?'Two plans need attention':
+      error.code==='changed'?'Plans changed':error.code==='unsure'?'Cancellation not confirmed':'Stripe unavailable';
+    return page({title,body:html`${heading('Billing')}
+<div role="alert">${note('bad',title,billingMessage(error),'problem')}</div>
+${button('/billing/refresh','Refresh plan status',{mark,shape:'refresh'})}${local}`});
+  }
   const {state,twice}=view, end=view.end?.split(',').length??0, selling=state==='none' || state==='started', paid=['active','ending','renewing'].includes(state);
   let body=paid?running(view,mark):state==='confirming'?waiting(mark):state==='unpaid'?unpaid(mark,view.end):
-    choose(state,mark,chosen==='month'?'month':'year',error!==null && chosen===null,['wait','tomorrow'].includes(error?.code));
+    choose(state,mark,chosen==='month'?'month':'year',blocked);
   // Two plans can only come about by hand at Stripe. With an open bill there is no advice and
   // no way to Stripe: a new card would pay for both plans, also for one just cancelled.
   if (state==='unsure') body=html`${note('wait','We are not certain yet','You asked us to end a plan, and Stripe has not confirmed it yet. Until then, please do not pay or change your card. Look again in a few minutes.')}

@@ -75,9 +75,22 @@ test('one button stands out on each page, and it is the right one',()=>{
   // out then, and "Try again" never stands on it.
   const failed=(state,...plan)=>billingPage({state},mark,{code:'unavailable'},...plan);
   assert.deepEqual([failed('none'),failed('started'),failed('started','year'),failed('none','year')].map(main),
-    [['Refresh plan status'],['Refresh plan status'],['Refresh plan status'],['Continue to Stripe']]);
+    Array(4).fill(['Refresh plan status']));
   for (const page of all().filter(page=>page.includes('/billing/buy'))) assert.doesNotMatch(page,/Try again</);
   assert.deepEqual([changedPage(),brokenPage(),deniedPage()].map(main),[['Open the billing page'],['Try again'],['Back to the start']]);
+});
+
+test('an uncertain result replaces stale billing choices with one marked status check',()=>{
+  for (const code of ['confirming','two','unavailable','changed','unsure','unknown']) {
+    for (const view of [states.none,states.started,states.month,states.confirming,states.owed]) for (const chosen of [null,'month']) {
+      const page=billingPage(view,mark,{code},chosen);
+      assert.deepEqual(forms(page),['/billing/refresh']);
+      assert.equal(page.split('role="alert"').length,2);
+      assert.equal(page.split('<h2').length,2);
+      assert.match(page,/class="primary">.*Refresh plan status/);
+      assert.doesNotMatch(page,/US\$|Choose your plan|Continue to Stripe|not seen a payment|\/billing\/end|name="plan"|No new purchase/);
+    }
+  }
 });
 
 test('two plans: Stripe’s page only if both are paid; with an open bill he ends the unpaid ones here',()=>{
@@ -113,7 +126,8 @@ test('what a new card does is said as it was followed in the sandbox: not at onc
 test('no text about a problem says that nothing was paid: that can be untrue',()=>{
   for (const code of ['wait','tomorrow','confirming','unavailable']) for (const state of ['none','started']) for (const chosen of [null,'year']) {
     const page=text(billingPage({state},mark,{code,after:until},chosen));
-    assert.doesNotMatch(page,/nothing was (bought|charged|paid|changed)/i);assert.match(page,/do not pay again/i);assert.equal(page.includes('No new purchase was made'),chosen!==null);
+    assert.doesNotMatch(page,/nothing was (bought|charged|paid|changed)/i);assert.match(page,/do not pay again/i);
+    assert.equal(page.includes('No new purchase was made'),chosen!==null && ['wait','tomorrow'].includes(code));
   }
 });
 
