@@ -2627,6 +2627,42 @@ os.{0} = broken
         self.assertIn('Network control is off. To turn it on', tool.output[-1])
         self.assertIsNone(self.record()['active']['lan'])
 
+    def test_begin_anew_checks_the_stopped_list_even_with_network_control(self):
+        folder = self.with_old_list()
+        self.upgrade_to('three')
+
+        def update_list():
+            with self.installer().opened(folder) as fd:
+                Path(f'/proc/self/fd/{fd}/pairings/controllers.json').write_text('{"version":4}')
+
+        with self.assertRaisesRegex(Failed, 'not from an earlier version'):
+            self.at('begin-anew started', update_list).begin_anew()
+        self.assertEqual(self.lists(folder), (['identity', 'pairings'], ['{"version":4}']))
+        self.assertIsNone(self.record()['pending'])
+
+    def test_begin_anew_recovers_even_if_it_cannot_record_the_restart(self):
+        folder = self.with_old_list(state='failed', reason='lan_port_in_use')
+        self.upgrade_to('three')
+        tool = self.installer()
+        save = tool.save
+        writes = 0
+
+        def record(**changes):
+            nonlocal writes
+            if changes.get('pending'):
+                writes += 1
+                if writes == 2:
+                    raise OSError(errno.EIO, 'Input/output error')
+            save(**changes)
+
+        tool.save = record
+        with self.assertRaisesRegex(Failed, 'No new list was begun'):
+            tool.begin_anew()
+        self.assertIn('Could not record the need to restart', '\n'.join(tool.output))
+        self.assertEqual(self.lists(folder), (['identity', 'pairings'], self.OLD_ONE))
+        self.assertTrue((self.state / 'active').exists() and (self.state / 'socket-active').exists())
+        self.assertIsNone(self.record()['pending'])
+
     def test_begin_anew_that_fails_puts_everything_back(self):
         folder = self.with_old_list(state='failed', reason='lan_port_in_use')
         self.upgrade_to('three')

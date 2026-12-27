@@ -3578,7 +3578,7 @@ class Installer:
             try:
                 self.step('begin-anew started')
                 self.halt()
-                if not recorded_lan(active) and not self.has_old_version(folder):
+                if not self.has_old_version(folder):
                     raise Refused(not_old)
                 self.move_list(folder, 'pairings', aside)
                 self.step('list put aside')
@@ -3632,7 +3632,10 @@ class Installer:
                 return aside in os.listdir(folder)
             except OSError:
                 return True  # Better one warning too many.
-        self.save(pending=entry)
+        try:
+            self.save(pending=entry)
+        except (Failed, Refused, OSError):
+            self.say('Could not record the need to restart. If interrupted, run status.')
         why = ''
         try:
             if is_aside():
