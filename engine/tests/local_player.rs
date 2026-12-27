@@ -34,6 +34,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "local_player/disk.rs"]
+mod disk;
 #[path = "local_player/network.rs"]
 mod network;
 #[path = "local_player/source.rs"]
@@ -232,41 +234,33 @@ struct Fixture {
     _serial: MutexGuard<'static, ()>,
 }
 
-/// For the files of a test. A backup into memory is refused, and on some systems `/tmp` is in
-/// memory.
-fn folder_on_disk() -> PathBuf {
-    use nix::sys::statfs::{statfs, TMPFS_MAGIC};
-    let program = std::env::current_exe().unwrap();
-    // The last one is below the target folder of Cargo.
-    let places = [
-        std::env::temp_dir(),
-        "/var/tmp".into(),
-        program.parent().unwrap().to_owned(),
-    ];
-    let is_on_disk = |place: &&PathBuf| {
-        statfs(place.as_path()).is_ok_and(|found| found.filesystem_type() != TMPFS_MAGIC)
-    };
-    let place = places.iter().find(is_on_disk);
-    let place = place.unwrap_or_else(|| {
-        panic!("this test needs a folder on a disk, but these are in memory: {places:?}")
-    });
-    place.clone()
-}
-
 impl Fixture {
     /// Prepares directories and stubs without starting a server.
     fn idle() -> Self {
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let root = folder_on_disk().join(format!(
+        use nix::sys::statvfs::{statvfs, FsFlags};
+        let name = format!(
             "cassist-player-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        );
         let mut private = fs::DirBuilder::new();
         private.mode(0o700);
-        private.create(&root).unwrap();
+        // The stubs must run here. Unlike the backup, they can live in memory.
+        let create = |parent: &Path| {
+            if statvfs(parent).ok()?.flags().contains(FsFlags::ST_NOEXEC) {
+                return None;
+            }
+            let root = parent.join(&name);
+            private.create(&root).ok()?;
+            Some(root)
+        };
+        let root = create(&std::env::temp_dir())
+            .or_else(|| create(Path::new("/tmp")))
+            .or_else(|| create(std::env::current_exe().ok()?.parent()?))
+            .expect("the player stubs need a writable folder that allows execution");
         let fixture = Self {
-            runtime: PathBuf::from("/dev/shm").join(root.file_name().unwrap()),
+            runtime: PathBuf::from("/dev/shm").join(format!("{name}-run")),
             root,
             server: None,
             speakers: None,
@@ -1817,7 +1811,8 @@ fn gives_no_code_to_someone_who_cannot_change_a_mode() {
 #[test]
 fn a_running_player_makes_a_backup() {
     let (fixture, _) = networked();
-    let file = fixture.path("player.backup");
+    let disk = disk::Folder::new();
+    let file = disk.0.join("player.backup");
     let name = file.to_str().unwrap();
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
@@ -1860,10 +1855,10 @@ fn a_stopped_player_is_backed_up_and_restored() {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
-    let [state, file, second] = ["state", "one.backup", "two.backup"].map(|name| {
-        let path = fixture.path(name);
-        path.to_str().unwrap().to_owned()
-    });
+    let disk = disk::Folder::new();
+    let state = fixture.path("state").to_str().unwrap().to_owned();
+    let [file, second] =
+        ["one.backup", "two.backup"].map(|name| disk.0.join(name).to_str().unwrap().to_owned());
     // While it runs, the other form is the right one, and nothing can be restored.
     let (made, _, stderr) = fixture.client(&["backup", "--state", &state, &file]);
     assert!(!made && stderr.contains("The player runs."), "{stderr}");
@@ -1932,7 +1927,8 @@ fn an_ordinary_folder_is_left_alone() {
     let fixture = Fixture::idle();
     let folder = fixture.path("library");
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-    let file = fixture.path("player.backup");
+    let disk = disk::Folder::new();
+    let file = disk.0.join("player.backup");
     let args = [
         "backup",
         "--state",
@@ -1957,8 +1953,9 @@ fn a_killed_backup_leaves_nothing_to_read() {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
+    let disk = disk::Folder::new();
     for wait in [0, 2, 5, 10, 20, 40] {
-        let file = fixture.path(&format!("{wait}.backup"));
+        let file = disk.0.join(format!("{wait}.backup"));
         let mut command = fixture.command();
         command.arg("backup").arg(&file);
         let mut child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -1989,7 +1986,8 @@ fn a_killed_backup_leaves_nothing_to_read() {
 #[test]
 fn a_backup_that_is_refused_leaves_no_file() {
     let fixture = Fixture::started();
-    let file = fixture.path("player.backup");
+    let disk = disk::Folder::new();
+    let file = disk.0.join("player.backup");
     let (made, stdout, stderr) = fixture.client(&["backup", file.to_str().unwrap()]);
     assert!(!made && stdout.is_empty());
     assert!(stderr.starts_with("Network control of this player is off,"));

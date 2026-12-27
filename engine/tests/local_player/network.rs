@@ -481,7 +481,8 @@ fn a_paired_device_connects_again_after_a_restore() {
     let (_, removed_after) = pair(&fixture);
     assert!(fixture.client(&["unpair", "2"]).0);
 
-    let file = fixture.path("player.backup");
+    let disk = super::disk::Folder::new();
+    let file = disk.0.join("player.backup");
     let file = file.to_str().unwrap();
     let (made, _, stderr) = fixture.client(&["backup", file]);
     assert!(made, "{stderr}");
@@ -531,10 +532,11 @@ fn a_removal_beside_a_backup_is_never_lost() {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
+    let disk = super::disk::Folder::new();
     for number in 1..=4 {
         let engine = Engine::from_code(&code(&fixture, &address, &["pair"]));
         assert_eq!(engine.pair().0, 201);
-        let file = fixture.path(&format!("{number}.backup"));
+        let file = disk.0.join(format!("{number}.backup"));
         let id = number.to_string();
         // A process of its own, and the removal beside it.
         let mut backup = fixture.command();
@@ -555,7 +557,7 @@ fn a_removal_beside_a_backup_is_never_lost() {
             backup.status.code()
         );
         // Whatever this one holds, the next one does not hold the device.
-        let next = fixture.path(&format!("{number}.next"));
+        let next = disk.0.join(format!("{number}.next"));
         assert!(fixture.client(&["backup", next.to_str().unwrap()]).0);
         fs::set_permissions(&next, fs::Permissions::from_mode(0o400)).unwrap();
         let held = fs::read(&next).unwrap();

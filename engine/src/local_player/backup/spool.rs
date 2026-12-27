@@ -92,7 +92,7 @@ pub(crate) fn take(directory: &Path, name: &str, owner: u32) -> io::Result<File>
     Ok(file)
 }
 
-pub(in crate::local_player) fn in_memory(file: &File) -> bool {
+pub(super) fn in_memory(file: &File) -> bool {
     fstatfs(file).is_ok_and(|found| found.filesystem_type() == TMPFS_MAGIC)
 }
 

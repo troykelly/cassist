@@ -118,6 +118,10 @@ fn category(error: &io::Error) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/local_player/disk.rs"]
+mod disk;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::local_player::{identity::Exported, Scratch};
@@ -125,7 +129,8 @@ mod tests {
 
     #[test]
     fn a_finished_file_is_whole_and_shut() {
-        let scratch = Scratch::on_disk();
+        let scratch = disk::Folder::new();
+        assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o7777, 0o700);
         let path = scratch.0.join("player.backup");
         let archive = Archive {
             time: 1_782_864_000,
@@ -151,7 +156,7 @@ mod tests {
 
     #[test]
     fn a_failed_one_is_removed() {
-        let scratch = Scratch::on_disk();
+        let scratch = disk::Folder::new();
         let path = scratch.0.join("player.backup");
         drop(Target::new(&path).unwrap());
         assert!(!path.exists());
