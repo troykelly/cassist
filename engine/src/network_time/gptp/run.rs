@@ -291,7 +291,7 @@ impl Runner {
     }
 
     /// Waits for one message, and does what it asks for.
-    fn turn(&mut self, publish: impl Fn(&mut Self, u64)) -> io::Result<()> {
+    fn turn(&mut self, publish: &impl Fn(&mut Self, u64)) -> io::Result<()> {
         let now = RawTime::now().ns();
         if now >= self.deadline {
             publish(self, now);
