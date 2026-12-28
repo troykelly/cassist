@@ -36,6 +36,7 @@ const FETCH: Duration = Duration::from_millis(1);
 /// Then it is given up, and the exchange is worth nothing.
 const FETCH_MOST_NS: u64 = 50_000_000;
 const FETCH_BATCH: usize = 8;
+const RETIRED_LIMIT: usize = 64;
 const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
@@ -58,8 +59,8 @@ pub(in super::super) fn shown(shown: &Shown) -> Status {
     *shown.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `socket` is one for the protocol of clocks, 0x88F7. Whoever opened it needed a right, and this
-/// does not.
+/// `socket` is a fresh socket for the protocol of clocks, 0x88F7, used only by this follower.
+/// Whoever opened it needed a right, and this does not.
 pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Result<Clock> {
     let mut random = [0; 2];
     getrandom::fill(&mut random).map_err(|_| io::Error::other("local entropy unavailable"))?;
@@ -107,7 +108,7 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
                     // The network card can be gone for a while, or the cable be out.
                     runner.is_gone = true;
                     runner.follower.begin_link_anew();
-                    runner.pending = Pending::default();
+                    runner.pending.abandon();
                 }
                 let now = RawTime::now().ns();
                 publish(&mut runner, now);
@@ -134,10 +135,14 @@ struct Runner {
 }
 
 /// At most one peer-delay request and one response await timestamps. A response follow-up
-/// needs no timestamp. Payload comparison rejects different sends, but not byte-identical
-/// retries whose old completion arrives during the new wait. There is no kernel send ID here.
+/// needs no timestamp. With only one software TX stamp per send, consuming its completion
+/// resolves the payload. Never reuse a payload whose completion was not consumed.
 #[derive(Default)]
-struct Pending([Option<([u8; PEER_BYTES], u64)>; 2]);
+struct Pending {
+    live: [Option<([u8; PEER_BYTES], u64)>; 2],
+    retired: Vec<[u8; PEER_BYTES]>,
+    blocked: bool,
+}
 
 impl Pending {
     fn slot(bytes: &[u8]) -> Option<usize> {
@@ -149,15 +154,31 @@ impl Pending {
     }
 
     fn expire(&mut self, now: u64) {
-        for slot in &mut self.0 {
-            slot.take_if(|(_, expires)| now >= *expires);
+        for index in 0..self.live.len() {
+            if let Some((frame, _)) = self.live[index].take_if(|(_, expires)| now >= *expires) {
+                self.retire(frame);
+            }
+        }
+    }
+
+    fn abandon(&mut self) {
+        for (frame, _) in std::mem::take(&mut self.live).into_iter().flatten() {
+            self.retire(frame);
+        }
+    }
+
+    fn retire(&mut self, frame: [u8; PEER_BYTES]) {
+        if self.retired.len() == RETIRED_LIMIT {
+            self.blocked = true;
+        } else {
+            self.retired.push(frame);
         }
     }
 
     fn complete(&mut self, bytes: &[u8], now: u64) -> bool {
         self.expire(now);
         Self::slot(bytes).is_some_and(|index| {
-            self.0[index]
+            self.live[index]
                 .take_if(|(sent, _)| bytes.starts_with(sent))
                 .is_some()
         })
@@ -167,14 +188,27 @@ impl Pending {
         &mut self,
         frame: &[u8; PEER_BYTES],
         now: u64,
-        result: io::Result<()>,
+        send: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<bool> {
-        match result {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            other => other?,
+        self.expire(now);
+        let index = Self::slot(frame);
+        if index
+            .is_some_and(|i| self.blocked || self.live[i].is_some() || self.retired.contains(frame))
+        {
+            return Ok(false);
         }
-        if let Some(index) = Self::slot(frame) {
-            self.0[index] = Some((*frame, now.saturating_add(FETCH_MOST_NS)));
+        match send() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => {
+                if index.is_some() {
+                    self.retire(*frame);
+                }
+                return Err(error);
+            }
+            Ok(()) => (),
+        }
+        if let Some(index) = index {
+            self.live[index] = Some((*frame, now.saturating_add(FETCH_MOST_NS)));
         }
         Ok(true)
     }
@@ -246,18 +280,16 @@ impl Runner {
 
     fn send(&mut self, message: &[u8; PEER_BYTES]) -> io::Result<()> {
         let now = RawTime::now().ns();
-        self.pending.expire(now);
-        let index = Pending::slot(message);
-        if index.is_some_and(|i| self.pending.0[i].is_some()) {
-            return Ok(());
-        }
         // Up to the least length of a frame.
         let mut frame = [0; ETHERNET + PEER_BYTES];
         frame[..6].copy_from_slice(&GROUP);
         frame[6..12].copy_from_slice(&self.socket.mac());
         frame[12..14].copy_from_slice(&PROTOCOL.to_be_bytes());
         frame[ETHERNET..].copy_from_slice(message);
-        if self.pending.sent(message, now, self.socket.send(&frame))? {
+        if self
+            .pending
+            .sent(message, now, || self.socket.send(&frame))?
+        {
             self.is_gone = false;
         }
         Ok(())
@@ -306,7 +338,7 @@ impl Runner {
             now,
             self.deadline,
             self.follower.ask_at(),
-            self.pending.0.iter().any(Option::is_some),
+            self.pending.live.iter().any(Option::is_some),
         ) else {
             return Ok(());
         };
@@ -407,17 +439,53 @@ mod tests {
         let another_reply = answer(port, &Message::read(&request).unwrap(), 21);
         let mut pending = Pending::default();
         assert!(!pending
-            .sent(&request, 1, Err(io::ErrorKind::WouldBlock.into()))
+            .sent(&request, 1, || Err(io::ErrorKind::WouldBlock.into()))
             .unwrap());
         assert!(!pending.complete(&request, 2));
-        assert!(pending.sent(&request, 3, Ok(())).unwrap());
-        assert!(pending.sent(&reply, 4, Ok(())).unwrap());
+        assert!(pending.sent(&request, 3, || Ok(())).unwrap());
+        assert!(pending.sent(&reply, 4, || Ok(())).unwrap());
         assert!(!pending.complete(&another_reply, 5));
         assert!(pending.complete(&reply, 6));
         assert!(!pending.complete(&reply, 7));
         assert!(pending.complete(&request, 8));
-        assert!(pending.sent(&reply, 9, Ok(())).unwrap());
+        assert!(pending.sent(&reply, 9, || Ok(())).unwrap());
         assert!(!pending.complete(&reply, 9 + FETCH_MOST_NS));
+    }
+
+    #[test]
+    fn an_unresolved_send_cannot_be_reused_on_the_same_socket() {
+        use super::super::message::question;
+        let port = Port {
+            clock: [1; 8],
+            number: 1,
+        };
+        for reset in [false, true] {
+            let mut pending = Pending::default();
+            let first = question(port, 1);
+            assert!(pending.sent(&first, 0, || Ok(())).unwrap());
+            if reset {
+                pending.abandon();
+            }
+            assert!(!pending
+                .sent(&first, FETCH_MOST_NS, || panic!("sent ambiguous bytes"))
+                .unwrap());
+            let second = question(port, 2);
+            assert!(pending.sent(&second, FETCH_MOST_NS, || Ok(())).unwrap());
+            assert!(!pending.complete(&first, FETCH_MOST_NS + 1));
+            assert!(pending.complete(&second, FETCH_MOST_NS + 2));
+        }
+        let mut pending = Pending::default();
+        for seq in 0..=RETIRED_LIMIT {
+            assert!(pending
+                .sent(&question(port, seq as u16), 0, || Ok(()))
+                .unwrap());
+            pending.abandon();
+        }
+        assert!(!pending
+            .sent(&question(port, u16::MAX), 0, || panic!(
+                "retirement overflow must fail closed"
+            ))
+            .unwrap());
     }
 
     fn system(words: &str) {

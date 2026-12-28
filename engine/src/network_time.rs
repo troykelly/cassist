@@ -104,6 +104,7 @@ impl Clock {
 
     /// Starts to follow the clock of AVB and Milan. `socket` is a raw one for the protocol
     /// 0x88F7, on the network card of the sound. Only one follower for each card.
+    /// Give it a fresh socket that has never sent frames and has no other users.
     ///
     /// **Here `Locked` is no promise about the error.** It is an expectation, because nobody knows by
     /// how much the time stamps of the kernel are off.
