@@ -160,6 +160,10 @@ neighbour over virtual network cards.
   respective intervals it leaves `Locked`. A socket error immediately removes link qualification;
   the previous time can still be `Holding`, for 30 s at most.
   If the same grandmaster comes back in that time, all goes on as before.
+- **Transmit timestamps** are matched to the pending request or response by payload, not by a kernel
+  send ID. If the same bytes are sent again after a timeout, an old completion arriving during the
+  new wait can be mistaken for the new send. Each drain reads at most eight records, including
+  records without timestamps.
 - **The error** is made of the way to the neighbour, of what a time stamp can be off, and of the
   measurements that lie furthest from the line. How far the kernel's time stamps are off is set to 5 us.
   **That is a guess.** So `error_ns` is no proved limit here, unlike above. In a reviewer's simulation it was

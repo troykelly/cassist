@@ -12,7 +12,7 @@ use super::{
     peer::Link,
 };
 use crate::io::RawTime;
-use cassist_raw_ethernet::{Socket, Stamp};
+use cassist_raw_ethernet::{Sent, Socket, Stamp};
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use std::{
     io,
@@ -95,8 +95,14 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
         .name("network-time".into())
         .spawn(move || {
             let shared = Followed(shared);
+            let publish = |runner: &mut Runner, now| {
+                let (state, mapping) = runner.follower.state(now);
+                shared.0.publish(state, mapping);
+                *status.lock().unwrap_or_else(PoisonError::into_inner) = runner.status();
+                runner.deadline = runner.follower.deadline(now);
+            };
             while end.read().is_err() {
-                let failed = runner.turn().is_err();
+                let failed = runner.turn(&publish).is_err();
                 if failed {
                     // The network card can be gone for a while, or the cable be out.
                     runner.is_gone = true;
@@ -104,10 +110,7 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
                     runner.pending = Pending::default();
                 }
                 let now = RawTime::now().ns();
-                let (state, mapping) = runner.follower.state(now);
-                shared.0.publish(state, mapping);
-                *status.lock().unwrap_or_else(PoisonError::into_inner) = runner.status();
-                runner.deadline = runner.follower.deadline(now);
+                publish(&mut runner, now);
                 if failed {
                     // Do not delay an upcoming holdover expiry to retry the socket.
                     let until = Duration::from_nanos(runner.deadline.saturating_sub(now));
@@ -131,7 +134,8 @@ struct Runner {
 }
 
 /// At most one peer-delay request and one response await timestamps. A response follow-up
-/// needs no timestamp. Full payload comparison separates delayed completions from newer sends.
+/// needs no timestamp. Payload comparison rejects different sends, but not byte-identical
+/// retries whose old completion arrives during the new wait. There is no kernel send ID here.
 #[derive(Default)]
 struct Pending([Option<([u8; PEER_BYTES], u64)>; 2]);
 
@@ -200,6 +204,34 @@ fn receive_wait(now: u64, deadline: u64, ask_at: u64, has_transmit: bool) -> Opt
     Some(Duration::from_nanos(remaining).min(most))
 }
 
+pub(super) fn before_frame<T, R>(
+    state: &mut T,
+    now: u64,
+    deadline: u64,
+    publish: impl FnOnce(&mut T, u64),
+    apply: impl FnOnce(&mut T) -> R,
+) -> R {
+    if now >= deadline {
+        publish(state, now);
+    }
+    apply(state)
+}
+
+fn drain_transmits(
+    frame: &mut [u8],
+    mut next: impl FnMut(&mut [u8]) -> io::Result<Sent>,
+    mut stamped: impl FnMut(&[u8], usize, Stamp) -> io::Result<()>,
+) -> io::Result<()> {
+    for _ in 0..FETCH_BATCH {
+        match next(frame)? {
+            Sent::Nothing => break,
+            Sent::Unstamped => (),
+            Sent::Stamped(length, stamp) => stamped(frame, length, stamp)?,
+        }
+    }
+    Ok(())
+}
+
 impl Runner {
     fn status(&self) -> Status {
         let status = self.follower.status();
@@ -233,30 +265,37 @@ impl Runner {
 
     /// Drains a bounded batch so timestamp completions cannot starve receive or expiry.
     fn fetch(&mut self) -> io::Result<()> {
-        let mut frame = [0; OWN_FRAME];
-        for _ in 0..FETCH_BATCH {
-            let Some((length, stamp)) = self.socket.sent(&mut frame)? else {
-                break;
-            };
-            let Some(bytes) = frame.get(ETHERNET..length) else {
-                continue;
-            };
-            if !self.pending.complete(bytes, RawTime::now().ns()) {
-                continue;
-            }
-            let Some(at) = local(stamp)? else {
-                continue;
-            };
-            if let Some(after) = self.follower.sent(bytes, at) {
-                self.send(&after)?;
-            }
+        // A completion can produce one response follow-up. Those sends do not need timestamps.
+        let mut after = None;
+        drain_transmits(
+            &mut [0; OWN_FRAME],
+            |frame| self.socket.sent_next(frame),
+            |frame, length, stamp| {
+                let Some(bytes) = frame.get(ETHERNET..length) else {
+                    return Ok(());
+                };
+                if !self.pending.complete(bytes, RawTime::now().ns()) {
+                    return Ok(());
+                }
+                let Some(at) = local(stamp)? else {
+                    return Ok(());
+                };
+                after = self.follower.sent(bytes, at).or(after);
+                Ok(())
+            },
+        )?;
+        if let Some(after) = after {
+            self.send(&after)?;
         }
         Ok(())
     }
 
     /// Waits for one message, and does what it asks for.
-    fn turn(&mut self) -> io::Result<()> {
+    fn turn(&mut self, publish: impl Fn(&mut Self, u64)) -> io::Result<()> {
         let now = RawTime::now().ns();
+        if now >= self.deadline {
+            publish(self, now);
+        }
         if let Some(question) = self.follower.ask(now) {
             self.send(&question)?;
             self.fetch()?;
@@ -277,6 +316,10 @@ impl Runner {
         }
         let mut bytes = [0; FRAME];
         let received = self.socket.receive(&mut bytes)?;
+        let now = RawTime::now().ns();
+        if now >= self.deadline {
+            publish(self, now);
+        }
         self.fetch()?;
         // Without the time at which it came, a message is of no use.
         let Some((length, stamp)) = received.and_then(|of| Some((of.length, of.stamp?))) else {
@@ -288,7 +331,10 @@ impl Runner {
                 local: at,
             };
             let now = RawTime::now().ns();
-            if let Some(answer) = self.follower.receive(&bytes[..length], arrival, now) {
+            let answer = before_frame(self, now, self.deadline, publish, |runner| {
+                runner.follower.receive(&bytes[..length], arrival, now)
+            });
+            if let Some(answer) = answer {
                 self.send(&answer)?;
             }
         }
@@ -306,6 +352,34 @@ mod tests {
         *,
     };
     use std::time::Instant;
+
+    #[test]
+    fn unstamped_transmits_spend_the_same_batch_budget() {
+        let mut remaining = FETCH_BATCH;
+        let mut completions = 0;
+        for expected in [0, 1] {
+            drain_transmits(
+                &mut [],
+                |_| {
+                    if remaining > 0 {
+                        remaining -= 1;
+                        Ok(Sent::Unstamped)
+                    } else if expected == 1 {
+                        remaining = FETCH_BATCH;
+                        Ok(Sent::Stamped(0, Stamp { ns: 0, card: false }))
+                    } else {
+                        panic!("dequeued past the batch budget")
+                    }
+                },
+                |_, _, _| {
+                    completions += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(completions, expected);
+        }
+    }
 
     #[test]
     fn silence_waits_only_until_the_next_deadline() {

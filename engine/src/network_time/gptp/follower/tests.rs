@@ -1,6 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{super::message::made_up, *};
 
+#[test]
+fn runner_publishes_announce_expiry_before_a_replacement_can_hide_it() {
+    use super::super::run::before_frame;
+    let mut net = Net::new(300, 0, 0);
+    net.run(30);
+    let State::Locked(source) = net.state() else {
+        panic!("not locked")
+    };
+    let now = net.now + 101 * MS;
+    let (_, at, every) = net.follower.announce.as_mut().unwrap();
+    *at = now - MISSED * *every;
+    assert_eq!(net.follower.deadline(now - 1), now);
+    let path = [[net.grandmaster; 8], SWITCH.clock];
+    let announce = made_up::announce(SWITCH, net.grandmaster, &path);
+    let arrival = Arrival {
+        stamp: Net::card(now),
+        local: now,
+    };
+    let mut published = None;
+    before_frame(
+        &mut net.follower,
+        now,
+        now,
+        |follower, now| {
+            published = Some(follower.state(now).0);
+        },
+        |follower| follower.receive(&announce, arrival, now),
+    );
+    assert_eq!(published, Some(State::Holding(source)));
+    assert_eq!(net.follower.state(now).0, State::Locked(source));
+    assert_eq!(net.follower.status().unlocks, 1);
+}
+
 const MS: u64 = 1_000_000;
 const OWN: Port = Port {
     clock: [1; 8],
