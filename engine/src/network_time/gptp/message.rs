@@ -147,7 +147,10 @@ impl Message {
         let body = match kind & 0x0f {
             // The flag for two steps is not looked at: the first edition of the standard ignores
             // it. If somebody sends the time in the message itself, no follow-up comes.
-            0 => Body::Sync,
+            0 => {
+                bytes.get(43)?;
+                Body::Sync
+            }
             2 => {
                 bytes.get(PEER_BYTES - 1)?;
                 Body::Question

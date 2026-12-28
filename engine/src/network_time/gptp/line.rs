@@ -109,7 +109,7 @@ impl Line {
     /// At `at`, network time minus local time was `offset`, and at most `unsure` ns off.
     pub(super) fn add(&mut self, at: u64, offset: i64, unsure: u64) -> Fits {
         if self.kept.back().is_some_and(|last| at <= last.0) {
-            return Fits::Yes;
+            return Fits::No;
         }
         let point = (at, offset);
         if let Some(fit) = self.fit.filter(|_| self.kept.len() >= CHECKED) {
@@ -142,7 +142,11 @@ impl Line {
             self.kept.drain(..self.kept.len() - 1);
         }
         self.fit = fit;
-        Fits::Yes
+        if fit.is_some() {
+            Fits::Yes
+        } else {
+            Fits::No
+        }
     }
 
     /// Whether the last measurement fitted.
@@ -262,6 +266,6 @@ mod tests {
             line.mapping(u64::MAX, u64::MAX);
         }
         // Time does not go back.
-        assert_eq!(line.add(1, 9, 0), Fits::Yes);
+        assert_eq!(line.add(1, 9, 0), Fits::No);
     }
 }

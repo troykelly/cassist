@@ -200,7 +200,57 @@ fn a_question_is_answered_with_the_times_of_our_own_clock() {
         (after.sequence, after.body),
         (513, Body::AnswerFollowUp { left, to })
     );
-    assert_eq!(net.follower.sent(&bytes, 9_001), None, "only once");
+}
+
+#[test]
+fn unmatched_follow_up_cannot_reset_a_live_clock() {
+    let mut net = Net::new(300, 0, 0);
+    net.run(8);
+    let before = net.state();
+    assert!(matches!(before, State::Locked(_)));
+    let at = net.now + 110 * MS;
+    net.give(
+        &made_up::follow_up(SWITCH, net.sequence, net.network(at), 0, (0, 10)),
+        at,
+    );
+    assert_eq!(net.state(), before);
+}
+
+#[test]
+fn unusable_samples_do_not_extend_the_actual_sync_deadline() {
+    let mut net = Net::new(300, 0, 0);
+    net.run(8);
+    let State::Locked(source) = net.state() else {
+        panic!("not locked")
+    };
+    let deadline = net.follower.deadline(net.now + 100 * MS);
+    for (sequence, ms) in [(1, 125), (2, 250)] {
+        let at = net.now + ms * MS;
+        net.give(&made_up::sync(SWITCH, sequence), at);
+        net.give(
+            &made_up::follow_up(SWITCH, sequence, u64::MAX, 0, (0, 0)),
+            at + 100_000,
+        );
+    }
+    assert_eq!(net.follower.deadline(net.now + 300 * MS), deadline);
+    assert_eq!(net.follower.state(deadline - 1).0, State::Locked(source));
+    assert_eq!(net.follower.state(deadline).0, State::Holding(source));
+}
+
+#[test]
+fn a_link_break_immediately_disqualifies_its_peer_but_keeps_holdover() {
+    let mut net = Net::new(300, 0, 0);
+    net.run(8);
+    let State::Locked(source) = net.state() else {
+        panic!("not locked")
+    };
+    let at = net.now + 110 * MS;
+    net.give(&made_up::sync(SWITCH, 7), at);
+    assert!(net.follower.sync.is_some());
+    net.follower.begin_link_anew();
+    assert!(net.follower.sync.is_none());
+    assert_eq!(net.follower.status().link, Link::NoAnswer);
+    assert_eq!(net.follower.state(at).0, State::Holding(source));
 }
 
 #[test]

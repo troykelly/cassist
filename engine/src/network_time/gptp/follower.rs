@@ -31,6 +31,10 @@ fn interval(exponent: i8) -> u64 {
     }
 }
 
+fn expires(at: u64, every: u64) -> u64 {
+    at.saturating_add(MISSED * every)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
     /// Locked only while the error is not larger than this, and twice as much after that.
@@ -69,10 +73,8 @@ pub(super) struct Follower {
     announce: Option<(Announce, u64, u64)>,
     /// The same for the time.
     heard: Option<(u64, u64)>,
-    /// Sequence and arrival of a message whose time comes later.
-    sync: Option<(u16, u64)>,
-    /// The question that is answered, until the time of the answer is known.
-    answered: Option<Message>,
+    /// Source, sequence, arrival and interval of a Sync awaiting its FollowUp.
+    sync: Option<(Port, u16, u64, u64)>,
     /// When the allowance for answers will be, or was, full again.
     answers_full: u64,
     /// The grandmaster whose time the line has. It stays while the time is held.
@@ -104,7 +106,6 @@ impl Follower {
             announce: None,
             heard: None,
             sync: None,
-            answered: None,
             answers_full: 0,
             followed: None,
             jumps: None,
@@ -131,11 +132,23 @@ impl Follower {
     /// The cable or the card was away.
     pub(super) fn begin_link_anew(&mut self) {
         self.peer.begin_anew();
+        self.announce = None;
+        self.heard = None;
+        self.sync = None;
     }
 
-    /// Nothing changes until a message comes or it is time for a question.
-    pub(super) fn is_idle(&self) -> bool {
-        self.announce.is_none() && self.locked.is_none()
+    /// Wake for the next freshness or holdover transition, even on a silent socket.
+    pub(super) fn deadline(&self, now: u64) -> u64 {
+        let announce = self.announce.map(|(_, at, every)| expires(at, every));
+        let sync = self.heard.map(|(at, every)| expires(at, every));
+        let hold = self.locked.map(|(_, at)| at.saturating_add(HOLD_MOST));
+        announce
+            .into_iter()
+            .chain(sync)
+            .chain(hold)
+            .filter(|&at| at > now)
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     /// One of our own frames left at `stamp`, by the clock of the time stamps. If it was an
@@ -145,9 +158,7 @@ impl Follower {
         match sent.body {
             Body::Question => self.peer.sent(sent.sequence, stamp),
             Body::Answer { to, .. } => {
-                let asked = self
-                    .answered
-                    .take_if(|asked| asked.sequence == sent.sequence && asked.from == to)?;
+                let asked = Message { from: to, ..sent };
                 return Some(answer_follow_up(self.own, &asked, stamp));
             }
             _ => {}
@@ -175,22 +186,41 @@ impl Follower {
                     return None;
                 }
                 self.answers_full = full;
-                self.answered = Some(message);
                 return Some(answer(self.own, &message, at.stamp));
             }
             Body::Answer { .. } | Body::AnswerFollowUp { .. } => {
                 self.peer.receive(&message, at.stamp);
             }
-            Body::Announce(announce) => self.announced(&message, announce, now),
+            Body::Announce(announce) => {
+                let every = interval(message.interval);
+                if now < expires(at.local, every) {
+                    self.announced(&message, announce, at.local, every);
+                }
+            }
             Body::Sync => {
                 self.capable(message.from)?;
-                self.sync = Some((message.sequence, at.local));
+                self.announce?;
+                self.sync = Some((
+                    message.from,
+                    message.sequence,
+                    at.local,
+                    interval(message.interval),
+                ));
             }
             Body::FollowUp { time, jumps, .. } => {
                 let neighbour = self.capable(message.from)?;
-                let sync = self
-                    .sync
-                    .take_if(|(sequence, _)| *sequence == message.sequence);
+                let (_, _, heard, every) = self.sync.take_if(|(from, sequence, ..)| {
+                    *from == message.from && *sequence == message.sequence
+                })?;
+                if now >= expires(heard, every) || at.local < heard {
+                    return None;
+                }
+                let way = neighbour.delay_ns.max(0);
+                let offset =
+                    time + i128::from(message.correction) + i128::from(way) - i128::from(heard);
+                let offset = i64::try_from(offset)
+                    .ok()
+                    .filter(|offset| offset.unsigned_abs() < 1 << 62)?;
                 if self
                     .jumps
                     .replace(jumps)
@@ -199,10 +229,13 @@ impl Follower {
                     // The grandmaster itself says that its time jumped.
                     self.begin_anew();
                 }
-                if let Some((_, heard)) = sync {
-                    self.heard = Some((now, interval(message.interval)));
-                    let left = time + i128::from(message.correction);
-                    self.synced(heard, left, &neighbour);
+                let fits = self.line.add(heard, offset, self.settings.stamp_error_ns);
+                if fits == Fits::Jump {
+                    self.next_generation();
+                }
+                if fits != Fits::No {
+                    self.heard = Some((heard, every));
+                    self.way = way as u64;
                 }
             }
         }
@@ -215,23 +248,11 @@ impl Follower {
         (neighbour.is_capable && Peer::is_from(&neighbour, from)).then_some(neighbour)
     }
 
-    /// The message left the neighbour at `left`, network time.
-    fn synced(&mut self, heard: u64, left: i128, neighbour: &Neighbour) {
-        let way = neighbour.delay_ns.max(0);
-        self.way = way as u64;
-        let offset = left + i128::from(way) - i128::from(heard);
-        // Far less than an `i64` can hold, so that sums fit. This is the year 2115.
-        let offset = i64::try_from(offset).ok();
-        let Some(offset) = offset.filter(|offset| offset.unsigned_abs() < 1 << 62) else {
-            return;
-        };
-        if self.line.add(heard, offset, self.settings.stamp_error_ns) == Fits::Jump {
-            self.next_generation();
-        }
-    }
-
-    fn announced(&mut self, message: &Message, announce: Announce, now: u64) {
+    fn announced(&mut self, message: &Message, announce: Announce, at: u64, every: u64) {
         if self.capable(message.from).is_none() || announce.steps >= 255 {
+            return;
+        }
+        if self.announce.is_some_and(|(_, last, _)| at <= last) {
             return;
         }
         // One that is too long to be looked at could hide a circle.
@@ -248,7 +269,7 @@ impl Follower {
             self.jumps = None;
         }
         self.was_found = true;
-        self.announce = Some((announce, now, interval(message.interval)));
+        self.announce = Some((announce, at, every));
     }
 
     /// What was known about the time is worth nothing any more.
@@ -301,7 +322,7 @@ impl Follower {
     }
 
     fn judge(&mut self, now: u64) -> (State, Option<Mapping>) {
-        let is_live = |&(at, every): &(u64, u64)| now.saturating_sub(at) <= MISSED * every;
+        let is_live = |&(at, every): &(u64, u64)| now < expires(at, every);
         let has_neighbour = self.peer.neighbour().is_some_and(|of| of.is_capable);
         if !has_neighbour
             || !self
@@ -309,6 +330,10 @@ impl Follower {
                 .is_some_and(|(_, at, every)| is_live(&(at, every)))
         {
             self.announce = None;
+            if !has_neighbour {
+                self.heard = None;
+                self.sync = None;
+            }
         }
         let is_fresh = self.heard.as_ref().is_some_and(is_live);
         let allowed = self.settings.max_error_ns;
@@ -325,7 +350,7 @@ impl Follower {
         }
         if let Some((source, at)) = self.locked {
             let useful = self.settings.max_error_ns.saturating_mul(HOLD_ERRORS);
-            let is_recent = now.saturating_sub(at) <= HOLD_MOST;
+            let is_recent = now.saturating_sub(at) < HOLD_MOST;
             if let Some(mapping) = mapping.filter(|of| is_recent && of.error <= useful) {
                 return (State::Holding(source), Some(mapping));
             }

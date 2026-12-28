@@ -145,10 +145,13 @@ impl Peer {
 
     /// The cable or the card was away. Perhaps it leads to somebody else now.
     pub(super) fn begin_anew(&mut self) {
-        if self.is_crowded {
-            self.is_crowded = false;
-            self.ask_at = 0;
-        }
+        self.forget();
+        self.open = None;
+        self.unanswered = 0;
+        self.answered = None;
+        self.is_several = false;
+        self.is_crowded = false;
+        self.ask_at = 0;
         self.crowded = 0;
     }
 

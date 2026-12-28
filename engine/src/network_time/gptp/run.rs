@@ -35,6 +35,7 @@ const IDLE: Duration = Duration::from_secs(1);
 const FETCH: Duration = Duration::from_millis(1);
 /// Then it is given up, and the exchange is worth nothing.
 const FETCH_MOST_NS: u64 = 50_000_000;
+const FETCH_BATCH: usize = 8;
 const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +84,8 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
     let mut runner = Runner {
         socket,
         follower,
-        awaited: None,
+        pending: Pending::default(),
+        deadline: u64::MAX,
         wait: Duration::MAX,
         is_gone: false,
     };
@@ -94,17 +96,23 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
         .spawn(move || {
             let shared = Followed(shared);
             while end.read().is_err() {
-                if runner.turn().is_err() {
+                let failed = runner.turn().is_err();
+                if failed {
                     // The network card can be gone for a while, or the cable be out.
                     runner.is_gone = true;
                     runner.follower.begin_link_anew();
-                    thread::sleep(RETRY);
-                    let _ = runner.socket.join(GROUP);
+                    runner.pending = Pending::default();
                 }
                 let now = RawTime::now().ns();
                 let (state, mapping) = runner.follower.state(now);
                 shared.0.publish(state, mapping);
                 *status.lock().unwrap_or_else(PoisonError::into_inner) = runner.status();
+                runner.deadline = runner.follower.deadline(now);
+                if failed {
+                    // Do not delay an upcoming holdover expiry to retry the socket.
+                    let until = Duration::from_nanos(runner.deadline.saturating_sub(now));
+                    thread::sleep(RETRY.min(until));
+                }
             }
         })?;
     Ok(clock)
@@ -113,12 +121,59 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
 struct Runner {
     socket: Socket,
     follower: Follower,
-    /// Since when the time of a frame of ours is awaited.
-    awaited: Option<u64>,
+    pending: Pending,
+    /// Deadline computed when the last state was published.
+    deadline: u64,
     /// How long the socket waits, as it was told last.
     wait: Duration,
     /// The last frame could not be sent, because there is no card or no cable.
     is_gone: bool,
+}
+
+/// At most one peer-delay request and one response await timestamps. A response follow-up
+/// needs no timestamp. Full payload comparison separates delayed completions from newer sends.
+#[derive(Default)]
+struct Pending([Option<([u8; PEER_BYTES], u64)>; 2]);
+
+impl Pending {
+    fn slot(bytes: &[u8]) -> Option<usize> {
+        match bytes.first()? & 0x0f {
+            2 => Some(0),
+            3 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        for slot in &mut self.0 {
+            slot.take_if(|(_, expires)| now >= *expires);
+        }
+    }
+
+    fn complete(&mut self, bytes: &[u8], now: u64) -> bool {
+        self.expire(now);
+        Self::slot(bytes).is_some_and(|index| {
+            self.0[index]
+                .take_if(|(sent, _)| bytes.starts_with(sent))
+                .is_some()
+        })
+    }
+
+    fn sent(
+        &mut self,
+        frame: &[u8; PEER_BYTES],
+        now: u64,
+        result: io::Result<()>,
+    ) -> io::Result<bool> {
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            other => other?,
+        }
+        if let Some(index) = Self::slot(frame) {
+            self.0[index] = Some((*frame, now.saturating_add(FETCH_MOST_NS)));
+        }
+        Ok(true)
+    }
 }
 
 /// `None` for a time stamp of the card, whose clock is not followed yet.
@@ -127,6 +182,22 @@ fn local(stamp: Stamp) -> io::Result<Option<u64>> {
         true => Ok(None),
         false => date::local_of(stamp.ns),
     }
+}
+
+/// `None` means publish immediately; a zero socket timeout would wait forever.
+fn receive_wait(now: u64, deadline: u64, ask_at: u64, has_transmit: bool) -> Option<Duration> {
+    let remaining = deadline
+        .min(ask_at)
+        .checked_sub(now)
+        .filter(|&ns| ns != 0)?;
+    let most = if has_transmit {
+        FETCH
+    } else if deadline == u64::MAX {
+        IDLE
+    } else {
+        TURN
+    };
+    Some(Duration::from_nanos(remaining).min(most))
 }
 
 impl Runner {
@@ -142,29 +213,38 @@ impl Runner {
     }
 
     fn send(&mut self, message: &[u8; PEER_BYTES]) -> io::Result<()> {
+        let now = RawTime::now().ns();
+        self.pending.expire(now);
+        let index = Pending::slot(message);
+        if index.is_some_and(|i| self.pending.0[i].is_some()) {
+            return Ok(());
+        }
         // Up to the least length of a frame.
         let mut frame = [0; ETHERNET + PEER_BYTES];
         frame[..6].copy_from_slice(&GROUP);
         frame[6..12].copy_from_slice(&self.socket.mac());
         frame[12..14].copy_from_slice(&PROTOCOL.to_be_bytes());
         frame[ETHERNET..].copy_from_slice(message);
-        match self.socket.send(&frame) {
-            // It is as if it had been lost on the way.
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            result => result?,
+        if self.pending.sent(message, now, self.socket.send(&frame))? {
+            self.is_gone = false;
         }
-        self.is_gone = false;
-        self.awaited = Some(RawTime::now().ns());
-        self.fetch()
+        Ok(())
     }
 
-    /// Takes the times of all of our frames that are known by now. What waits there takes its room
-    /// from the frames that are received.
+    /// Drains a bounded batch so timestamp completions cannot starve receive or expiry.
     fn fetch(&mut self) -> io::Result<()> {
         let mut frame = [0; OWN_FRAME];
-        while let Some((length, stamp)) = self.socket.sent(&mut frame)? {
-            self.awaited = None;
-            let (Some(bytes), Some(at)) = (frame.get(ETHERNET..length), local(stamp)?) else {
+        for _ in 0..FETCH_BATCH {
+            let Some((length, stamp)) = self.socket.sent(&mut frame)? else {
+                break;
+            };
+            let Some(bytes) = frame.get(ETHERNET..length) else {
+                continue;
+            };
+            if !self.pending.complete(bytes, RawTime::now().ns()) {
+                continue;
+            }
+            let Some(at) = local(stamp)? else {
                 continue;
             };
             if let Some(after) = self.follower.sent(bytes, at) {
@@ -179,15 +259,17 @@ impl Runner {
         let now = RawTime::now().ns();
         if let Some(question) = self.follower.ask(now) {
             self.send(&question)?;
+            self.fetch()?;
         }
-        // It can have been sent after `now` was read.
-        let is_recent = |since: &u64| now.saturating_sub(*since) < FETCH_MOST_NS;
-        self.awaited = self.awaited.filter(is_recent);
-        let until = Duration::from_nanos(self.follower.ask_at().saturating_sub(now));
-        let most = if self.follower.is_idle() { IDLE } else { TURN };
-        let wait = match self.awaited {
-            Some(_) => FETCH,
-            None => until.clamp(FETCH, most),
+        let now = RawTime::now().ns();
+        self.pending.expire(now);
+        let Some(wait) = receive_wait(
+            now,
+            self.deadline,
+            self.follower.ask_at(),
+            self.pending.0.iter().any(Option::is_some),
+        ) else {
+            return Ok(());
         };
         if wait != self.wait {
             self.socket.set_timeout(wait)?;
@@ -224,6 +306,45 @@ mod tests {
         *,
     };
     use std::time::Instant;
+
+    #[test]
+    fn silence_waits_only_until_the_next_deadline() {
+        let deadline = 3 * (1_000_000_000 / 128);
+        assert_eq!(
+            receive_wait(0, deadline, 1_000_000_000, false),
+            Some(Duration::from_nanos(deadline))
+        );
+        assert_eq!(
+            receive_wait(deadline - 1, deadline, 1_000_000_000, true),
+            Some(Duration::from_nanos(1))
+        );
+        assert_eq!(receive_wait(deadline, deadline, 1_000_000_000, false), None);
+    }
+
+    #[test]
+    fn timestamps_complete_only_the_matching_successful_send() {
+        use super::super::message::question;
+        let port = Port {
+            clock: [1; 8],
+            number: 1,
+        };
+        let request = question(port, 1);
+        let reply = answer(port, &Message::read(&request).unwrap(), 20);
+        let another_reply = answer(port, &Message::read(&request).unwrap(), 21);
+        let mut pending = Pending::default();
+        assert!(!pending
+            .sent(&request, 1, Err(io::ErrorKind::WouldBlock.into()))
+            .unwrap());
+        assert!(!pending.complete(&request, 2));
+        assert!(pending.sent(&request, 3, Ok(())).unwrap());
+        assert!(pending.sent(&reply, 4, Ok(())).unwrap());
+        assert!(!pending.complete(&another_reply, 5));
+        assert!(pending.complete(&reply, 6));
+        assert!(!pending.complete(&reply, 7));
+        assert!(pending.complete(&request, 8));
+        assert!(pending.sent(&reply, 9, Ok(())).unwrap());
+        assert!(!pending.complete(&reply, 9 + FETCH_MOST_NS));
+    }
 
     fn system(words: &str) {
         let mut words = words.split(' ');

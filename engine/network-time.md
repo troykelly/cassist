@@ -156,7 +156,9 @@ neighbour over virtual network cards.
   `GptpStatus` has the identity and the way to it also before the lock, and counts locks and their ends.
 - **The time** is a straight line through the last four seconds of measurements. Three in a row that agree
   with each other and not with the line are a jump, and so is a new count of jumps from the grandmaster.
-  Then `time_base` is new. Without messages for three of their intervals it is `Holding`, for 30 s at most.
+  Then `time_base` is new. Without accepted Sync samples or Announce messages for three of their
+  respective intervals it leaves `Locked`. A socket error immediately removes link qualification;
+  the previous time can still be `Holding`, for 30 s at most.
   If the same grandmaster comes back in that time, all goes on as before.
 - **The error** is made of the way to the neighbour, of what a time stamp can be off, and of the
   measurements that lie furthest from the line. How far the kernel's time stamps are off is set to 5 us.
