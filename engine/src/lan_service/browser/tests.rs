@@ -1,5 +1,5 @@
 use super::*;
-use crate::lan_service::pairing::tests::{exchange, settled, Fixture};
+use crate::lan_service::pairing::tests::{exchange, pair, settled, upgrade_request, Fixture};
 use crate::lan_service::LocalService;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
@@ -118,6 +118,69 @@ fn a_browser_pairs_and_stays_paired_after_a_restart() {
     let leaving = json!({"paired": false, "leaving": true});
     assert_eq!(page.session(&with(&second)), leaving);
     assert_eq!(status(&page.pair(&code, 2, "")), 403);
+}
+
+/// Whether to go on to such an address is for the browser and its owner. The engine refuses
+/// nothing for the dates.
+#[test]
+fn a_browser_pairs_and_stays_with_a_certificate_that_has_ended() {
+    let fixture = Fixture::dated(true);
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let answer = page.pair(&page.code(Permission::Control), 1, "");
+    assert_eq!(status(&answer), 200, "{answer}");
+    let value = cookie(&answer);
+    let paired = json!({"paired": true, "right": "control"});
+    assert_eq!(page.session(&with(&value)), paired);
+    settled(&service);
+    service.shutdown().unwrap();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    assert_eq!(page.session(&with(&value)), paired);
+    let left = page.send("/v1/browser/leave", &with(&value), "");
+    assert_eq!(body(&left)["changed"], true, "{left}");
+}
+
+/// The owner has gone back from a version that can give a device only some outputs. The device
+/// is told to come back later, and never to forget its pairing.
+#[test]
+fn a_device_with_an_unknown_limit_hears_exactly_what_the_text_says() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let browser = cookie(&page.pair(&page.code(Permission::Setup), 1, ""));
+    let acl = crate::lan::AccessList::for_local_player();
+    let grant = service.issue_grant(Permission::Control, acl).unwrap();
+    let token = pair(&service, &grant);
+    settled(&service);
+    service.shutdown().unwrap();
+    crate::lan::limit_all_stored(&fixture.path);
+
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let shared: Value = serde_json::from_str(include_str!(
+        "../../../../api/app-wire/no-access-now.example.json"
+    ))
+    .unwrap();
+    let ask = |token: &str| exchange(&service, &upgrade_request(&service, token));
+    assert_eq!(ask(&token), shared["response"].as_str().unwrap());
+    // Only whoever holds the token hears that.
+    assert_eq!(status(&ask(&"A".repeat(43))), 401);
+
+    let answer = page.send("/v1/browser/session", &with(&browser), "");
+    assert_eq!(status(&answer), 503, "{answer}");
+    assert!(answer.contains("\r\nRetry-After: 60\r\n"), "{answer}");
+    assert!(!answer.contains("Set-Cookie"));
+    let answer = body(&answer);
+    assert_eq!(answer["type"], "/problems/no_access_now");
+    assert_eq!(answer["noAccess"], "limit_unknown");
+    assert_eq!(answer["error"]["code"], "no_access_now");
+    assert_eq!(answer["error"]["retryAfterMs"], 60_000);
+
+    // It can still leave.
+    let left = page.send("/v1/browser/leave", &with(&browser), "");
+    assert_eq!(body(&left)["changed"], true, "{left}");
+    assert_eq!(page.session(&with(&browser))["paired"], false);
 }
 
 #[test]

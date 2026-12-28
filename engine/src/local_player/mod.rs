@@ -81,8 +81,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         confine::probe(args.skip(1));
     }
     match command {
-        Some("backup") => return backup::command::run(args.skip(1)),
-        Some("restore") => return backup::restore::run(args.skip(1)),
+        Some("backup" | "restore") => backup::refuse(),
         Some("source") => return source::run(args.skip(1)),
         _ => {}
     }

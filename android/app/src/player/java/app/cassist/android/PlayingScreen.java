@@ -100,6 +100,8 @@ final class PlayingScreen {
         var snapshot = latest.snapshot();
         var song = snapshot == null ? null : snapshot.track();
         notice();
+        // The title always has two lines, and this line never gets lower: the buttons below must not move under a finger.
+        queue.setMinHeight(song == null ? 0 : Math.max(queue.getMinHeight(), queue.getHeight()));
         text(track, song == null ? null : song.title());
         var place = snapshot == null ? null : snapshot.queue();
         shown(root.findViewById(R.id.track_label), song != null && latest.stale());
@@ -109,10 +111,10 @@ final class PlayingScreen {
         text(state, !active ? null : root.getContext().getString(snapshot.state() == Player.State.PLAYING
                 ? latest.stale() ? R.string.state_last_playing : R.string.state_playing
                 : latest.stale() ? R.string.state_last_paused : R.string.state_paused));
-        boolean bar = active && song.durationMs() != null && song.durationMs() > 0;
+        var bar = Shown.bar(snapshot);
         shown(times, active);
-        shown(seek, bar);
-        if (bar) {
+        seek.setVisibility(bar.visibility);
+        if (bar == Shown.Bar.THERE) {
             int length = song.durationMs().intValue();
             seek.setMax(length);
             // setMax() makes the step of a key longer for a long track, and never shorter again.
@@ -133,6 +135,7 @@ final class PlayingScreen {
 
         text(answer, now.answer() == 0 ? null : root.getContext().getString(now.answer()));
         shown(browse, now.choose());
+        browse.setText(latest.viewOnly() ? R.string.browse_look : R.string.browse_open);
         shown(reconnect, now.reconnect());
 
         var gone = snapshot == null ? null : snapshot.skipped();
@@ -212,9 +215,9 @@ final class PlayingScreen {
     private void showTimes(long at) {
         var song = model.snapshot() == null ? null : model.snapshot().track();
         if (song == null) return;
-        String length = song.durationMs() == null
-                ? root.getContext().getString(R.string.position_unknown_length) : time(song.durationMs());
-        text(times, root.getContext().getString(R.string.position_spoken, time(at), length));
+        // Only the time without a length: words for it could need a second line, and move the buttons.
+        text(times, Shown.bar(model.snapshot()) != Shown.Bar.THERE ? time(at)
+                : root.getContext().getString(R.string.position_spoken, time(at), time(song.durationMs())));
     }
 
     static String time(long ms) {

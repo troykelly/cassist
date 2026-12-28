@@ -468,10 +468,9 @@ impl Rig {
     fn expire(&self) {
         let state = &self.service.state;
         let mut authority = state.authority().unwrap();
-        let expired = ClockSample {
-            unix_seconds: self.pair.expires_at_unix_seconds,
-            ..ClockSample::now().unwrap()
-        };
+        let expired = ClockSample::now()
+            .unwrap()
+            .after(crate::lan::CREDENTIAL_SECS);
         state.maintain_locked(&mut authority, false, Ok(expired));
     }
 }

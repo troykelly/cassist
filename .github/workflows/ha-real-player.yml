@@ -82,7 +82,8 @@ jobs:
         run: |
           timeout --kill-after=10s 9m cargo build --offline --locked --release --package cassist-engine --bin cassist-engine
           sum=$(sha256sum target/release/cassist-engine)
-          printf 'commit=%s\nsha256=%s\n' "$(git rev-parse HEAD)" "${sum%% *}" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse HEAD) # On its own line, or a failure here would not stop the step.
+          printf 'commit=%s\nsha256=%s\n' "$commit" "${sum%% *}" >> "$GITHUB_OUTPUT"
       # Not named cassist-*: in a called run, the release would take it for one of its files.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

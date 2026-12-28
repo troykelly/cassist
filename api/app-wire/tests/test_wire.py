@@ -276,3 +276,33 @@ class Wire(unittest.TestCase):
         n = Model()
         self.assertEqual(n.admit(req(1), 0), 'admitted')
         self.assertEqual(n.admit(req(1), 0), 'closed')
+
+
+class NoAccessNow(unittest.TestCase):
+    def test_the_shared_bytes(self):
+        """The one refusal with a fourth member. Its framing is closed like that of the others."""
+        head, body = json.loads((ROOT / 'no-access-now.example.json').read_text())['response'].split('\r\n\r\n')
+        status, *lines = head.split('\r\n')
+        headers = dict(line.split(': ', 1) for line in lines)
+        self.assertEqual(status, 'HTTP/1.1 503 Service Unavailable')
+        self.assertEqual(len(headers), len(lines))
+        self.assertEqual(headers, {'Connection': 'close', 'Cache-Control': 'no-store', 'Content-Type': 'application/problem+json',
+                                   'Content-Length': str(len(body.encode())), 'Retry-After': '60'})
+        problem = json.loads(body)
+        self.assertEqual(problem, {'type': '/problems/no_access_now', 'title': 'No access now', 'status': 503, 'noAccess': 'limit_unknown'})
+        check({'$ref': '#/components/schemas/Problem503'}, problem)
+
+    def test_what_a_later_engine_may_send(self):
+        """A word and a field that nobody knows yet. The schema says what this engine sends, so it does not have them."""
+        examples = json.loads((ROOT / 'no-access-now.example.json').read_text())
+        head, body = examples['later'].split('\r\n\r\n')
+        usual = examples['response'].split('\r\n\r\n')
+        self.assertEqual(head, usual[0].replace(f'Content-Length: {len(usual[1])}', f'Content-Length: {len(body.encode())}'))
+        problem, today = json.loads(body), json.loads(usual[1])
+        self.assertEqual({key: problem[key] for key in ('type', 'title', 'status')}, {key: today[key] for key in ('type', 'title', 'status')})
+        self.assertNotEqual(problem['noAccess'], today['noAccess'])
+        self.assertGreater(set(problem), set(today))
+        # Without the field that nobody knows it is a whole and good answer: the new word fits the schema of today.
+        check({'$ref': '#/components/schemas/Problem503'}, {key: problem[key] for key in today})
+        with self.assertRaises(ValidationError):
+            check({'$ref': '#/components/schemas/Problem503'}, problem)

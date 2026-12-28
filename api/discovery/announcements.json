@@ -1,0 +1,539 @@
+{
+ "about": "Announcements of Cassist by mDNS, for the tests of the app and of Home Assistant. 192.168.77.0/24 and fd00::/8 stand for the home network. 1.1.1.1 and 2606:4700:4700::1111 only stand for public addresses: a test never connects to them. Rules: briefs/discovery.md, sections 1, 2 and 5. The order of addresses means nothing.",
+ "examples": [
+  {
+   "what": "ordinary",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer"
+  },
+  {
+   "what": "named by its owner, not only ASCII",
+   "announcements": [
+    {
+     "name": "Küche: Büro.1",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer"
+  },
+  {
+   "what": "IPv4 and IPv6",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20",
+      "fd00::20",
+      "fe80::20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer"
+  },
+  {
+   "what": "unknown keys are ignored",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1",
+      "later": "x"
+     }
+    }
+   ],
+   "expected": "offer"
+  },
+  {
+   "what": "two with one name",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    },
+    {
+     "name": "Cassist (2)",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.21"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBI",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer both"
+  },
+  {
+   "what": "one Cassist, a new address",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    },
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.99"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer once; if paired: only after the pinned key matched"
+  },
+  {
+   "what": "other version of the text",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "2",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "no version of the text",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "no router",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "router that is too new",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "2"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "several versions of the router",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1,2"
+     }
+    }
+   ],
+   "expected": "offer"
+  },
+  {
+   "what": "no id",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "id of 42 characters",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "id with a character that is not allowed",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "id whose last character has unused bits set",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAF",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "only loopback",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "127.0.0.1"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "only a public address",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "1.1.1.1"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "only link-local addresses",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "169.254.1.2",
+      "fe80::20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "port 0",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 0,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  },
+  {
+   "what": "false one with the id of a paired Cassist",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.66"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "no token before the pinned key matched; change nothing"
+  },
+  {
+   "what": "goodbye",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     },
+     "goodbye": true
+    }
+   ],
+   "expected": "remove from the list; for a paired Cassist nothing changes"
+  },
+  {
+   "what": "only an IPv6 address of the home network",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "fd00::20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer"
+  },
+  {
+   "what": "all kinds of addresses of one card",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "fe80::20",
+      "2606:4700:4700::1111",
+      "fd00::20",
+      "192.168.77.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "offer, with 192.168.77.20"
+  },
+  {
+   "what": "only an address of a carrier or VPN network (100.64.0.0/10)",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "100.64.0.20"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore: Cassist announces only in home networks; typing it stays possible"
+  },
+  {
+   "what": "no usable address",
+   "announcements": [
+    {
+     "name": "Cassist",
+     "type": "_cassist._tcp.local.",
+     "host": "cassist-lab.local.",
+     "addresses": [
+      "0.0.0.0",
+      "224.0.0.251"
+     ],
+     "port": 8443,
+     "txt": {
+      "txtvers": "1",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+      "protovers": "1"
+     }
+    }
+   ],
+   "expected": "ignore"
+  }
+ ]
+}

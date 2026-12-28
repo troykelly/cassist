@@ -47,7 +47,9 @@ In both cases the workflow stops and names the reason. Prepare a new version the
 ## What decides, and who approves it
 
 [`start.py`](start.py) has **the one list** of files that decide about a release. The owner
-approves every change to them, and `.github/CODEOWNERS` must name exactly the same files.
+approves every change to them, and `.github/CODEOWNERS` must name exactly the same files, plus
+those of `STAGING` in `start.py`. Those decide about the portal's staging site and not about a
+release, so a change to them does not stop a release that is already prepared.
 
 - Each job takes `start.py` from the commit and starts it before anything else. It checks the
   list, the owners and the files **before** any other release code runs.
@@ -67,10 +69,22 @@ approves every change to them, and `.github/CODEOWNERS` must name exactly the sa
 the owner's approval, protects them. Before the owner approves the
 release pull request, GitHub must show it as `REVIEW_REQUIRED` and `BLOCKED`.
 
-**The build does not use this loader.** It starts its programs from the checkout with
-ordinary Python, which looks in the top folder first. A file there with the name of a standard
-module could change what is built, and so what the owner is asked to approve. It cannot publish or
-sign, because the build can only read.
+**The build does not use this loader.** It starts its programs from the checkout, but so that
+nothing can stand in for something else:
+
+- First of all, [`release/checkout.py`](../checkout.py), taken from the commit like `start.py`, compares
+  the checkout with the commit: the bytes, kind and mode of every file, and that nothing lies
+  beside them, ignored files included. It calculates the checksums without Git, because Git
+  can write other bytes than the commit has, by an attribute, a filter or its settings, and call
+  them unchanged. After the engine's build it compares once more.
+- Python runs isolated and without start-up files (`-I -S`), so it looks neither in the working
+  folder nor beside the program. Each program loads `release` by its exact file.
+- `RUSTUP_TOOLCHAIN` names the compiler, so that no `rust-toolchain` file chooses another one.
+  `release/rights/engine.py` refuses every configuration file of cargo, and its environment
+  variables but for the linker.
+- The first step of a release also refuses a commit with a name that a tool would load by itself: a
+  module of Python at the top, `.cargo` or `rust-toolchain` in any folder. `bin/check` asks the same
+  of every change.
 
 The build also runs the whole engine source of the approved commit, which is not on this list.
 

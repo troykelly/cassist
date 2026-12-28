@@ -487,6 +487,42 @@ fn the_service_resets_strangers_and_ends_open_connections() {
     });
 }
 
+/// The clock can jump, or read as never set, between the first certificate and the others.
+#[test]
+fn a_renewal_goes_by_the_time_that_was_watched_and_not_by_a_new_look() {
+    const DAY: u64 = 24 * 60 * 60;
+    let home = home();
+    let timing = Timing {
+        settled: LONG * 100,
+        ..QUICK
+    };
+    block_on(async {
+        let lan = home.lan(Source::Passed(home.held.try_clone().unwrap()), timing);
+        let (_tell, first) = watch::channel(cards(&[("192.168.1.20", false)]));
+        assert!(lan.cards.set(first).is_ok());
+        with_running(&lan, async {
+            until_running(&lan).await;
+            until("all addresses", || service(&lan).shown().len() >= 2).await;
+            let folder = match &*lan.lock() {
+                Phase::Running(running) => Arc::clone(&running.folder),
+                _ => panic!("not running"),
+            };
+            // The clock of this test says something else.
+            let watched = clock::system_clock().unwrap() + 700 * DAY;
+            let running = service(&lan);
+            lan.certify_all(&running, &folder, Some(watched))
+                .await
+                .unwrap();
+            for (address, leaf) in running.shown() {
+                let (_, leaf) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+                let from = u64::try_from(leaf.validity().not_before.timestamp()).unwrap();
+                assert!(from.abs_diff(watched) <= 8 * DAY, "{address}");
+            }
+        })
+        .await;
+    });
+}
+
 /// No change of the cards comes to help, and a day later the new ones would look saved.
 #[test]
 fn a_renewal_that_could_not_be_saved_is_saved_later() {
@@ -504,7 +540,8 @@ fn a_renewal_that_could_not_be_saved_is_saved_later() {
             fs::remove_file(&path).unwrap();
             fs::create_dir(home.path("identity/new.tmp")).unwrap();
             let running = service(&lan);
-            let renewed = lan.certify_all(&running, &folder, When::Renewal).await;
+            let now = clock::system_clock();
+            let renewed = lan.certify_all(&running, &folder, now).await;
             assert!(renewed.is_err());
             drop(running);
             assert!(!path.exists());
@@ -560,8 +597,9 @@ fn a_change_of_the_network_ends_the_long_pauses_after_a_failure() {
             until("the first save", || !*lan.unsaved.borrow()).await;
             fs::create_dir(home.path("identity/new.tmp")).unwrap();
             tell.send_replace(cards(&[("192.168.1.20", false), ("10.0.0.7", false)]));
-            // By now, a pause takes more than a second.
-            sleep(Duration::from_millis(1500)).await;
+            // They double from 20 ms on, so by now one takes 5 s. On a slow computer it can still
+            // be the one before: then this proves less, but does not fail.
+            sleep(Duration::from_secs(6)).await;
             assert!(*lan.unsaved.borrow());
             tell.send_replace(cards(&[("192.168.1.20", false), ("10.0.0.8", false)]));
             let new: IpAddr = [10, 0, 0, 8].into();
@@ -570,7 +608,8 @@ fn a_change_of_the_network_ends_the_long_pauses_after_a_failure() {
             })
             .await;
             fs::remove_dir(home.path("identity/new.tmp")).unwrap();
-            let soon = Duration::from_millis(1000);
+            // Shorter than that pause, and long enough for a busy disk.
+            let soon = Duration::from_secs(4);
             until_within(soon, "the save", || !*lan.unsaved.borrow()).await;
         })
         .await;

@@ -8,11 +8,11 @@ Run exactly one `LanAuthority` for the process's local engine identity and bind 
 
 The OS CSPRNG produces a 256-bit grant and a separate 256-bit per-receipt derivation key. On the first redemption, the engine reserves capacity and prepares all fallible inputs before consuming the grant and creating one controller. HMAC-SHA-256 binds a versioned domain to the fixed-length tuple (grant, retry nonce, controller ID). The authority retains digests, not plaintext grants, nonces or bearer tokens. The same grant and nonce recover the same credential within the half-open window `[0, 60 s)` measured from first commit, even if the original grant's five-minute lifetime has expired. Recovery can succeed at 59.999 seconds but not at 60 seconds. Revocation, controller expiry or any permission/ACL replacement invalidates recovery; restoring an old ACL never re-enables it. The administration grant ID can revoke a controller with a lost response even after the receipt has expired. Without the store, a process restart discards all state, including bearer credentials, and fails closed without allowing a second redemption of an old grant.
 
-The engine supplies system and monotonic clocks, not client timestamps. The Unix expiry uses whole seconds and is 90 days after the wall clock at first commit; a monotonic deadline independently bounds use. [Uses](#a-use-moves-the-end) move both. A rollback below the Unix high-water mark cannot restore old credentials. In a memory-only authority it also blocks new ones until the clock catches up. An authority with a store instead shortens new ones by the gap, and refuses them only if it is over 83 days: see [Time while the clock is wrong](#time-while-the-clock-is-wrong). Sample clocks after acquiring the lock. Invalid clock samples fail closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
+The engine supplies its clocks, not client timestamps. A credential ends once 90 days have passed since its last [use](#a-use-moves-the-end), by a count that no wall clock can speed up or turn back: see [The time that counts](#the-time-that-counts). The Unix expiry in the receipt is only an estimate, the wall clock at first commit plus 90 days, at least 1. No client may decide by it. A monotonic deadline bounds use as well. Sample clocks after acquiring the lock. A monotonic sample that goes back fails closed as `Unavailable` (HTTP `503` with `Retry-After` for a network operation), not `401`. Drive `maintain` periodically off the render path so an idle authority also retires expired recovery keys; each key lives in a separate zeroizing allocation so vector compaction does not copy it. Serialization and logging must still treat request and response buffers as secrets; best-effort zeroing is not a guarantee against crash dumps or compiler/library intermediates.
 
 ## Scope and integration
 
-The local listener's one-second watchdog still samples both clocks under the authority lock. When clock and TLS identity are valid and neither a record nor a WebSocket invalidation is due, it does not walk the record, output, or socket tables. Expiry hints can be stale only in the early direction; a due pass refreshes them. Controller expiry observed by a request remains pending for socket invalidation until the registry is swept. The separate one-shot pending-output deadline, immediate trusted revocation, and ownership of already committed playback are unchanged. Registration reclaims dead or drained output slots before allocating one, so idle reclamation is not needed for capacity. This reduces scanning, not timer wakeups; no timing or hardware gain is implied.
+The local listener's one-second watchdog still samples both clocks under the authority lock. When neither a record nor a WebSocket invalidation is due, it does not walk the record, output, or socket tables. Expiry hints can be stale only in the early direction; a due pass refreshes them. Controller expiry observed by a request remains pending for socket invalidation until the registry is swept. The separate one-shot pending-output deadline, immediate trusted revocation, and ownership of already committed playback are unchanged. Registration reclaims dead or drained output slots before allocating one, so idle reclamation is not needed for capacity. This reduces scanning, not timer wakeups; no timing or hardware gain is implied.
 
 The handler must derive target, source and graph references from authoritative engine state, not from the caller's asserted ACL. Require complete visibility before disclosing a resource; an invisible resource returns `404` whereas a visible resource without write permission returns `403`. Translate absent, malformed (for Bearer), unknown, expired and revoked credentials to `401` without echoing credentials. Sessions are readable by the owner or an explicit read-only share; a writer must currently be the owner and have `control`. Graph writes require explicit edit grants over the target and effective graph dependencies, and must separately prove the edit cannot affect someone else's live output. Unknown effect is not an empty scope and must fail closed. The same control-plane lock covers ACL/revocation, complete resource read or commit, and replay receipt disclosure. `Authorized` is a result, not a reusable capability. In particular, a write replay must supply both the submitted and the original operation's resource references and recheck them before exposing success or a diagnostic.
 
@@ -24,47 +24,49 @@ On Linux, `PairingStore::open` starts an authority whose player controllers surv
 
 Only grants with exactly the `local_player` right are stored. That right allows `ReadLocalPlayer` and, with `control`, `ControlLocalPlayer`, and nothing else, not even `ReadEngine`. No other right allows those two. A stored record names no right, so each restored controller gets exactly this one, to read or to control. A stored controller's rights cannot be replaced: revoke it and pair again.
 
-A start drops expired records, keeps the original expiry of the others, and saves once before it succeeds. Grants and receipts are never stored. The higher of the current and the stored time counts, so a clock set back cannot revive a controller whose expiry was already stored. Two implausible times stop the start and change nothing:
+A start drops records that have ended, keeps the last use of the others, and saves once before it succeeds. Grants and receipts are never stored. No clock stops a start.
 
-| Category | Meaning | Way out |
-| --- | --- | --- |
-| `pairing_clock_ahead` | The clock is over ten years after the stored time, or beyond what the API can express | Correct the clock. If it is right, start with a new, empty directory. For the player, the owner [renames `pairings`](../docs/local-player.md#pairing-devices). |
-| `pairing_stored_clock_ahead` | The stored time is over a year after the clock | Correct the clock. If it is right, start with a new, empty directory. For the player, the owner [renames `pairings`](../docs/local-player.md#pairing-devices). |
+To reset, drop the running store and its authority, then call `PairingStore::reset`. If that fails, call it again, never `open`: the old content may still be there.
 
-To reset, drop the running store and its authority, correct the clock, then call `PairingStore::reset`. If that fails, call it again, never `open`: the old content may still be there.
+The file has the format 4 (`lan/persist.rs`). It holds the passed time, the clock that belongs to it, the next number and whether anybody was ever paired; for each controller its last use in passed time, and two dates only to show. A file of an earlier format is refused as `pairing_store_old_version` and stays as it is, a later one as `pairing_store_unsupported_version`. None of the earlier ones was ever published.
+
+A record also has `outputs`. This version knows only `all`. It keeps a list as it is, gives such a controller no access, and answers `503` with `/problems/no_access_now` and `limit_unknown`, never `401`: the credential is good, and a later version can read the list.
 
 ### A use moves the end
 
-A controller ends 90 days after its last use. A use is a bearer that `authenticate` has accepted, or an open connection: the service counts those once an hour, for a client that watches and says nothing. A refused bearer, a replayed receipt and the owner's list are no use.
+A controller ends once 90 days of counted time have passed since its last use. A use is a bearer that `authenticate` has accepted, or an open connection: the service counts those once an hour, for a client that watches and says nothing. A refused bearer, a replayed receipt and the owner's list are no use.
 
-A use moves the wall expiry and the monotonic deadline to 90 days from the authority's own time, in memory. The save that runs once a day anyway takes all of them along, so devices that are used at least every few days cause no more writes than none. Only if the stored end of a controller is seven days behind, a use makes a save due by itself, so a device that is used once a week or less often costs up to one save for each use. That is for a player that loses its power every evening, which never gets to the daily one. There is no write for each request and no new field in the file. A controller stored by an earlier version, with 30 days, is extended in the same way.
+A use notes the present count, in memory. The save that runs once a day anyway takes all of them along, so devices that are used at least every few days cause no more writes than none. Only if the stored use of a controller is seven days behind, a use makes a save due by itself. That is for a player that loses its power every evening, which never gets to the daily one. There is no write for each request.
 
 - A use is counted in the same step that found the bearer valid, under the same lock as a revocation. So a use never brings back a removed or expired controller.
 - A use that was not saved before a power cut is forgotten: up to about a week of them. The controller then ends earlier, never later.
-- `last_used` is the expiry less 90 days, and at least the time of pairing. While the player runs it is right to about an hour; after a power cut it can be about a week too early. It is no evidence of who used the bearer.
+- The date of the last use is only to show. It is there only if the clock was believed at that moment, and is no evidence of who used the bearer.
 - A stolen bearer stays valid for as long as somebody uses it. Only removal ends it.
 - An app socket keeps the deadline that it had when it opened, so it closes after at most 90 days. The client connects again.
 
-### Time while the clock is wrong
+### The time that counts
 
-With a store, time never goes back, and is the largest value, over all accepted wall readings, of the reading plus the running time since that reading. A start counts from the higher of the stored time and the clock. So a pairing's remaining life shrinks while the player runs, even if the clock is behind. Memory-only authorities do not do this.
+`lan/life.rs` counts how much time has passed. The count only grows:
 
-A new pairing expires 90 days after the wall clock at that moment, in the store and on the wire, so a client whose clock is right accepts it. The authority's own time ends it at that expiry too. If the clock is behind that time, the pairing lives shorter by the gap. New pairings are refused as `pairing_clock_behind` only if less than 7 days would remain, which is a gap of over 83 days. `PairingStore::clock_behind` says so beforehand. Correct the clock. If it is right, start with a new, empty directory, as above.
+- by the time awake (`CLOCK_MONOTONIC`);
+- by each sleep of the computer, at most 7 days of it (`CLOCK_BOOTTIME` less `CLOCK_MONOTONIC`). A running service means to look every second, so normally each sleep has its own 7 days. All sleeps without a look between them share one: after a very short wake, while the look is held up, or while the service is stopped in a living process. Then less time counts, never more;
+- by the time that the player was off, at most 7 days of it, once in each process: at the first clock that is believed, compared with the clock that was saved.
 
-The time is saved with every save, at least daily, and hourly while the clock is over an hour behind and a controller is stored. Call `maintain` about once a minute, and `stop` last in a clean shutdown.
+`clock.rs` believes a clock once it has gone on for ten minutes without a jump of more than an hour. A clock from before the date of the build, from before 1970 or from after 2100 was never set. Every new pairing works all the same, and lives as long as any other.
+
+The count, the clock and all uses go to the disk in one save: with every save, at least daily, hourly while no clock is believed, and at once when the first one is. After a sleep, the count grows first, whoever has ended goes, and only then an open connection counts as a use. A service that starts again in the same process goes on with the same count.
 
 What remains:
 
-- A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 83 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but those pairings expire once the clock is corrected.
-- A pairing made **or used** while the clock was ahead, before its correction, has an expiry that is too late by that error. Without another use it still runs for at most 90 days, but time spent off can stretch it to 90 days plus the error. For example, one use with a clock 80 days ahead can keep it for 170 days if the player is off meanwhile. Removing it ends it at once.
-- Time spent off or suspended does not count while the clock is wrong.
-- A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more. Running time that is cut off before a save never counts, and this can repeat without limit. So a token can stay valid for as long as someone keeps the clock wrong and cuts the power early. Revoking it is the remedy.
-- If a controller expires while the player is off, or after the last save before a power cut, and the clock is then set back, it returns to whoever holds its token. It has at most the life left at the last saved time. Nothing on disk shows that more time passed.
-- A clock that jumps far ahead while the player runs expires pairings. If that time is saved, correcting the clock does not undo it.
+- A year off counts as 7 days. So a lost device can still get in after a long time off. Removing it is the remedy.
+- About 13 starts with a time off of 7 days or more each, by the clock, end a controller that is not used meanwhile. So does a clock that is wrong in another way at each start. The same holds for sleeps: where the processor's clock stops, Linux takes the length of a sleep from the hardware clock. If that is far wrong each time, 13 sleeps between two uses end a pairing, even of a device that is used every day.
+- A power cut loses what has passed since the last save. The next start counts it if the clock is right.
+- An older copy of the store brings back whoever was removed since. Nothing on the disk shows that. If the clock says that the player was off for more than 7 days, `was_off_since` tells the owner for 30 days of counted time.
+- Whether the pause of a virtual machine counts was not tried.
 
 ### The list of paired controllers
 
-`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, whether it is a browser and at which address, what it says it is, who made its code, and whether it was ever used, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
+`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, date of pairing and of the last use, how much time without a use is left, why it has no access if that is so, whether it is a browser and at which address, what it says it is, who made its code, and whether it was ever used, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
 
 The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Numbers start again from an earlier point, so that an old number can then mean another device, after a reset, if `controllers.json` was deleted, in a new or empty directory, and if an older copy of the store was restored.
 
@@ -89,7 +91,9 @@ A browser that is paired already and enters a new code gets a new pairing, and i
 - It becomes true together with the first pairing that is saved and complete. If that save fails, it stays false, although the number is used up: the browser gets `503 not_saved`, the same code can be tried again, and later a new first code can be made, without a restart.
 - While any device is being saved, no first code is made (`pairing_now`, exit status 1). A first code that waits ends in the same step in which any device is paired, so there is never a second first one.
 - Removing every pairing does not make it false again, and neither does the end of the last one. Otherwise a guest could be the first one.
-- A backup that was made after the first pairing brings it back as true, with its pairings. A restore without the pairings begins a new, empty store, and so does a reset: then the first set-up is open again. Both need somebody at this computer.
+- A reset begins a new, empty store: then the first set-up is open again. That needs somebody at this computer.
+
+There is no backup yet: `player backup` and `player restore` only say so. A file with the count of its day would bring back every device, removed ones too. Before they come back, a restore has to count the whole time since the backup, without the cut, and to say which devices return.
 
 The page for administrators in Home Assistant uses `access` and `issue_access_code`. It never ends a code that was made at this computer or by that page, only one that a device made.
 
@@ -116,9 +120,9 @@ Lock order: the store lock, then the authority lock. Each snapshot is taken with
 - Revoke only through `PairingStore`. The authority's own methods do not report whether a revocation was saved.
 - Keep capacity for revocations apart from redemptions. Otherwise redemptions that wait for a slow disk can keep a revocation from starting.
 - The callback of a revocation runs with the authority locked. Close the sockets of revoked controllers there. Do not lock the authority, call the store, wait or panic.
-- Answer `NotSaved`, `ClockBehind` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
+- Answer `NotSaved` and `Unavailable` with `503`, never `401`. Otherwise a client gives up a valid grant or credential.
 - Answer `Capacity` and `NoPlace` like a rate limit, with `429` and `Retry-After`. `NoPlace` means that all 32 stored places are taken: only an expiry or a revocation helps.
-- `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it. `clock_behind` never waits for the disk.
+- `stop` can wait forever, for a disk that hangs or for redemptions that wait before it. Stop new work first, and limit how long the shutdown waits for it.
 - After a revocation was saved, open the directory path again and check it with `is_directory` before reporting it as saved.
 
 ### Failures and crashes
@@ -141,10 +145,10 @@ These limits also apply:
 - The file's checksum detects damage, not tampering. Whoever can write the file can also write a matching checksum.
 - A start with another origin saves it with its first save, in the same way, so a crash leaves the old or the new one. `PairingStore::moved_with` tells that start which clients may look for another origin. It is a hint: no later start repeats it, even if this one fails after its first save.
 - The store cannot tell that it was copied to another computer together with the key. Two players then have the same identity, and a revocation reaches only one of them. This is a mistake of the owner, which the store does not detect.
-- The store cannot tell that an older copy was restored. Restoring one can bring back a revoked controller until its stored expiry, and for as long as it is used.
+- The store cannot tell that an older copy was restored. Restoring one can bring back a revoked controller, for as long as it is used and for about 90 days without.
 - Stop the player before restoring a copy. A running player does not read the file again, and its next save overwrites it.
 - Do not replace the directory while the player runs. Saves then go to the old directory, not to the one that the path names now. The store can check whether a newly opened directory is still the one it holds, but the caller must ask.
-- A damaged file, or one for another identity or version, is an error and is left unchanged. A separate, explicit reset discards all records and the stored wall-clock high-water mark. It is never automatic, and refuses a file that is not a private file of the player's own user.
+- A damaged file, or one for another identity or version, is an error and is left unchanged. A separate, explicit reset discards all records and the count of passed time. It is never automatic, and refuses a file that is not a private file of the player's own user.
 
 ## Bounds and dependencies
 

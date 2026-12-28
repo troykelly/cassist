@@ -38,6 +38,8 @@ STATUSES = [
     "not_confirmed",
     "update_needed",
     "no_answer",
+    "limit_unknown",
+    "no_access_now",
     "failed_missing",
     "failed_no_permission",
     "failed_not_playable",
@@ -58,6 +60,8 @@ _ENDED = {
 
 def status(runtime: PlayerRuntime) -> str:
     """Return the most important thing to know, and only that."""
+    if runtime.no_access is not None:
+        return "limit_unknown" if runtime.no_access == "limit_unknown" else "no_access_now"
     if ended := _ENDED.get(runtime.access):
         return ended
     snapshot = runtime.snapshot

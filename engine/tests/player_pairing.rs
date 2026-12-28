@@ -20,29 +20,10 @@ const ADDRESS: &str = "https://192.168.1.20:8443";
 const PAST: u64 = 1_600_000_000;
 /// 2 October 2096 in UTC, long after every run of this test.
 const FUTURE: u64 = 4_000_000_000;
+const DAYS: u64 = 87;
 const NO_PLAYER: &str = "\
 No player is running for this user.
 Start the player, or run this as the user who started it.
-";
-
-const CORRECT_CLOCK: &str = "Correct the date and time, then run the pair command.\n";
-const CLOCK_WAS_AHEAD: &str = "\
-If they are already right, the clock was ahead before. Then:
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   The command \"player stop\" only ends the music and is not enough.
-2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
-   cassist-player in the folder that XDG_STATE_HOME names.
-   Otherwise it is what the option --state names.
-   In it, rename the folder \"pairings\" to an unused name, such as
-   \"pairings-old\".
-3. Close the folder again, with: chmod 400 FOLDER
-   Then start the player.
-   With the installer's service: systemctl --user start cassist-player
-   Otherwise: start it with --state and --lan-address as before.
-   Then pair every device again.
 ";
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -152,18 +133,18 @@ fn code() -> String {
     "Synthetic-code_".repeat(15)
 }
 
-fn pair(new_key: bool, clock_warning: bool) -> Value {
+fn pair(new_key: bool) -> Value {
     json!({"lan": {"pair": {
         "address": ADDRESS, "code": code(), "expiresInSeconds": 300,
-        "newKey": new_key, "clockWarning": clock_warning,
+        "newKey": new_key,
     }}})
 }
 
-fn entry(number: u32, right: &str, paired_at: u64, expires_at: u64, latest: bool) -> Value {
+fn entry(number: u32, right: &str, paired_at: u64, days: u64, latest: bool) -> Value {
     json!({
         "number": number, "right": right, "name": "", "claims": null,
         "used": true, "pairedAt": paired_at,
-        "expiresAt": expires_at, "latestCode": latest,
+        "lastUsed": paired_at, "endsAfterDays": days, "latestCode": latest,
     })
 }
 
@@ -181,7 +162,7 @@ fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
 
 /// `unpair` first asks for the list, to say which pairing it was.
 fn unpair(id: &str, answer: &Value) -> (Option<i32>, String, String) {
-    let list = paired(&[entry(3, "control", FUTURE, FUTURE, false)], &[]);
+    let list = paired(&[entry(3, "control", FUTURE, DAYS, false)], &[]);
     run_raw(&["unpair", id], vec![line(&list), line(answer)])
 }
 
@@ -194,7 +175,7 @@ A device that you pair sees the names of your music folders and files, and the
 title, artist and album in each file that plays. If you connected a
 music server, it also sees the titles there.
 {control}
-A pairing ends 90 days after its last use.
+A pairing ends after about 90 days without use.
 
 Enter this address on the device:
 
@@ -209,7 +190,7 @@ The code works once, within 5 minutes. Do not share it with anyone else.
             code()
         )
     };
-    let answer = pair(false, false);
+    let answer = pair(false);
     assert_eq!(
         accepted(&["pair"], &answer),
         expected("It can also control the player.")
@@ -229,7 +210,7 @@ remove them."
 
 #[test]
 fn pair_mentions_a_missing_record_before_the_code() {
-    let stdout = accepted(&["pair"], &pair(true, false));
+    let stdout = accepted(&["pair"], &pair(true));
     let key = stdout.find(
         "\
 The player has no record of an earlier pairing. That is normal the first time.
@@ -309,12 +290,12 @@ cassist-engine player pair --browser --setup
         json!({"error": "lan_failed", "reason": "pairing_store_damaged"}),
         json!({"error": "lan_failed", "reason": "pairing_store_unsupported_version"}),
         json!({"error": "lan_starting"}),
-        json!({"error": "clock_not_set"}),
+        json!({"error": "no_private_address"}),
         pair_browser("AB2CD3EF"),
         pair_browser("AB2C-D3E"),
         pair_browser("ab2c-d3ef"),
         pair_browser(""),
-        pair(false, false),
+        pair(false),
     ] {
         let (status, stdout, _) = run(&FIRST, &answer);
         assert_eq!((status, stdout.as_str()), (Some(1), ""), "{answer}");
@@ -331,7 +312,7 @@ fn a_browser_code_comes_with_its_address_and_right() {
 A browser that you pair sees the names of your music folders and files, and what
 plays.
 It can also control the player.
-A pairing ends 90 days after its last use.
+A pairing ends after about 90 days without use.
 
 Open this address in the browser:
 
@@ -358,21 +339,6 @@ fn a_full_list_says_who_can_use_a_browser_code() {
     let (status, stdout, stderr) = run(&["pair", "--browser"], &full);
     assert!(status == Some(0) && stdout.contains("AB2C-D3EF"));
     assert!(stderr.starts_with("There is no free place for another device: 32 are paired."));
-}
-
-#[test]
-fn a_wrong_clock_gives_no_code() {
-    for answer in [json!({"error": "clock_behind"}), pair(false, true)] {
-        let (status, stdout, stderr) = run(&["pair"], &answer);
-        assert_eq!((status, stdout.as_str()), (Some(1), ""));
-        let (clock, rest) = stderr.split_once('\n').unwrap();
-        assert!(clock.starts_with("This computer's clock seems to be wrong. It says 20"));
-        assert!(clock.ends_with(" UTC."));
-        assert_eq!(
-            rest,
-            format!("{CORRECT_CLOCK}{CLOCK_WAS_AHEAD}No code was made.\n")
-        );
-    }
 }
 
 #[test]
@@ -422,19 +388,19 @@ fn requests_say_what_was_asked() {
 #[test]
 fn paired_shows_age_and_time_left() {
     let entries = [
-        entry(12, "control", PAST, FUTURE, true),
-        // A wrong clock can cause both of these.
-        entry(3, "view", FUTURE, PAST, false),
+        entry(12, "control", PAST, DAYS, true),
+        // Paired with a wrong clock, and it ends within a day.
+        entry(3, "view", FUTURE, 0, false),
     ];
     let stdout = accepted(&["paired"], &paired(&entries, &[]));
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines[0], "Pairings, newest first:");
     assert!(lines[3].starts_with("12  control    "), "{stdout}");
     assert!(lines[3].contains(" days ago (2020-09-13 UTC)"));
-    assert!(lines[3].contains("  in ") && lines[3].ends_with(" days"));
+    assert!(lines[3].ends_with("  in 87 days"));
     assert_eq!(
         lines[4],
-        "3   view only  in the future (2096-10-02 UTC)   in the future    ended"
+        "3   view only  in the future (2096-10-02 UTC)   in the future    in under a day"
     );
 }
 
@@ -446,7 +412,7 @@ fn paired_shows_none_and_thirty_two() {
     );
     let highest = u32::MAX;
     let all: Vec<_> = (0..32)
-        .map(|index| entry(highest - index, "control", PAST, FUTURE, false))
+        .map(|index| entry(highest - index, "control", PAST, DAYS, false))
         .collect();
     let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
     let rows = |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC) ");
@@ -465,9 +431,9 @@ fn paired_explains_each_problem() {
         (
             "unsaved_removal",
             "\
-A removal is not saved. If the player restarts, the removed device may be paired
-again. Run this again in a minute. If this note stays, run the unpair command
-again with the ID that you removed.",
+A removed device has no access now, but that is not saved yet. After a restart it
+could come back. The player tries again about every minute. If this note stays,
+check the disk, and run the unpair command again with the ID that you removed.",
         ),
         (
             "storage_full",
@@ -505,9 +471,7 @@ To try again with a new code, run: cassist-engine player pair",
 The address of this player was changed. The pairings are still valid. If a device
 still uses the old address, enter the new one there, or pair it again.
 To see the address, run: cassist-engine player status
-Home Assistant asks for a new code too: select Reconfigure there.
-If you restored a backup, check this list: devices that you removed since then
-may be paired again.",
+Home Assistant asks for a new code too: select Reconfigure there.",
         ),
         (
             "new_problem",
@@ -522,23 +486,19 @@ may be paired again.",
         let (_, problem) = stdout.split_once("\n\n").unwrap();
         assert_eq!(problem, format!("{expected}\n"), "{name}");
     }
-    let stdout = accepted(&["paired"], &paired(&[], &["clock_behind"]));
-    assert!(stdout.contains("\nThis computer's clock seems to be wrong. It says "));
-    let refused = "Until then, the player refuses to pair a device.\n";
-    assert!(stdout.ends_with(&format!("{CORRECT_CLOCK}{refused}{CLOCK_WAS_AHEAD}")));
     // Repeating the removal does not help before the restart.
     let both = ["unsaved_removal", "restart_needed"];
     let stdout = accepted(&["paired"], &paired(&[], &both));
-    assert!(!stdout.contains("A removal is not saved."));
+    assert!(!stdout.contains("that is not saved yet"));
 }
 
 #[test]
 fn unpair_succeeds_only_if_saved() {
-    const WHICH: &str = "Pairing 3 (control, paired in the future, 2096-10-02 UTC) is removed.\n";
+    const WHICH: &str = "Pairing 3 (control, paired in the future, 2096-10-02 UTC)";
     let saved = |text: String| (Some(0), text, String::new());
     assert_eq!(
         unpair("3", &removal(Some(3), true, "saved")),
-        saved(format!("{WHICH}This is saved.\n"))
+        saved(format!("{WHICH} is removed.\nThis is saved.\n"))
     );
     // The grant ID of a code that nobody used.
     assert_eq!(
@@ -558,8 +518,8 @@ fn unpair_succeeds_only_if_saved() {
         (
             "not_saved",
             "\
-But this is not saved. If the player restarts, the device may be paired again.
-Run this again:
+But that is not saved yet. After a restart it could come back. The player tries
+again about every minute. To try at once, run this again:
 cassist-engine player unpair 3
 If that does not help, this shows more: cassist-engine player paired
 ",
@@ -567,16 +527,17 @@ If that does not help, this shows more: cassist-engine player paired
         (
             "still_saving",
             "\
-But the player is still saving this. If it restarts too early, the device may be
-paired again. To check that it is saved, run this again:
+But that is not saved yet. The player is still saving it. After a restart it could
+come back. To check that it is saved, run this again:
 cassist-engine player unpair 3
 ",
         ),
         (
             "directory_replaced",
             "\
-But a restart of the player may bring the device back: the player's state folder
-was replaced, or could not be checked. Check that folder. Then run this again:
+But that is not saved for sure. After a restart it could come back: the player's
+state folder was replaced, or could not be checked. Check that folder. Then run
+this again:
 cassist-engine player unpair 3
 ",
         ),
@@ -591,7 +552,7 @@ To see the pairings, run: cassist-engine player paired
     ] {
         assert_eq!(
             unpair("3", &removal(Some(3), true, state)),
-            failed(&format!("{WHICH}{problem}"))
+            failed(&format!("{WHICH} has no access now.\n{problem}"))
         );
     }
 }
@@ -648,16 +609,6 @@ Wait a few seconds. Then run this again.
 ",
         ),
         (
-            json!({"error": "certificate_renewing"}),
-            "\
-The clock of this computer was changed. The player is making a new certificate for
-devices, which takes about 10 minutes.
-Check that the date and time are right, and leave the player running. Then run this
-again. The pairings stay as they are.
-No code was made.
-",
-        ),
-        (
             json!({"error": "lan_failed", "reason": "lan_port_in_use"}),
             "\
 Network control of this player is not running.
@@ -689,7 +640,7 @@ Usually, only a part of that folder was restored or replaced.
    With the installer's service, FOLDER is ~/.local/state/cassist-player, or
    cassist-player in the folder that XDG_STATE_HOME names.
    Otherwise it is what the option --state names.
-   To keep the pairings, restore that whole folder from one backup. Its folders
+   To keep the pairings, put back a copy of that whole folder. Its folders
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
@@ -697,43 +648,8 @@ Usually, only a part of that folder was restored or replaced.
    Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
-   After a restore, check the list of pairings: devices that you removed since
-   that backup may be paired again.
-",
-        ),
-        (
-            json!({"error": "lan_failed", "reason": "pairing_clock_ahead"}),
-            "\
-Network control of this player is not running.
-This computer's clock is far ahead of the time in the saved pairings.
-Correct the date and time.
-The player tries again by itself. To check, run: cassist-engine player status
-",
-        ),
-        (
-            json!({"error": "lan_failed", "reason": "pairing_stored_clock_ahead"}),
-            "\
-Network control of this player is not running.
-The time in the saved pairings is far ahead of this computer's clock.
-This is normal until this computer has set its clock after a start. The player
-tries again by itself. To check, run: cassist-engine player status
-If the date or time is wrong, correct it. Only if both are right and this
-message stays, the clock was far ahead before, and every device must be paired
-again:
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   The command \"player stop\" only ends the music and is not enough.
-2. Open the player's state folder, with: chmod 700 FOLDER
-   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
-   cassist-player in the folder that XDG_STATE_HOME names.
-   Otherwise it is what the option --state names.
-   In it, rename the folder \"pairings\" to an unused name, such as
-   \"pairings-old\". Change nothing else there.
-3. Close the folder again, with: chmod 400 FOLDER
-   Then start the player.
-   With the installer's service: systemctl --user start cassist-player
-   Otherwise: start it with --state and --lan-address as before.
+   If you put back a copy, check the list of pairings: devices that you removed
+   since that copy may be paired again.
 ",
         ),
         (
@@ -763,13 +679,6 @@ Remove one first. To see them, run: cassist-engine player paired
             "\
 Too many codes were made in the last few minutes, and not used.
 Wait 5 minutes. Then run this again.
-",
-        ),
-        (
-            json!({"error": "clock_not_set"}),
-            "\
-This computer's clock is not set, so no device can be paired.
-Correct the date and time. Then run this again.
 ",
         ),
         (
@@ -812,12 +721,12 @@ The player gave no answer that this command can use.
 It may have stopped, or it may be another version than this command.
 To check the player, run: cassist-engine player status
 ";
-    let whole = line(&pair(false, false));
-    let mut other_address = pair(false, false);
+    let whole = line(&pair(false));
+    let mut other_address = pair(false);
     other_address["lan"]["pair"]["address"] = json!("https://192.168.1.20:8443\u{1b}[2J");
-    let mut new_field = pair(false, false);
+    let mut new_field = pair(false);
     new_field["lan"]["pair"]["more"] = json!(1);
-    let mut bad_code = pair(false, false);
+    let mut bad_code = pair(false);
     bad_code["lan"]["pair"]["code"] = json!(format!("{}\n", code()));
     for answer in [
         String::new(),
@@ -926,7 +835,7 @@ fn an_output_that_nobody_reads_is_an_error_without_a_panic() {
         drop(reader);
         writer
     };
-    let player = home.player(vec![line(&pair(false, false)); 2]);
+    let player = home.player(vec![line(&pair(false)); 2]);
     let output = home.command(&["pair"]).stdout(closed()).output().unwrap();
     let expected = failed("The answer could not be shown. Run this again.\n");
     assert_eq!(shown(output), expected);
@@ -938,7 +847,7 @@ fn an_output_that_nobody_reads_is_an_error_without_a_panic() {
 
     // A full disk behind standard output.
     let home = Home::new();
-    let player = home.player(vec![line(&pair(false, false))]);
+    let player = home.player(vec![line(&pair(false))]);
     let full = fs::OpenOptions::new()
         .write(true)
         .open("/dev/full")

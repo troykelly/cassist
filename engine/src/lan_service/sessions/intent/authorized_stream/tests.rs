@@ -457,10 +457,7 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
         instance: [1; 16],
         socket: [2; 16],
     };
-    let now = ClockSample {
-        monotonic: Instant::now(),
-        unix_seconds: 1_800_000_000,
-    };
+    let now = ClockSample::at(Instant::now(), 1_800_000_000);
     let deadline = now.monotonic + Duration::from_millis(20);
     let mut authority = LanAuthority::start(now).unwrap();
     let graphs: &[&str] = if matches!(fault, Forecast::GraphDenied) {
@@ -1203,7 +1200,6 @@ enum SeekCase {
     Contended,
     AuthorityBusy,
     AuthorityClockUnavailable,
-    AuthorityIdentityExpired,
 }
 
 #[cfg(target_os = "linux")]
@@ -1364,11 +1360,6 @@ impl<F: Fn(), P: Fn()> worker::Schedule for ObserveSeek<'_, F, P> {
     fn seek_authority_sample(&self) -> Result<ClockSample, crate::lan::PairingError> {
         match self.case {
             SeekCase::AuthorityClockUnavailable => Err(crate::lan::PairingError::Unavailable),
-            SeekCase::AuthorityIdentityExpired => {
-                let mut sample = ClockSample::now()?;
-                sample.unix_seconds = u64::MAX;
-                Ok(sample)
-            }
             _ => ClockSample::now(),
         }
     }
@@ -1403,7 +1394,6 @@ fn sealed_owner_seek_fences_staged_publication_and_fallback() {
         SeekCase::Contended,
         SeekCase::AuthorityBusy,
         SeekCase::AuthorityClockUnavailable,
-        SeekCase::AuthorityIdentityExpired,
     ] {
         composed_service_worker(Composed::Seek(case));
     }
@@ -1457,10 +1447,7 @@ fn composed_service_worker(case: Composed) {
     #[cfg(not(target_os = "linux"))]
     let seek_clock_lost = false;
     #[cfg(target_os = "linux")]
-    let seek_service_retired = matches!(
-        case,
-        Composed::Seek(SeekCase::AuthorityClockUnavailable | SeekCase::AuthorityIdentityExpired)
-    );
+    let seek_service_retired = matches!(case, Composed::Seek(SeekCase::AuthorityClockUnavailable));
     #[cfg(not(target_os = "linux"))]
     let seek_service_retired = false;
     // The accepted seek at frame 97 stages [97,145) and [145,193), then

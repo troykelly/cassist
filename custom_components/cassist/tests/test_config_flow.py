@@ -43,6 +43,7 @@ from custom_components.cassist.const import (
 )
 from custom_components.cassist.storage import PairingFile, StorageFailed
 from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.loopback_fixture import NO_ACCESS_LATER, no_access
 
 FORM, ABORT, CREATED = FlowResultType.FORM, FlowResultType.ABORT, FlowResultType.CREATE_ENTRY
 WRITE = "homeassistant.helpers.storage.write_utf8_file_atomic"
@@ -211,7 +212,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         suggested = {
             str(key): (key.description or {}).get("suggested_value") for key in result["data_schema"].schema
         }
-        if step != "connect":
+        if step not in ("connect", "no_access"):
             self.assertEqual(suggested, {"address": address or self.engine.origin, "code": None})
 
     def assert_abort(self, result, reason):
@@ -379,6 +380,26 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.setups[-1][1].watched)
                 await self.hass.config_entries.async_remove(result["result"].entry_id)
         self.issues.leftover.assert_not_called()
+
+    async def test_paired_but_no_access_now(self):
+        """It answers, so nobody is sent to look whether a computer is on."""
+        self.engine.upgrade = no_access()
+        flow = await self.start()
+        self.assert_form(await self.submit(flow), "no_access", {})
+        sent = self.engine.pairings
+        for upgrade, step, errors in (
+            (NO_ACCESS_LATER, "no_access", {"base": "still_no_access"}), ("503", "connect", {}),
+            ("503", "connect", {"base": "still_closed"}), (no_access(), "no_access", {}),
+        ):
+            self.engine.upgrade = upgrade
+            self.assert_form(await self.flows.async_configure(flow["flow_id"], {}), step, errors)
+        self.assertIn(f"within {config_flow._ABANDONED_SECONDS // 60} minutes", TEXTS["step"]["no_access"]["description"])
+        async_fire_time(self.hass, config_flow._ABANDONED_SECONDS - 60)
+        self.engine.upgrade = "accept"
+        result = await self.flows.async_configure(flow["flow_id"], {})
+        await self.hass.async_block_till_done()
+        self.assertIs(result["type"], CREATED)
+        self.assertEqual(self.engine.pairings, sent)
 
     async def test_failures_after_pairing(self):
         for change, reason in (
@@ -798,6 +819,16 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             self.assert_abort(await self.pair(entry), "reconfigure_successful")
         self.assertEqual(await PairingFile(self.hass).leftovers({entry.data[CONF_PAIRING]}), [])
+
+    async def test_pairing_again_whatever_the_dates_of_the_certificate(self):
+        entry = await self.added()
+        for days in ((-800, -1), (1, 801)):
+            with self.subTest(days=days):
+                await self.engine.renew(days)
+                before, sent = entry.data[CONF_PAIRING], self.engine.pairings
+                self.assert_abort(await self.pair(entry), "reconfigure_successful")
+                self.assertNotEqual(entry.data[CONF_PAIRING], before)
+                self.assertEqual(self.engine.pairings, sent + 1)
 
     async def test_second_window_ends_when_one_has_paired_again(self):
         entry = await self.added()

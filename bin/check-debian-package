@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run all tests of the Debian package. A skipped one is an error here: in bin/check it only counts
+# as not run. They make mount namespaces of their own. Where an ordinary user may not, as on GitHub's
+# Ubuntu, they run by passwordless sudo, with an empty /run, /tmp and /var of their own, where they
+# delete files. The rest of the disk is read-only for them.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [[ ${1:-} == --as-root ]]; then
+  # Never on the computer's own mounts, also if somebody starts this part by hand. Root can read
+  # those of the first process.
+  own=$(readlink /proc/self/ns/mnt)
+  if [[ $own == "$2" || $own == "$(readlink /proc/1/ns/mnt || true)" ]]; then
+    echo 'mount namespace is not private' >&2
+    exit 1
+  fi
+  for folder in /run /tmp /var; do mount -t tmpfs tests "$folder"; done
+  mount -o remount,bind,ro /
+  python=$3
+elif unshare --user --map-root-user --mount true 2>/dev/null; then
+  python=$(command -v python3)
+else
+  # sudo forgets the environment, and a Python that the workflow has set up can need this.
+  exec sudo -n env ${LD_LIBRARY_PATH:+LD_LIBRARY_PATH="$LD_LIBRARY_PATH"} unshare --mount \
+    bash "$PWD/bin/check-debian-package" --as-root "$(readlink /proc/self/ns/mnt)" "$(command -v python3)"
+fi
+exec "$python" -B - <<'PY'
+import subprocess, sys, unittest
+sys.path.insert(0, '.')
+# The only ones that may be missing, and only where this computer's setpriv is from before Landlock.
+LANDLOCK = {'test_nothing_is_written_on_a_drive_that_comes_later', 'test_a_missing_folder_is_not_called_a_weak_kernel'}
+tests = unittest.defaultTestLoader.loadTestsFromName('release.test_debian_package')
+result = unittest.TextTestRunner(verbosity=2, stream=sys.stdout).run(tests)
+skipped = {test.id().rsplit('.', 1)[-1]: why for test, why in result.skipped}
+knows = 'landlock' in subprocess.run(['setpriv', '--help'], capture_output=True, text=True, check=True).stdout
+for name in sorted(skipped.keys() & LANDLOCK) if not knows else ():
+    print(f'NOT RUN: {name}: the setpriv of this computer does not know Landlock')
+    del skipped[name]
+for name, why in sorted(skipped.items()):
+    print(f'ERROR: {name} was skipped: {why}')
+sys.exit(bool(skipped or not result.wasSuccessful() or not result.testsRun))
+PY

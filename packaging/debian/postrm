@@ -5,7 +5,7 @@
 set -e
 
 # What Cassist makes in its two folders with secrets, and beside them.
-IDENTITY="key.der certificate.der certificate.old addresses.der networks.json web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
+IDENTITY="key.der certificate.der certificate.old addresses.der networks.json web.json web.tmp sendspin.json sendspin.tmp backup.time backup.tmp volume volume.tmp new.tmp"
 PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
 SETTINGS="may-make-key router.json router.tmp"
 

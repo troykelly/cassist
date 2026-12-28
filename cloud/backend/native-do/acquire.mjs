@@ -69,4 +69,6 @@ try {
     {env:minimalEnv,stdio:'inherit'});
   execFileSync(process.execPath,[fileURLToPath(new URL('../../customer/native-run.mjs',import.meta.url)),temp],
     {env:minimalEnv,stdio:'inherit',timeout:60_000});
+  execFileSync(process.execPath,[fileURLToPath(new URL('../../customer/staging/check-runtime.mjs',import.meta.url)),temp],
+    {env:minimalEnv,stdio:'inherit',timeout:60_000});
 } finally {await rm(temp,{recursive:true,force:true});}

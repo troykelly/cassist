@@ -548,7 +548,7 @@ client, the private socket or startup, and must not reach the wire.
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |
 | `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `player_starting`, `not_running`, `wrong_user` | never | never | never |
-| `already_running`, `library_unavailable`, `source_cache_unavailable`, `source_user_refused`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
+| `already_running`, `library_unavailable`, `source_cache_unavailable`, `source_user_refused`, `source_other_version`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
 | `announce_card_unknown`, `announce_failed`, `announce_needs_ipv4`, `announce_needs_lan_address`, `announce_not_on_loopback`, `announce_several_addresses` | never | never | never |
@@ -563,19 +563,17 @@ client, the private socket or startup, and must not reach the wire.
 | `lan_address_missing`, `lan_storage_slow`, `lan_listener_failed`, `lan_port_in_use`, `lan_process_not_protected`, `lan_service_ended` | never | never | never |
 | `lan_failed`, `lan_off`, `lan_starting` | never | never | never |
 | `pairing_store_damaged`, `pairing_store_in_use`, `pairing_store_invalid_identity`, `pairing_store_other_identity`, `pairing_store_too_large` | never | never | never |
-| `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |
-| `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_now`, `not_first_setup`, `pairing_save_failed` | never | never | never |
+| `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_store_old_version` | never | never | never |
+| `pairing_capacity`, `pairing_failed`, `pairing_no_place`, `pairing_now`, `not_first_setup`, `pairing_save_failed` | never | never | never |
 | `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
-| `certificate_renewing`, `clock_behind`, `clock_not_set`, `no_private_address`, `home_networks_lost`, `home_network_unknown`, `network_card_unclear`, `no_home_network`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
+| `no_private_address`, `home_networks_lost`, `home_network_unknown`, `network_card_unclear`, `no_home_network`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
 | `storage_slow`, `unsaved_removal`, `owner_not_confirmed`, `state_directory_not_closed`, `lan_helpers_not_protected` | never | never | never |
 | `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `state_directory_unclear`, `state_directory_check_slow`, `lan_sound_not_direct` | never | never | never |
 | `confirmation_unavailable`, `lan_lock_unavailable` | never | never | never |
 | `decoder_limits`, `lan_helpers_slow`, `lan_helpers_unclear`, `lan_key_unprotected` | never | never | never |
-| `backup_file_damaged`, `backup_file_newer`, `backup_file_unknown`, `restore_key_exists`, `restore_other_begun`, `restore_pairings_present`, `restore_unfinished` | never | never | never |
-| `backup_disk_failed`, `backup_disk_full`, `backup_disk_without_modes`, `backup_file_exists`, `backup_folder_missing` | never | never | never |
-| `backup_folder_refused`, `backup_not_made`, `backup_pairings_not_saved`, `backup_spool_failed`, `backup_spool_not_in_memory` | never | never | never |
-| `backup_disk_in_memory`, `backup_file_missing`, `backup_file_unreadable`, `backup_inside_state`, `restore_clock_wrong`, `restore_folder_not_empty`, `backup_not_noted` | never | never | never |
-| `backup_pairings_damaged`, `backup_pairings_newer` | never | never | never |
+| `restore_key_exists`, `restore_other_begun`, `restore_pairings_present`, `restore_unfinished` | never | never | never |
+| `backup_spool_failed`, `backup_spool_not_in_memory` | never | never | never |
+| `restore_folder_not_empty` | never | never | never |
 | `address_changed`, `identity_key_created`, `lan_service_failed`, `pairing_directory_in_use`, `pairing_save_unconfirmed` | never | never | never |
 
 `player_busy` has two meanings, which the name alone does not tell apart. The player's
@@ -714,7 +712,9 @@ new address.
 An engine that keeps its pairings across restarts must answer `503` with `Retry-After`,
 and **never `401`**, while it is still loading them or cannot read them. It cannot know
 then that a bearer is wrong, and `401` would tell every owner that the pairing has ended. A client
-that gets `503` keeps its credential and follows the delays above.
+that gets `503` keeps its credential and follows the delays above. The same holds for a
+`503` with [`no_access_now`](../v1/README.md#errors-limits-and-cost). There the engine
+answers and knows the device, so the client does not say that it cannot be reached.
 
 The pin and the bearer prove the engine, not the instance. If either fails, the client
 adopts nothing, and stops unless the exception above applies.
@@ -725,13 +725,9 @@ A `401` means that access has ended: the pairing was removed, was lost, or was n
 too long. The client says so and leads to a new pairing. **No timer tries the same
 credential again.** The client keeps the pairing until a person removes it or pairs anew.
 A person may ask for one more try, at most once a minute, and a client that is started or
-opened tries once: a removal that was never saved is undone when the engine restarts, and
+opened tries once: a removal that was never saved may be undone when the engine restarts, and
 then the same credential works again. Such a try makes the whole check of the certificate
 first, and sends nothing to an address with another key.
-
-If the clock of the computer Cassist runs on is far ahead, pairings can end too early. Once
-the engine has saved that, which it does soon, they do not come back when the clock is
-right, and the devices have to be paired again.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and

@@ -146,6 +146,37 @@
         },
         "pairingKept": true
       }
+    },
+    {
+      "name": "only the dates of the certificate do not fit, which does not count",
+      "before": {
+        "trusted": "192.168.77.10:8443",
+        "followed": null,
+        "subnet": "192.168.77.0/24"
+      },
+      "network": [
+        {
+          "address": "192.168.77.10:8443",
+          "answers": "nothing"
+        },
+        {
+          "address": "192.168.77.30:8443",
+          "announced": true,
+          "key": "provisioned",
+          "certificateFor": "192.168.77.30",
+          "certificateDates": "ended",
+          "answers": "valid hello"
+        }
+      ],
+      "expected": {
+        "connectedTo": "192.168.77.30:8443",
+        "countedAtMost": 1,
+        "after": {
+          "trusted": "192.168.77.10:8443",
+          "followed": "192.168.77.30:8443"
+        },
+        "pairingKept": true
+      }
     }
   ]
 }

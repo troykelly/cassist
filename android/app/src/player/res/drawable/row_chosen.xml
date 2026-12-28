@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The row that a keyboard or a remote control has reached. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/tint" />
+    <stroke android:width="3dp" android:color="@color/accent" />
+</shape>

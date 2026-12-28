@@ -12,6 +12,7 @@ on:
       - 'api/app-wire/local-player.md'
       - 'api/app-wire/local-player.schema.json'
       - 'api/app-wire/local-player.examples.json'
+      - 'api/app-wire/no-access-now.example.json'
   push:
     branches: [main]
     paths:
@@ -24,6 +25,7 @@ on:
       - 'api/app-wire/local-player.md'
       - 'api/app-wire/local-player.schema.json'
       - 'api/app-wire/local-player.examples.json'
+      - 'api/app-wire/no-access-now.example.json'
 
 permissions:
   contents: read

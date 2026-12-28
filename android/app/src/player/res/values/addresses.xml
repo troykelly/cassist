@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only public addresses that the app shows. Old apps keep them for years, so they never change.
+     android/play/check and android/check-apk refuse any other one. -->
+<resources>
+    <string name="address_install" translatable="false">https://cassist.app/install</string>
+    <string name="address_guide" translatable="false">https://cassist.app/guide</string>
+</resources>

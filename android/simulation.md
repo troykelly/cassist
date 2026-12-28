@@ -1,12 +1,10 @@
 # Simulated player
 
-> **To be changed:** the [requirements](../docs/README.md#audio-mvp) want this mode hidden from
-> ordinary use, with the way to open it in the review instructions. Today it still stands on the
-> start screen for everybody, as described here.
-
-People without a player can try the app: **Connection > Try Cassist without a player > Start
-simulation**. It is there for everybody, also for the reviewers of Google Play. It needs no
-player, network, account or permission, and makes no sound.
+It is for the reviewers of Google Play, who have no Cassist: **New to Cassist? Start here > About this app >
+Demonstration without Cassist > Start the demonstration**. The [requirements](../docs/README.md#audio-mvp) want it
+out of ordinary use, so no start page shows it. But it is no secret: Google Play allows no "hidden, dormant, or
+undocumented features" ([policy](https://support.google.com/googleplay/android-developer/answer/17006354)), so whoever
+looks finds it, and the store text names it. It needs no player, network, account or permission, and makes no sound.
 
 - `SimulatedPlayer` takes the place of the connection to a player. The screens and the rules
   around it are those of the real app, so what people see is what they get.
@@ -22,14 +20,16 @@ player, network, account or permission, and makes no sound.
 
 It differs from the [approved boards](design/simulation/README.md) in these points. They show
 sessions and a queue that can be edited, which the app does not offer, and no
-play, pause or seek, which it does. They put the entry under "More options". And leaving and restarting ask no
+play, pause or seek, which it does. The app has a newer mark, and its label says "Simulated player"
+and stands above the first line. They put the entry under "More options". And leaving and restarting ask no
 question, because nothing of value is lost. The options are on the player screen only: from a
 folder, **Back to the player** leads there.
 
 ## Draft Play App Access instructions — do not submit yet
 
-> Open Cassist and choose **Try Cassist without a player**, then **Start simulation**. No sign-in, music
-> player, permission or internet connection is needed. Choose **Choose music**, open **Early tide**
+> Open Cassist and choose **New to Cassist? Start here**. At the end of that page choose **About this app**, then
+> **Demonstration without Cassist** and **Start the demonstration**. No sign-in, music player, permission or internet
+> connection is needed. Choose **Choose music**, open **Early tide**
 > and choose **Play these tracks**. **Back to the player** shows the controls. The label "Simulated
 > player. No sound." marks sample data. This mode makes no sound and controls no device.
 
@@ -48,8 +48,8 @@ The JVM tests cover the simulated player. The windows need a look on a device, w
 4. Turn on "Don't keep activities" in the developer options, and repeat 1 and 3.
 5. Look at every screen in both themes, with 200% text, and in landscape. The label must stay visible.
 
-This was done on an Android 16 emulator, with steps 2, 3 and 5 only in part. A real phone, TalkBack and a
-release build are open.
+This was done on an Android 16 emulator, with steps 2, 3 and 5 only in part. In a release build, starting,
+playing, restarting and leaving were tried there too. A real phone and TalkBack are open.
 
 # Earlier model
 

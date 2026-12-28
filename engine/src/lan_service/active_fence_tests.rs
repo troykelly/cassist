@@ -222,6 +222,19 @@ fn register_for(
     fence
 }
 
+/// The computer sleeps again and again until every pairing has ended. Each sleep counts for a
+/// week at most. Gives the moment of the last one, which the authority has not seen yet.
+fn asleep(authority: &mut LanAuthority, now: ClockSample) -> ClockSample {
+    let slept = |weeks: u64| ClockSample {
+        running: now.running + Duration::from_secs(weeks * 7 * 24 * 60 * 60),
+        ..now
+    };
+    for weeks in 1..=12 {
+        authority.maintain(slept(weeks)).unwrap();
+    }
+    slept(13)
+}
+
 #[test]
 fn watchdog_keeps_expiry_invalidation_after_request_side_retirement() {
     let service = service();
@@ -235,11 +248,8 @@ fn watchdog_keeps_expiry_invalidation_after_request_side_retirement() {
     // real ticker cannot consume the deliberately staged expiry first.
     let mut authority = state.authority().unwrap();
     let now = ClockSample::now().unwrap();
-    let future = ClockSample {
-        unix_seconds: pair.expires_at_unix_seconds,
-        ..now
-    };
-    assert!(state.identity.valid_at(future.unix_seconds));
+    // The computer slept, so no deadline of an output has come.
+    let future = asleep(&mut authority, now);
     let passes = state.app.invalidation_passes();
     assert!(!state.maintain_locked(&mut authority, false, Ok(now)));
     assert_eq!(state.app.invalidation_passes(), passes);
@@ -292,16 +302,12 @@ fn expired_bearer_and_lost_authority_get_exact_app_upgrade_refusals() {
     let (admitted, response) = exchange();
     assert!(admitted && response.starts_with("HTTP/1.1 101 "));
 
-    // Observe the exact wall expiry. The authority keeps that high-water mark,
-    // so the handler's later real clock sample cannot revive the credential.
+    // The time that has passed never goes back, so the handler's later real
+    // sample cannot revive the credential.
     let mut authority = service.state.authority().unwrap();
     let now = ClockSample::now().unwrap();
-    let expired = ClockSample {
-        unix_seconds: pair.expires_at_unix_seconds,
-        ..now
-    };
-    assert!(expired.unix_seconds > now.unix_seconds);
-    authority.maintain(expired).unwrap();
+    let ended = asleep(&mut authority, now);
+    authority.maintain(ended).unwrap();
     drop(authority);
 
     let shared: serde_json::Value = serde_json::from_str(include_str!(
@@ -455,11 +461,11 @@ fn invalid_authority_scope_closes_outputs_and_cannot_reopen() {
     let (_, pair) = pair(&service, 22);
     let active = register(&service, &pair, Duration::from_secs(5), true);
     let mut guard = service.state.authority().unwrap();
-    let mut now = ClockSample::now().unwrap();
-    now.unix_seconds = 0;
+    let now = ClockSample::now().unwrap();
+    guard.maintain(now.after(1)).unwrap();
     assert!(guard.maintain(now).is_err());
     assert!(active.is_drained());
-    let now = ClockSample::now().unwrap();
+    let now = now.after(1);
     let user = guard.authenticate(now, &pair.access_token).unwrap();
     assert!(user
         .register_output(
@@ -591,10 +597,7 @@ fn player_identifiers_end_when_the_controller_expires() {
     let state = &fixture.service.state;
     let mut authority = state.authority().unwrap();
     let now = ClockSample::now().unwrap();
-    let expired = ClockSample {
-        unix_seconds: fixture.pair.expires_at_unix_seconds,
-        ..now
-    };
+    let expired = asleep(&mut authority, now);
     assert!(fixture.known());
     state.maintain_locked(&mut authority, false, Ok(expired));
     // Forgotten at once, but not dropped under the lock.

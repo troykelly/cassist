@@ -12,6 +12,7 @@ use super::{
     server::{lock_player, thread_builder, Shared},
     source::service,
 };
+pub(crate) use service::OTHER_VERSION;
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
