@@ -42,7 +42,7 @@ const moneyTaken=['needs_response','under_review','lost','appeal_needs_response'
 const messages=Object.freeze({
   two:'You have two plans, and at least one is not paid. So nothing can be bought or changed at Stripe now.',
   changed:'Your plans have changed meanwhile, so nothing was ended. Please look at them again.',
-  unsure:'We cannot tell yet whether the plan has ended. Please look again in a few minutes.',
+  unsure:'We cannot tell yet whether the plan has ended. Until then, please do not pay or change your card. Look again in a few minutes.',
   wait:'Too many tries in a short time. Please wait ten minutes and try again. If you have just paid, please do not pay again.',
   tomorrow:'Too many tries today. Please try again in about HOURS (after TIME). If you have just paid, please do not pay again.',
   confirming:'Your payment is still being confirmed. Please do not pay again. Look here again in a few minutes.',

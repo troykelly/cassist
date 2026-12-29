@@ -81,6 +81,7 @@ test('one button stands out on each page, and it is the right one',()=>{
 });
 
 test('an uncertain result replaces stale billing choices with one marked status check',()=>{
+  assert.match(text(billingPage(states.unsure,mark,{code:'unsure'})),/please do not pay or change your card/);
   for (const code of ['confirming','two','unavailable','changed','unsure','unknown']) {
     for (const view of [states.none,states.started,states.month,states.confirming,states.owed]) for (const chosen of [null,'month']) {
       const page=billingPage(view,mark,{code},chosen);
