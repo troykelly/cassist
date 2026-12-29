@@ -7,7 +7,7 @@ a{color:inherit}
 :focus-visible,.plan:focus-within{outline:3px solid var(--teal);outline-offset:3px}
 main:focus{outline:0}
 .skip{position:absolute;left:1rem;top:0;transform:translateY(-120%);background:var(--lime);padding:.75rem 1rem;border-radius:.5rem;z-index:1}
-.skip:focus{transform:none}
+.skip:focus{transform:none;outline-color:var(--lime)}
 header,.brand,nav,nav a,button,.button,.actions,.plan,h2,.note{display:flex;align-items:center;gap:.6rem}
 header{background:var(--ink);color:white;padding:.6rem max(4vw,50% - 36rem);flex-wrap:wrap;justify-content:space-between}
 header :focus-visible{outline-color:var(--lime)}
