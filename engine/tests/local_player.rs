@@ -235,17 +235,30 @@ struct Fixture {
 impl Fixture {
     /// Prepares directories and stubs without starting a server.
     fn idle() -> Self {
+        use nix::sys::statvfs::{statvfs, FsFlags};
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!(
+        let name = format!(
             "cassist-player-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        );
         let mut private = fs::DirBuilder::new();
         private.mode(0o700);
-        private.create(&root).unwrap();
+        // The stubs can live in memory, but the mount must allow execution.
+        let create = |parent: &Path| {
+            if statvfs(parent).ok()?.flags().contains(FsFlags::ST_NOEXEC) {
+                return None;
+            }
+            let root = parent.join(&name);
+            private.create(&root).ok()?;
+            Some(root)
+        };
+        let root = create(&std::env::temp_dir())
+            .or_else(|| create(Path::new("/tmp")))
+            .or_else(|| create(std::env::current_exe().ok()?.parent()?))
+            .expect("the player stubs need a writable folder that allows execution");
         let fixture = Self {
-            runtime: PathBuf::from("/dev/shm").join(root.file_name().unwrap()),
+            runtime: PathBuf::from("/dev/shm").join(format!("{name}-run")),
             root,
             server: None,
             speakers: None,
@@ -255,7 +268,7 @@ impl Fixture {
             reports_fail: false,
             _serial: serial,
         };
-        // In memory, as with systemd: a backup needs that.
+        // In memory, as with systemd. TMPDIR can itself be /dev/shm.
         private.create(&fixture.runtime).unwrap();
         // As if somebody had set it. Only then does the output get the samples as they are.
         let own = fixture.runtime.join("cassist");
