@@ -1,7 +1,6 @@
 package app.cassist.android;
 
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -29,7 +28,7 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
     }
 
     RouterIntent {
-        if (scope == null || makesSound == null || scope.equals(Scope.NONE) || !scope.covers(makesSound)
+        if (scope == null || makesSound == null || !scope.covers(makesSound)
                 || silences && !makesSound.equals(Scope.NONE)) throw new IllegalArgumentException("Invalid router intent");
     }
 
@@ -37,14 +36,14 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
         return scope.overlaps(silences ? newer.makesSound : newer.scope);
     }
 
-    /** Direct targets are inferable. The caller supplies additional affected players/rooms from the observed graph. */
-    static RouterIntent direct(String operation, Map<String, Object> body, Scope extra) {
-        if (extra == null) throw new IllegalArgumentException("Missing router scope");
+    /** The caller supplies the full affected graph, including the directly named target and known group members. */
+    static RouterIntent direct(String operation, Map<String, Object> body, Scope scope) {
+        if (scope == null) throw new IllegalArgumentException("Missing router scope");
         if (body.containsKey("check") || body.containsKey("ask")) return null;
         if (operation.equals("transport") && body.get("action") instanceof String action) {
             boolean input = body.containsKey("input"), output = body.containsKey("output");
             if (input == output || !(body.get(input ? "input" : "output") instanceof String target) || !id(target)) return null;
-            var scope = input ? new Scope(with(extra.players, target), extra.rooms) : new Scope(extra.players, with(extra.rooms, target));
+            if (!(input ? scope.players : scope.rooms).contains(target)) throw new IllegalArgumentException("Target outside scope");
             return switch (action) {
                 case "stop", "pause", "cancel_preparing" -> new RouterIntent(scope, true, Scope.NONE);
                 case "play", "resume", "next", "previous", "seek", "start_now" -> new RouterIntent(scope, false, scope);
@@ -52,10 +51,16 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
                 default -> null;
             };
         }
-        int level = percent(body.get("percent"));
-        if (operation.equals("output") && body.get("id") instanceof String target && id(target)
-                && level >= 0 && !body.containsKey("correctionMs")) {
-            var scope = new Scope(extra.players, with(extra.rooms, target));
+        if (operation.equals("output") && body.get("id") instanceof String target && id(target)) {
+            if (!scope.rooms.contains(target)) throw new IllegalArgumentException("Output outside scope");
+            if (body.containsKey("correctionMs")) {
+                int correction = integer(body.get("correctionMs"));
+                if (body.containsKey("percent") || correction < -10000 || correction > 10000)
+                    throw new IllegalArgumentException("Invalid output correction");
+                return new RouterIntent(scope, false, Scope.NONE);
+            }
+            int level = percent(body.get("percent"));
+            if (level < 0) throw new IllegalArgumentException("Invalid volume");
             boolean up = !body.containsKey("onlyDown") && stepUp(body, target, scope, level);
             return new RouterIntent(scope, false, up ? scope : Scope.NONE);
         }
@@ -76,19 +81,20 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
         return level > loudest;
     }
 
-    private static Set<String> with(Set<String> ids, String id) {
-        if (ids.isEmpty()) return Set.of(id);
-        if (ids.contains(id)) return ids;
-        var all = new HashSet<>(ids);
-        all.add(id);
-        return all;
-    }
-
     private static boolean id(String id) { return !id.isBlank() && !id.startsWith("ref:"); }
 
     private static int percent(Object value) {
-        if (!(value instanceof Integer || value instanceof Long)) return -1;
-        long number = ((Number) value).longValue();
-        return number >= 0 && number <= 100 ? (int) number : -1;
+        int number = integer(value);
+        return number >= 0 && number <= 100 ? number : -1;
+    }
+
+    private static int integer(Object value) {
+        if (value instanceof Integer i) return i;
+        if (value instanceof Long n && n >= Integer.MIN_VALUE && n <= Integer.MAX_VALUE) return n.intValue();
+        if (value instanceof WatchJson.Num number) {
+            try { return Integer.parseInt(number.token()); }
+            catch (NumberFormatException bad) { throw new IllegalArgumentException("Expected a router integer", bad); }
+        }
+        return Integer.MIN_VALUE;
     }
 }

@@ -123,13 +123,11 @@ final class RouterSession {
     }
 
     /** Sends a wish of a person, and settles it. The future always completes, on the lane. */
-    CompletableFuture<Ended> act(String operation, Map<String, Object> wish) {
-        return act(operation, wish, RouterIntent.Scope.NONE);
-    }
-
-    /** Include affected players and rooms not named directly (e.g. rooms reached through a group or bus). */
-    CompletableFuture<Ended> act(String operation, Map<String, Object> wish, RouterIntent.Scope extra) {
-        return actWithIntent(operation, wish, RouterIntent.direct(operation, wish, extra));
+    CompletableFuture<Ended> act(String operation, Map<String, Object> wish, RouterIntent.Scope scope) {
+        var intent = RouterIntent.direct(operation, wish, scope);
+        if (intent == null && (operation.equals("transport") || operation.equals("output")))
+            throw new IllegalArgumentException("Unknown router command");
+        return actWithIntent(operation, wish, intent);
     }
 
     /** Complex writes need the caller's full scope and effect, including which targets would start, move or rise. */
@@ -156,12 +154,11 @@ final class RouterSession {
     }
 
     /** A step of a slider: only the newest counts, so it has no id and is never sent again. */
-    void slide(String operation, Map<String, Object> value) { slide(operation, value, RouterIntent.Scope.NONE); }
-
-    void slide(String operation, Map<String, Object> value, RouterIntent.Scope extra) {
-        var intent = RouterIntent.direct(operation, value, extra);
-        if (!operation.equals("output") || intent == null || value.containsKey("from") || value.containsKey("expect"))
-            throw new IllegalArgumentException("Expected an absolute slider volume");
+    void slide(String operation, Map<String, Object> value, RouterIntent.Scope scope) {
+        var intent = RouterIntent.direct(operation, value, scope);
+        if (!operation.equals("output") || intent == null || !value.containsKey("percent") || value.containsKey("requestId")
+                || (value.containsKey("from") || value.containsKey("expect")) && intent.makesSound().equals(RouterIntent.Scope.NONE))
+            throw new IllegalArgumentException("Expected a slider volume without a request id");
         var older = overtake(intent);
         if (link != null && access == Access.LIVE) link.ask(operation, value);
         for (var one : older) one.dropIfUnsent();

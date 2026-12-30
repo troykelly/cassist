@@ -29,6 +29,9 @@ import org.junit.Test;
 public final class RouterSessionTest {
     private static final Map<String, Object> NEXT = Map.of("action", "next", "input", "i1");
 
+    private static final RouterIntent.Scope PLAYER = new RouterIntent.Scope(Set.of("i1"), Set.of());
+    private static final RouterIntent.Scope ROOM = new RouterIntent.Scope(Set.of(), Set.of("o1"));
+
     private record Asked(String operation, Map<String, Object> body, CompletableFuture<Reply> reply) { }
     private record Timer(long at, Runnable work) { }
 
@@ -277,7 +280,7 @@ public final class RouterSessionTest {
 
     @Test public void aWishThatWasLostIsSentAgainOnce() {
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         var first = new HashMap<>(link.last().body());
         link.lose(false);
         assertFalse(ended.isDone());
@@ -332,7 +335,7 @@ public final class RouterSessionTest {
             }
             long at = tap + Long.parseLong(((WatchJson.Num) step.get("atMs")).token()) * 1_000_000;
             advance((at - now) / 1_000_000);
-            if (ended == null) ended = session.act("transport", Map.of(target, id, "action", wish));
+            if (ended == null) ended = session.act("transport", Map.of(target, id, "action", wish), room ? ROOM : PLAYER);
             if (step.get("sends") instanceof Map<?, ?> sends) {
                 assertEquals(note + " at " + step.get("atMs"), ++sent, link.asked.size());
                 var body = link.last().body();
@@ -349,9 +352,9 @@ public final class RouterSessionTest {
             } else if (step.get("then") instanceof String then) {
                 switch (then) {
                     case "step_up" -> session.act("output", Map.of("id", id, "percent", 45,
-                            "from", Map.of(id, 40), "expect", Map.of(id, "k-1")));
-                    case "volume" -> session.slide("output", Map.of("id", id, "percent", 45));
-                    default -> session.act("transport", Map.of(target, id, "action", then));
+                            "from", Map.of(id, 40), "expect", Map.of(id, "k-1")), ROOM);
+                    case "volume" -> session.slide("output", Map.of("id", id, "percent", 45), ROOM);
+                    default -> session.act("transport", Map.of(target, id, "action", then), room ? ROOM : PLAYER);
                 }
             } else {
                 assertTrue(note, step.containsKey("nothing"));
@@ -363,13 +366,108 @@ public final class RouterSessionTest {
 
     private static Reply refused(String code) { return new Reply(Outcome.REFUSED, null, new RouterWire.Refusal(code, -1, null, null, 0)); }
 
+    @Test public void guardedSlideHasNoIdAndOvertakesSilence() throws IOException {
+        live();
+        session.act("transport", Map.of("output", "o1", "action", "pause"), ROOM);
+        var first = link.last().body();
+        var step = WatchJson.parse("{\"id\":\"o1\",\"percent\":45,\"from\":{\"o1\":40},\"expect\":{\"o1\":\"k-1\"}}");
+        session.slide("output", step, ROOM);
+        assertEquals(step, link.last().body());
+        assertFalse(link.last().body().containsKey("requestId"));
+        link.lose(false);
+        advance(2000);
+        connect("engine-1").live();
+        asks(1, first, 2000L);
+    }
+
+    @Test public void correctionOvertakesVolumeButNotSilence() {
+        live();
+        session.act("transport", Map.of("output", "o1", "action", "stop"), ROOM);
+        session.act("output", Map.of("id", "o1", "percent", 30), ROOM);
+        link.lose(false);
+        session.act("output", Map.of("id", "o1", "correctionMs", -120), ROOM);
+        advance(2000);
+        connect("engine-1").live();
+        assertEquals(2, link.asked.size());
+        assertFalse(link.asked.get(0).body().containsKey("ask"));
+        assertEquals(true, link.last().body().get("ask"));
+    }
+
+    @Test public void aStandaloneChangeHasNoInventedTarget() {
+        live();
+        session.act("transport", NEXT, PLAYER);
+        var body = Map.<String, Object>of("changes", List.of(Map.of("kind", "createInput", "inputKind", "player", "name", "Synthetic")));
+        session.apply(body, new RouterIntent(RouterIntent.Scope.NONE, false, RouterIntent.Scope.NONE));
+        assertEquals(body.get("changes"), link.last().body().get("changes"));
+        session.act("transport", Map.of("input", "i1", "action", "stop"), PLAYER);
+        link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
+        link.lose(false);
+        advance(2000);
+        connect("engine-1").live();
+        assertEquals(2, link.asked.size());
+        assertTrue(link.asked.get(0).body().containsKey("ask"));
+        assertFalse(link.last().body().containsKey("ask"));
+    }
+
+    @Test public void aScopeMustExplicitlyCoverTheDirectTarget() {
+        live();
+        for (var method : RouterSession.class.getDeclaredMethods())
+            if (method.getName().equals("act") || method.getName().equals("slide")) assertEquals(3, method.getParameterCount());
+        try {
+            session.act("transport", NEXT, ROOM);
+            throw new AssertionError("Missing player");
+        } catch (IllegalArgumentException expected) { /* Wrong target namespace. */ }
+        try {
+            session.slide("output", Map.of("id", "o1", "percent", 40), RouterIntent.Scope.NONE);
+            throw new AssertionError("Missing room");
+        } catch (IllegalArgumentException expected) { /* No scope. */ }
+        assertTrue(link.asked.isEmpty());
+    }
+
+    @Test public void aRateLimitedRetryStaysAQuestionAfterSupersession() {
+        live();
+        session.act("transport", NEXT, PLAYER);
+        var first = link.last().body();
+        link.lose(false);
+        session.act("transport", Map.of("input", "i1", "action", "stop"), PLAYER);
+        advance(2000);
+        connect("engine-1").live();
+        asks(1, first, 2000L);
+        link.last().reply().complete(refused("rate_limited"));
+        advance(1000);
+        asks(2, first, 3000L);
+    }
+
+    @Test public void invalidSlidesCannotCancelAStopOrSendAnything() {
+        live();
+        session.act("transport", Map.of("output", "o1", "action", "stop"), ROOM);
+        for (var body : List.<Map<String, Object>>of(
+                Map.of("id", "o1", "percent", 45, "requestId", "req-1"),
+                Map.of("id", "o1", "percent", 45, "expect", Map.of("o1", "r1")),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o2", "r2")),
+                Map.of("id", "o1", "percent", new WatchJson.Num("101")),
+                Map.of("id", "o1", "correctionMs", 120))) {
+            try {
+                session.slide("output", body, ROOM);
+                throw new AssertionError("Invalid slider step");
+            } catch (IllegalArgumentException expected) { /* Not a valid step. */ }
+        }
+        assertEquals(1, link.asked.size());
+        link.lose(false);
+        session.slide("output", Map.of("id", "o1", "percent", 20L, "onlyDown", true), ROOM);
+        advance(2000);
+        connect("engine-1").live();
+        assertEquals(1, link.asked.size());
+        assertFalse(link.last().body().containsKey("ask"));
+    }
+
     @Test public void aKnownUnsentWishIsDroppedRatherThanAskedAbout() {
         live();
-        var older = session.act("transport", NEXT);
+        var older = session.act("transport", NEXT, PLAYER);
         link.last().reply().complete(new Reply(Outcome.NOT_SENT, null, null));
         link.lose(false);
         assertFalse(older.isDone());
-        var newer = session.act("transport", Map.of("input", "i1", "action", "stop"));
+        var newer = session.act("transport", Map.of("input", "i1", "action", "stop"), PLAYER);
         assertEquals(Step.NOT_DONE, older.join().step());
         assertEquals(Step.NOT_DONE, newer.join().step());
         advance(2000);
@@ -379,18 +477,18 @@ public final class RouterSessionTest {
 
     @Test public void anInFlightWishKeepsItsAnswerButCannotReplayAfterANewerWish() {
         live();
-        var older = session.act("transport", NEXT);
+        var older = session.act("transport", NEXT, PLAYER);
         var first = link.last();
-        session.act("transport", Map.of("input", "i1", "action", "stop"));
+        session.act("transport", Map.of("input", "i1", "action", "stop"), PLAYER);
         link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
         assertFalse(older.isDone());
         first.reply().complete(new Reply(Outcome.DONE, Map.of("changed", true), null));
         assertEquals(Step.DONE, older.join().step());
         assertEquals(2, link.asked.size());
 
-        older = session.act("transport", NEXT);
+        older = session.act("transport", NEXT, PLAYER);
         first = link.last();
-        session.act("transport", Map.of("input", "i1", "action", "stop"));
+        session.act("transport", Map.of("input", "i1", "action", "stop"), PLAYER);
         link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
         link.lose(false);
         advance(2000);
@@ -402,14 +500,14 @@ public final class RouterSessionTest {
 
     @Test public void onlyOverlappingRoomsAndPlayersCount() {
         live();
-        var sameRoom = new RouterIntent.Scope(Set.of(), Set.of("o1", "o2"));
+        var sameRoom = new RouterIntent.Scope(Set.of("i1"), Set.of("o1", "o2"));
         session.act("transport", NEXT, sameRoom);
         var first = link.last().body();
-        session.act("transport", Map.of("input", "o1", "action", "resume")); // Player IDs are not room IDs.
+        session.act("transport", Map.of("input", "o1", "action", "resume"), new RouterIntent.Scope(Set.of("o1"), Set.of())); // Player IDs are not room IDs.
         session.act("transport", Map.of("input", "i2", "action", "resume"),
-                new RouterIntent.Scope(Set.of(), Set.of("o3")));
+                new RouterIntent.Scope(Set.of("i2"), Set.of("o3")));
         link.lose(false);
-        session.slide("output", Map.of("id", "o2", "percent", 45));
+        session.slide("output", Map.of("id", "o2", "percent", 45), new RouterIntent.Scope(Set.of(), Set.of("o2")));
         advance(2000);
         connect("engine-1").live();
         assertEquals(3, link.asked.size());
@@ -431,9 +529,9 @@ public final class RouterSessionTest {
             openings.clear();
             timers.clear();
             live();
-            session.act("transport", Map.of("output", "o1", "action", "stop"));
+            session.act("transport", Map.of("output", "o1", "action", "stop"), ROOM);
             link.lose(false);
-            session.act("output", body);
+            session.act("output", body, ROOM);
             advance(2000);
             connect("engine-1").live();
             assertEquals(1, link.asked.size());
@@ -446,8 +544,8 @@ public final class RouterSessionTest {
         live();
         var quiet = new RouterIntent.Scope(Set.of(), Set.of("o1"));
         var loud = new RouterIntent.Scope(Set.of(), Set.of("o2"));
-        session.act("transport", Map.of("output", "o1", "action", "stop"));
-        session.act("transport", Map.of("output", "o2", "action", "stop"));
+        session.act("transport", Map.of("output", "o1", "action", "stop"), ROOM);
+        session.act("transport", Map.of("output", "o2", "action", "stop"), new RouterIntent.Scope(Set.of(), Set.of("o2")));
         link.lose(false);
         var both = new RouterIntent.Scope(Set.of(), Set.of("o1", "o2"));
         session.apply(Map.of("changes", List.of(Map.of("kind", "unroute", "from", "i1", "to", "o1"),
@@ -465,12 +563,12 @@ public final class RouterSessionTest {
 
     @Test public void aGuardedGroupStepOvertakesSilenceInAMemberRoom() {
         live();
-        session.act("transport", Map.of("output", "o1", "action", "stop"));
+        session.act("transport", Map.of("output", "o1", "action", "stop"), ROOM);
         var first = link.last().body();
         link.lose(false);
         session.act("output", Map.of("id", "g1", "percent", 45, "from", Map.of("o1", 40, "o2", 20),
                         "expect", Map.of("g1", "g-1", "o1", "k-1", "o2", "k-2", "i1", "i-1")),
-                new RouterIntent.Scope(Set.of("i1"), Set.of("o1", "o2")));
+                new RouterIntent.Scope(Set.of("i1"), Set.of("g1", "o1", "o2")));
         advance(2000);
         connect("engine-1").live();
         asks(1, first, 2000L);
@@ -487,7 +585,7 @@ public final class RouterSessionTest {
 
     @Test public void afterTwoSecondsItAsksOneQuestionAtATime() {
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         var first = link.last().body();
         advance(1999);
         assertEquals(1, link.asked.size());
@@ -507,7 +605,7 @@ public final class RouterSessionTest {
 
     @Test public void theFirstAnswerCountsAlsoAfterTheQuestion() {
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         var first = link.last();
         advance(2000);
         var question = link.last();
@@ -517,7 +615,7 @@ public final class RouterSessionTest {
         question.reply().complete(refused("not_received"));
         advance(60_000);
         assertEquals(2, link.asked.size());
-        var quick = session.act("transport", NEXT);
+        var quick = session.act("transport", NEXT, PLAYER);
         advance(1999);
         link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
         advance(60_000);
@@ -528,7 +626,7 @@ public final class RouterSessionTest {
     /** The link gives up on a request after 5 seconds. */
     @Test public void theEndOfTheFirstRequestAddsNoQuestionAndDelaysNone() {
         live();
-        session.act("transport", NEXT);
+        session.act("transport", NEXT, PLAYER);
         var first = link.last();
         advance(3000);
         first.reply().complete(new Reply(Outcome.UNKNOWN, null, null));
@@ -538,7 +636,7 @@ public final class RouterSessionTest {
         advance(1000);
         asks(3, first.body(), 5500L);
 
-        session.act("transport", NEXT);
+        session.act("transport", NEXT, PLAYER);
         first = link.last();
         advance(2000);
         link.last().reply().complete(refused("still_working"));
@@ -553,7 +651,7 @@ public final class RouterSessionTest {
             openings.clear();
             timers.clear();
             live();
-            var ended = session.act("transport", NEXT);
+            var ended = session.act("transport", NEXT, PLAYER);
             var first = link.last();
             advance(2000);
             link.last().reply().complete(refused(code));
@@ -564,7 +662,7 @@ public final class RouterSessionTest {
             assertEquals(code, Step.DONE, ended.getNow(null).step());
         }
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         advance(2000);
         link.last().reply().complete(refused("not_received"));
         assertEquals("it never arrived, and now it never can", Step.NOT_DONE, ended.getNow(null).step());
@@ -576,7 +674,7 @@ public final class RouterSessionTest {
             timers.clear();
             session(true);
             connect("engine-1").live();
-            var ended = session.act("transport", NEXT);
+            var ended = session.act("transport", NEXT, PLAYER);
             var first = new HashMap<>(link.last().body());
             advance(2000);
             if (arrived) link.last().reply().complete(refused("still_working"));
@@ -601,7 +699,7 @@ public final class RouterSessionTest {
             openings.clear();
             timers.clear();
             live();
-            var ended = session.act("transport", NEXT);
+            var ended = session.act("transport", NEXT, PLAYER);
             advance(millis);
             if (millis == 2500) link.last().reply().complete(refused("still_working"));
             int before = link.asked.size();
@@ -615,7 +713,7 @@ public final class RouterSessionTest {
 
     @Test public void whileTheWatchBeginsAnewTheQuestionWaits() {
         live();
-        session.act("transport", NEXT);
+        session.act("transport", NEXT, PLAYER);
         var first = link.last().body();
         advance(1500);
         events.watchEnded("resync_required");
@@ -630,14 +728,14 @@ public final class RouterSessionTest {
     /** It changes nothing, and its schema allows no question. */
     @Test public void nobodyAsksAboutACheck() {
         live();
-        session.act("apply", Map.of("changes", List.of(), "check", true));
+        session.act("apply", Map.of("changes", List.of(), "check", true), RouterIntent.Scope.NONE);
         advance(4999);
         assertEquals(1, link.asked.size());
     }
 
     @Test public void laterTheAppOnlyAsks() {
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         link.lose(false);
         advance(2000);
         refuse(Refusal.UNAVAILABLE, 0);
@@ -653,22 +751,22 @@ public final class RouterSessionTest {
 
     @Test public void afterARestartOrWithoutAConnectionTheWishEndsUnsure() {
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         link.lose(false);
         advance(2000);
         connect("engine-2").live();
         assertEquals(Step.UNSURE, ended.getNow(null).step());
         assertTrue(link.asked.isEmpty());
-        ended = session.act("transport", NEXT);
+        ended = session.act("transport", NEXT, PLAYER);
         link.lose(false);
         for (int i = 0; i < 20; i++) { advance(60_000); if (!openings.get(openings.size() - 1).isDone()) refuse(Refusal.UNAVAILABLE, 0); }
         assertEquals(Step.UNSURE, ended.getNow(null).step());
-        assertEquals("nothing is sent without a connection", Step.NOT_DONE, session.act("transport", NEXT).getNow(null).step());
+        assertEquals("nothing is sent without a connection", Step.NOT_DONE, session.act("transport", NEXT, PLAYER).getNow(null).step());
     }
 
     @Test public void aRefusalKeepsItsReason() {
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         link.last().reply().complete(new Reply(Outcome.REFUSED, null, new RouterWire.Refusal("output_in_use", -1, null, "o1", 0)));
         assertEquals("output_in_use", ended.getNow(null).refusal().code());
         assertEquals("Ended REFUSED", ended.getNow(null).toString());
@@ -678,7 +776,7 @@ public final class RouterSessionTest {
         live();
         events.again();
         assertEquals(Access.WAITING, session.access());
-        assertEquals("what is shown is old", Step.NOT_DONE, session.act("transport", NEXT).getNow(null).step());
+        assertEquals("what is shown is old", Step.NOT_DONE, session.act("transport", NEXT, PLAYER).getNow(null).step());
         assertTrue(link.asked.isEmpty());
         assertEquals(1, link.watches.size());
         advance(5001);
@@ -704,7 +802,7 @@ public final class RouterSessionTest {
     @Test public void leavingStopsEverything() {
         closesAtOnce = false;
         live();
-        var ended = session.act("transport", NEXT);
+        var ended = session.act("transport", NEXT, PLAYER);
         session.stop();
         assertTrue(link.closing);
         assertEquals(Step.UNSURE, ended.getNow(null).step());
@@ -790,10 +888,10 @@ public final class RouterSessionTest {
 
     @Test public void aSliderSendsOnlyTheNewest() {
         live();
-        session.slide("output", Map.of("id", "o1", "percent", 41));
+        session.slide("output", Map.of("id", "o1", "percent", 41), ROOM);
         assertEquals(Map.of("id", "o1", "percent", 41), link.last().body());
         link.lose(false);
-        session.slide("output", Map.of("id", "o1", "percent", 42));
+        session.slide("output", Map.of("id", "o1", "percent", 42), ROOM);
         advance(2000);
         connect("engine-1").live();
         assertTrue(link.asked.isEmpty());
