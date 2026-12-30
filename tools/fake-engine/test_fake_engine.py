@@ -1099,6 +1099,17 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.ask('output', request)['volumes'], {room: 5})
         self.assertEqual(self.state()['outputs'][room]['volume'], 2)
 
+    def test_group_volume_replies_omit_unknown_and_unavailable_rooms(self):
+        self.engine.pretend('out-living', available=False)
+        rooms = ['out-kitchen', 'out-living', 'out-studio']
+        group = self.apply({'kind': 'createGroup', 'name': 'Mixed rooms', 'outputs': rooms})['results'][0]['id']
+        step = {'kind': 'setVolume', 'output': group, 'percent': 20}
+        at = self.ask('state', {})['at']
+        self.assertEqual(self.apply(step, check=True)['results'][0]['volumes'], {'out-kitchen': 20})
+        self.assertEqual(self.ask('state', {})['at'], at)
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 40)
+        self.assertEqual(self.ask('output', {'id': group, 'percent': 20})['volumes'], {'out-kitchen': 20})
+
     def test_only_down_cannot_raise_a_room_or_restore_a_silent_group(self):
         group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
         self.ask('output', {'id': 'out-kitchen', 'percent': 5}, client='other')
