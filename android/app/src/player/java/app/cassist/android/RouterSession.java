@@ -43,7 +43,7 @@ final class RouterSession {
     }
 
     private static final long[] PAUSES_MS = {2_000, 4_000, 8_000, 16_000, 32_000, 60_000};
-    private static final long STEADY_MS = 60_000, AGAIN_MS = 5_000, LONGEST_AGAIN_MS = 30_000, EARLY_MS = 2_000, UPDATE_MS = 15 * 60_000,
+    private static final long STEADY_MS = 60_000, AGAIN_MS = 5_000, LONGEST_AGAIN_MS = 30_000, EARLY_MS = 2_000, SILENT_MS = 2_000, UPDATE_MS = 15 * 60_000,
             LONGEST_MS = TimeUnit.DAYS.toMillis(365);
 
     private final RouterConnection.Connector connector;
@@ -143,27 +143,62 @@ final class RouterSession {
     private final class Wish {
         final RouterAction action;
         final CompletableFuture<Ended> done;
-        boolean sent, waits;
+        /** The wish itself and the question about it: at most one of each is open. */
+        boolean sent, trying, asking;
+        /** The next message has its time. */
+        boolean planned;
+        RouterConnection way;
         Runnable timer = () -> { };
         Wish(RouterAction action, CompletableFuture<Ended> done) { this.action = action; this.done = done; }
 
-        /** Does what the time and the connection allow now. */
-        void go() {
-            if (waits || done.isDone()) return;
+        /** The connection is live, perhaps a new one. */
+        void go() { if (!trying && !asking && !done.isDone() && !(planned && way == link)) step(); }
+
+        private void plan(long millis) {
             timer.run();
+            planned = true;
+            timer = later(millis, this::step);
+        }
+
+        /** Does what the time and the connection allow now. */
+        private void step() {
+            timer.run();
+            planned = false;
             var on = link != null && access == Access.LIVE ? link : null;
             var step = action.now(on == null ? null : on.instance(), now());
             if (step != RouterAction.Step.SEND) { end(step); return; }
-            if (on == null) { timer = later(1000, this::go); return; } // So that it ends in time without a connection too.
-            waits = true;
+            if (on == null) { timer = later(1000, this::step); return; } // So that it ends in time without a connection too.
+            if (way != on) action.newConnection();
+            way = on;
             sent = true;
-            on.ask(action.operation, action.body(now())).thenAccept(reply -> {
-                waits = false;
-                if (done.isDone()) return;
-                var then = action.reply(reply, now());
-                if (then == RouterAction.Step.SEND) timer = later(action.waitMillis(), this::go);
-                else end(then);
+            var body = action.body(now());
+            boolean question = body.containsKey("ask");
+            if (question) asking = true;
+            else {
+                trying = true;
+                if (action.canAsk()) timer = later(SILENT_MS, () -> { action.silent(); step(); });
+            }
+            on.ask(action.operation, body).thenAccept(reply -> {
+                if (question) asking = false; else trying = false;
+                if (!done.isDone()) heard(reply, question);
             });
+        }
+
+        private void heard(RouterLink.Reply reply, boolean question) {
+            // The wish itself is still open. Its own answer says more than a refusal, which can be about the question.
+            if (question && trying && reply.refusal() != null && !aboutTheWish(reply.refusal())) return;
+            var then = action.reply(reply, question, now());
+            if (then != RouterAction.Step.SEND) { end(then); return; }
+            // The link gave up on the wish, and the question goes on as it would.
+            if (!question && (asking || planned && reply.refusal() == null)) return;
+            plan(action.waitMillis());
+        }
+
+        private static boolean aboutTheWish(RouterWire.Refusal refusal) {
+            return refusal.uncertain() || switch (refusal.code()) {
+                case "still_working", "not_received", "rate_limited" -> true;
+                default -> false;
+            };
         }
 
         void end(RouterAction.Step step) {

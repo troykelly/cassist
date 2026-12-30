@@ -2,6 +2,7 @@ package app.cassist.android;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -258,6 +259,19 @@ public final class RouterLinkTest {
             pair.answer(requests.get(i), "{}");
             assertEquals(RouterLink.Outcome.DONE, outcome(asked.get(i)));
         }
+    }
+
+    @Test public void aQuestionAboutAStopLeavesThePlaceOfAStop() throws Exception {
+        var pair = new Pair().connected();
+        for (int i = 0; i < 4; i++) pair.volume(i);
+        var question = Map.<String, Object>of("action", "stop", "output", "o1", "requestId", "r1", "engineInstance", INSTANCE, "ageMs", 6000L, "ask", true);
+        var refused = pair.ask("transport", question).getNow(null);
+        assertNotNull("nothing is sent", refused);
+        assertEquals("rate_limited", refused.refusal().code());
+        var stop = pair.ask("transport", Map.of("action", "stop", "output", "o1", "requestId", "r2", "engineInstance", INSTANCE, "ageMs", 0L));
+        for (int i = 0; i < 4; i++) pair.asked("router.output");
+        pair.answer(pair.asked("router.transport"), "{}");
+        assertEquals(RouterLink.Outcome.DONE, outcome(stop));
     }
 
     @Test public void notMoreMessagesThanTheEngineTakes() throws Exception {

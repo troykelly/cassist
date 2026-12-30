@@ -294,7 +294,6 @@ public final class RouterSessionTest {
     /** Of <code>repeats</code> in api/router/examples.json, what this app does not do yet, or cannot meet. */
     private static final Set<String> NOT_YET = Set.of(
             "It had to wait for a connection", // Without one, a wish ends at once.
-            "Two seconds without an answer",
             "After the own Stop, the older Play is not sent again",
             "After an own newer Play, the older Stop is only asked about, and the person is told",
             "After an own step up, too");
@@ -310,7 +309,7 @@ public final class RouterSessionTest {
             cases++;
         }
         assertTrue("" + left, left.isEmpty());
-        assertTrue(cases >= 9);
+        assertTrue(cases >= 10);
     }
 
     private void repeat(String note, String wish, List<?> steps) {
@@ -353,6 +352,167 @@ public final class RouterSessionTest {
             }
         }
         throw new AssertionError(note);
+    }
+
+    private static Reply refused(String code) { return new Reply(Outcome.REFUSED, null, new RouterWire.Refusal(code, -1, null, null, 0)); }
+
+    /** The question is the last of so many requests: about the same wish, and this old. */
+    private void asks(int count, Map<String, Object> first, long age) {
+        assertEquals(count, link.asked.size());
+        var expected = new HashMap<>(first);
+        expected.put("ask", true);
+        expected.put("ageMs", age);
+        assertEquals("the same id, content and engine", expected, link.last().body());
+    }
+
+    @Test public void afterTwoSecondsItAsksOneQuestionAtATime() {
+        live();
+        var ended = session.act("transport", NEXT);
+        var first = link.last().body();
+        advance(1999);
+        assertEquals(1, link.asked.size());
+        advance(1);
+        asks(2, first, 2000L);
+        advance(30_000);
+        assertEquals("this one is still open", 2, link.asked.size());
+        link.last().reply().complete(refused("still_working"));
+        advance(999);
+        assertEquals(2, link.asked.size());
+        advance(1);
+        asks(3, first, 33_000L);
+        assertFalse(ended.isDone());
+        link.last().reply().complete(new Reply(Outcome.DONE, Map.of("repeated", true), null));
+        assertEquals(Step.DONE, ended.getNow(null).step());
+    }
+
+    @Test public void theFirstAnswerCountsAlsoAfterTheQuestion() {
+        live();
+        var ended = session.act("transport", NEXT);
+        var first = link.last();
+        advance(2000);
+        var question = link.last();
+        first.reply().complete(new Reply(Outcome.DONE, Map.of("changed", false), null));
+        assertEquals(Step.DONE, ended.getNow(null).step());
+        assertEquals(false, ended.getNow(null).reply().get("changed"));
+        question.reply().complete(refused("not_received"));
+        advance(60_000);
+        assertEquals(2, link.asked.size());
+        var quick = session.act("transport", NEXT);
+        advance(1999);
+        link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
+        advance(60_000);
+        assertEquals("an answer in time leaves no question", 3, link.asked.size());
+        assertEquals(Step.DONE, quick.getNow(null).step());
+    }
+
+    /** The link gives up on a request after 5 seconds. */
+    @Test public void theEndOfTheFirstRequestAddsNoQuestionAndDelaysNone() {
+        live();
+        session.act("transport", NEXT);
+        var first = link.last();
+        advance(3000);
+        first.reply().complete(new Reply(Outcome.UNKNOWN, null, null));
+        advance(1500);
+        assertEquals("the question is open", 2, link.asked.size());
+        link.last().reply().complete(refused("still_working"));
+        advance(1000);
+        asks(3, first.body(), 5500L);
+
+        session.act("transport", NEXT);
+        first = link.last();
+        advance(2000);
+        link.last().reply().complete(refused("still_working"));
+        advance(900);
+        first.reply().complete(new Reply(Outcome.UNKNOWN, null, null));
+        advance(100);
+        asks(6, first.body(), 3000L);
+    }
+
+    @Test public void whatIsSaidAboutTheQuestionIsNoRefusalOfTheWish() {
+        for (String code : new String[]{"rate_limited", "forbidden", "outcome_unknown"}) {
+            openings.clear();
+            timers.clear();
+            live();
+            var ended = session.act("transport", NEXT);
+            var first = link.last();
+            advance(2000);
+            link.last().reply().complete(refused(code));
+            assertFalse(code, ended.isDone());
+            advance(1000);
+            assertEquals(code, code.equals("rate_limited") ? 3 : 2, link.asked.size());
+            first.reply().complete(new Reply(Outcome.DONE, Map.of(), null));
+            assertEquals(code, Step.DONE, ended.getNow(null).step());
+        }
+        live();
+        var ended = session.act("transport", NEXT);
+        advance(2000);
+        link.last().reply().complete(refused("not_received"));
+        assertEquals("it never arrived, and now it never can", Step.NOT_DONE, ended.getNow(null).step());
+    }
+
+    @Test public void aNewConnectionRepeatsUnlessItIsKnownToHaveArrived() {
+        for (boolean arrived : new boolean[]{false, true}) {
+            openings.clear();
+            timers.clear();
+            session(true);
+            connect("engine-1").live();
+            var ended = session.act("transport", NEXT);
+            var first = new HashMap<>(link.last().body());
+            advance(2000);
+            if (arrived) link.last().reply().complete(refused("still_working"));
+            link.lose(false);
+            assertFalse(ended.isDone());
+            advance(2000);
+            connect("engine-1").live();
+            if (arrived) asks(1, first, 4000L);
+            else {
+                first.put("ageMs", 4000L);
+                assertEquals(first, link.last().body());
+                advance(1999);
+                assertEquals(1, link.asked.size());
+                advance(1);
+                asks(2, first, 6000L);
+            }
+        }
+    }
+
+    @Test public void leavingEndsTheQuestionsToo() {
+        for (int millis : new int[]{1000, 2000, 2500}) {
+            openings.clear();
+            timers.clear();
+            live();
+            var ended = session.act("transport", NEXT);
+            advance(millis);
+            if (millis == 2500) link.last().reply().complete(refused("still_working"));
+            int before = link.asked.size();
+            session.stop();
+            assertEquals(Step.UNSURE, ended.getNow(null).step());
+            assertTrue(timers.isEmpty());
+            advance(60_000);
+            assertEquals(before, link.asked.size());
+        }
+    }
+
+    @Test public void whileTheWatchBeginsAnewTheQuestionWaits() {
+        live();
+        session.act("transport", NEXT);
+        var first = link.last().body();
+        advance(1500);
+        events.watchEnded("resync_required");
+        advance(1400);
+        assertEquals(1, link.asked.size());
+        link.live();
+        assertEquals("the first one is still open", 1, link.asked.size());
+        advance(100);
+        asks(2, first, 3000L);
+    }
+
+    /** It changes nothing, and its schema allows no question. */
+    @Test public void nobodyAsksAboutACheck() {
+        live();
+        session.act("apply", Map.of("changes", List.of(), "check", true));
+        advance(4999);
+        assertEquals(1, link.asked.size());
     }
 
     @Test public void laterTheAppOnlyAsks() {
