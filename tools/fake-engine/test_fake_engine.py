@@ -1076,6 +1076,21 @@ class Rules(unittest.TestCase):
             self.assertNotIn('code', self.apply({'kind': 'unroute', 'route': incoming}, **self.old('remove')))
             self.assertEqual(self.route(old), (-70 if related else 0, False, None))
 
+    def test_waiting_crossfade_to_a_same_batch_group_records_the_wish(self):
+        old = self.fading()
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': 'in-1', 'to': 'out-garden'}))
+        self.engine.pretend('in-studio', sending=False)
+        self.assertNotIn('code', self.apply(
+            {'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden'], 'ref': 'pair'},
+            {'kind': 'crossfade', 'to': 'ref:pair', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000}))
+        self.assertIsNone(self.route(old)[2])
+        self.now += 1
+        self.engine.pretend('in-studio', sending=True)
+        self.assertEqual(self.route(old)[2], (None, 4000))
+        self.now += 1
+        self.assertNotIn('code', self.apply({'kind': 'unroute', 'from': 'in-studio', 'to': 'out-kitchen'}, **self.old('remove')))
+        self.assertEqual(self.route(old), (-12, False, None))
+
     def test_unrelated_crossfade_does_not_execute_superseded_play(self):
         self.fading()
         self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 20000})
