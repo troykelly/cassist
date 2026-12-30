@@ -293,10 +293,7 @@ public final class RouterSessionTest {
 
     /** Of <code>repeats</code> in api/router/examples.json, what this app does not do yet, or cannot meet. */
     private static final Set<String> NOT_YET = Set.of(
-            "It had to wait for a connection", // Without one, a wish ends at once.
-            "After the own Stop, the older Play is not sent again",
-            "After an own newer Play, the older Stop is only asked about, and the person is told",
-            "After an own step up, too");
+            "It had to wait for a connection"); // A new offline wish is not queued.
 
     @Test public void theSharedRepeats() throws IOException {
         String all = new String(Files.readAllBytes(Paths.get("../../api/router/examples.json")), StandardCharsets.UTF_8), name = "\n  \"client\": [\n";
@@ -309,7 +306,7 @@ public final class RouterSessionTest {
             cases++;
         }
         assertTrue("" + left, left.isEmpty());
-        assertTrue(cases >= 10);
+        assertEquals(13, cases);
     }
 
     private void repeat(String note, String wish, List<?> steps) {
@@ -318,6 +315,11 @@ public final class RouterSessionTest {
         session(true);
         connect("engine-1").live();
         long tap = now;
+        boolean room = steps.stream().anyMatch(each -> {
+            var next = ((Map<?, ?>) each).get("then");
+            return "step_up".equals(next) || "volume".equals(next);
+        });
+        String target = room ? "output" : "input", id = room ? "o1" : "i1";
         int sent = 0;
         CompletableFuture<RouterSession.Ended> ended = null;
         for (Object each : steps) {
@@ -330,7 +332,7 @@ public final class RouterSessionTest {
             }
             long at = tap + Long.parseLong(((WatchJson.Num) step.get("atMs")).token()) * 1_000_000;
             advance((at - now) / 1_000_000);
-            if (ended == null) ended = session.act("transport", Map.of("input", "i1", "action", wish));
+            if (ended == null) ended = session.act("transport", Map.of(target, id, "action", wish));
             if (step.get("sends") instanceof Map<?, ?> sends) {
                 assertEquals(note + " at " + step.get("atMs"), ++sent, link.asked.size());
                 var body = link.last().body();
@@ -345,7 +347,12 @@ public final class RouterSessionTest {
                 connect(which.equals("same") ? "engine-1" : "engine-2").live();
                 sent = 0;
             } else if (step.get("then") instanceof String then) {
-                session.act("transport", Map.of("input", "i1", "action", then));
+                switch (then) {
+                    case "step_up" -> session.act("output", Map.of("id", id, "percent", 45,
+                            "from", Map.of(id, 40), "expect", Map.of(id, "k-1")));
+                    case "volume" -> session.slide("output", Map.of("id", id, "percent", 45));
+                    default -> session.act("transport", Map.of(target, id, "action", then));
+                }
             } else {
                 assertTrue(note, step.containsKey("nothing"));
                 advance(1000); // Without a connection it looks once a second.
@@ -355,6 +362,119 @@ public final class RouterSessionTest {
     }
 
     private static Reply refused(String code) { return new Reply(Outcome.REFUSED, null, new RouterWire.Refusal(code, -1, null, null, 0)); }
+
+    @Test public void aKnownUnsentWishIsDroppedRatherThanAskedAbout() {
+        live();
+        var older = session.act("transport", NEXT);
+        link.last().reply().complete(new Reply(Outcome.NOT_SENT, null, null));
+        link.lose(false);
+        assertFalse(older.isDone());
+        var newer = session.act("transport", Map.of("input", "i1", "action", "stop"));
+        assertEquals(Step.NOT_DONE, older.join().step());
+        assertEquals(Step.NOT_DONE, newer.join().step());
+        advance(2000);
+        connect("engine-1").live();
+        assertTrue(link.asked.isEmpty());
+    }
+
+    @Test public void anInFlightWishKeepsItsAnswerButCannotReplayAfterANewerWish() {
+        live();
+        var older = session.act("transport", NEXT);
+        var first = link.last();
+        session.act("transport", Map.of("input", "i1", "action", "stop"));
+        link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
+        assertFalse(older.isDone());
+        first.reply().complete(new Reply(Outcome.DONE, Map.of("changed", true), null));
+        assertEquals(Step.DONE, older.join().step());
+        assertEquals(2, link.asked.size());
+
+        older = session.act("transport", NEXT);
+        first = link.last();
+        session.act("transport", Map.of("input", "i1", "action", "stop"));
+        link.last().reply().complete(new Reply(Outcome.DONE, Map.of(), null));
+        link.lose(false);
+        advance(2000);
+        connect("engine-1").live();
+        asks(1, first.body(), 2000L);
+        link.last().reply().complete(refused("not_received"));
+        assertEquals(Step.NOT_DONE, older.join().step());
+    }
+
+    @Test public void onlyOverlappingRoomsAndPlayersCount() {
+        live();
+        var sameRoom = new RouterIntent.Scope(Set.of(), Set.of("o1", "o2"));
+        session.act("transport", NEXT, sameRoom);
+        var first = link.last().body();
+        session.act("transport", Map.of("input", "o1", "action", "resume")); // Player IDs are not room IDs.
+        session.act("transport", Map.of("input", "i2", "action", "resume"),
+                new RouterIntent.Scope(Set.of(), Set.of("o3")));
+        link.lose(false);
+        session.slide("output", Map.of("id", "o2", "percent", 45));
+        advance(2000);
+        connect("engine-1").live();
+        assertEquals(3, link.asked.size());
+        var question = new HashMap<>(first);
+        question.put("ask", true);
+        question.put("ageMs", 2000L);
+        assertEquals(question, link.asked.get(0).body());
+        assertFalse(link.asked.get(1).body().containsKey("ask"));
+        assertFalse(link.asked.get(2).body().containsKey("ask"));
+    }
+
+    @Test public void malformedStepMetadataAndOnlyDownDoNotOvertakeSilence() {
+        for (var body : List.<Map<String, Object>>of(
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40)),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", "40"), "expect", Map.of("o1", "k-1")),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o2", "k-1")),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", "")),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", "k-1"), "onlyDown", true))) {
+            openings.clear();
+            timers.clear();
+            live();
+            session.act("transport", Map.of("output", "o1", "action", "stop"));
+            link.lose(false);
+            session.act("output", body);
+            advance(2000);
+            connect("engine-1").live();
+            assertEquals(1, link.asked.size());
+            assertFalse(body.toString(), link.last().body().containsKey("ask"));
+            session.stop();
+        }
+    }
+
+    @Test public void aComplexWriteOnlyOvertakesSilenceInItsSoundMakingScope() {
+        live();
+        var quiet = new RouterIntent.Scope(Set.of(), Set.of("o1"));
+        var loud = new RouterIntent.Scope(Set.of(), Set.of("o2"));
+        session.act("transport", Map.of("output", "o1", "action", "stop"));
+        session.act("transport", Map.of("output", "o2", "action", "stop"));
+        link.lose(false);
+        var both = new RouterIntent.Scope(Set.of(), Set.of("o1", "o2"));
+        session.apply(Map.of("changes", List.of(Map.of("kind", "unroute", "from", "i1", "to", "o1"),
+                Map.of("kind", "route", "from", "i1", "to", "o2"))), new RouterIntent(both, false, loud));
+        advance(2000);
+        connect("engine-1").live();
+        assertEquals(2, link.asked.size());
+        assertFalse(link.asked.get(0).body().containsKey("ask"));
+        assertTrue(link.asked.get(1).body().containsKey("ask"));
+        try {
+            new RouterIntent(quiet, false, loud);
+            throw new AssertionError("Sound-making targets must belong to the affected scope");
+        } catch (IllegalArgumentException expected) { /* Invalid caller metadata. */ }
+    }
+
+    @Test public void aGuardedGroupStepOvertakesSilenceInAMemberRoom() {
+        live();
+        session.act("transport", Map.of("output", "o1", "action", "stop"));
+        var first = link.last().body();
+        link.lose(false);
+        session.act("output", Map.of("id", "g1", "percent", 45, "from", Map.of("o1", 40, "o2", 20),
+                        "expect", Map.of("g1", "g-1", "o1", "k-1", "o2", "k-2", "i1", "i-1")),
+                new RouterIntent.Scope(Set.of("i1"), Set.of("o1", "o2")));
+        advance(2000);
+        connect("engine-1").live();
+        asks(1, first, 2000L);
+    }
 
     /** The question is the last of so many requests: about the same wish, and this old. */
     private void asks(int count, Map<String, Object> first, long age) {

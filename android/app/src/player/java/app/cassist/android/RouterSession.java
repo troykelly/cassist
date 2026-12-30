@@ -124,32 +124,81 @@ final class RouterSession {
 
     /** Sends a wish of a person, and settles it. The future always completes, on the lane. */
     CompletableFuture<Ended> act(String operation, Map<String, Object> wish) {
+        return act(operation, wish, RouterIntent.Scope.NONE);
+    }
+
+    /** Include affected players and rooms not named directly (e.g. rooms reached through a group or bus). */
+    CompletableFuture<Ended> act(String operation, Map<String, Object> wish, RouterIntent.Scope extra) {
+        return actWithIntent(operation, wish, RouterIntent.direct(operation, wish, extra));
+    }
+
+    /** Complex writes need the caller's full scope and effect, including which targets would start, move or rise. */
+    CompletableFuture<Ended> apply(Map<String, Object> wish, RouterIntent intent) {
+        if (intent == null || wish.containsKey("check") || wish.containsKey("ask"))
+            throw new IllegalArgumentException("Expected a scoped router write");
+        return actWithIntent("apply", wish, intent);
+    }
+
+    private CompletableFuture<Ended> actWithIntent(String operation, Map<String, Object> wish, RouterIntent intent) {
+        if (operation.equals("apply") && intent == null && !wish.containsKey("check"))
+            throw new IllegalArgumentException("Router changes require intent");
+        var older = overtake(intent);
         var done = new CompletableFuture<Ended>();
         if (link == null || access != Access.LIVE) {
             done.complete(new Ended(RouterAction.Step.NOT_DONE, null, null));
-            return done;
+        } else {
+            var next = new Wish(new RouterAction(operation, wish, link.instance(), now()), done, intent);
+            wishes.add(next);
+            next.go();
         }
-        var next = new Wish(new RouterAction(operation, wish, link.instance(), now()), done);
-        wishes.add(next);
-        next.go();
+        for (var one : older) one.dropIfUnsent();
         return done;
     }
 
     /** A step of a slider: only the newest counts, so it has no id and is never sent again. */
-    void slide(String operation, Map<String, Object> value) { if (link != null && access == Access.LIVE) link.ask(operation, value); }
+    void slide(String operation, Map<String, Object> value) { slide(operation, value, RouterIntent.Scope.NONE); }
+
+    void slide(String operation, Map<String, Object> value, RouterIntent.Scope extra) {
+        var intent = RouterIntent.direct(operation, value, extra);
+        if (!operation.equals("output") || intent == null || value.containsKey("from") || value.containsKey("expect"))
+            throw new IllegalArgumentException("Expected an absolute slider volume");
+        var older = overtake(intent);
+        if (link != null && access == Access.LIVE) link.ask(operation, value);
+        for (var one : older) one.dropIfUnsent();
+    }
+
+    private List<Wish> overtake(RouterIntent newer) {
+        if (newer == null || wishes.isEmpty()) return List.of();
+        var older = List.copyOf(wishes);
+        for (var one : older) if (one.intent != null && one.intent.overtakenBy(newer)) one.action.overtake();
+        return older;
+    }
 
     // Wishes
 
     private final class Wish {
         final RouterAction action;
         final CompletableFuture<Ended> done;
+        final RouterIntent intent;
         /** The wish itself and the question about it: at most one of each is open. */
         boolean sent, trying, asking;
         /** The next message has its time. */
         boolean planned;
         RouterConnection way;
         Runnable timer = () -> { };
-        Wish(RouterAction action, CompletableFuture<Ended> done) { this.action = action; this.done = done; }
+        Wish(RouterAction action, CompletableFuture<Ended> done, RouterIntent intent) {
+            this.action = action;
+            this.done = done;
+            this.intent = intent;
+        }
+
+        private boolean dropIfUnsent() {
+            if (!done.isDone() && !trying && !asking && action.overtakenBeforeSending()) {
+                end(RouterAction.Step.NOT_DONE);
+                return true;
+            }
+            return false;
+        }
 
         /** The connection is live, perhaps a new one. */
         void go() { if (!trying && !asking && !done.isDone() && !(planned && way == link)) step(); }
@@ -162,6 +211,7 @@ final class RouterSession {
 
         /** Does what the time and the connection allow now. */
         private void step() {
+            if (dropIfUnsent()) return;
             timer.run();
             planned = false;
             var on = link != null && access == Access.LIVE ? link : null;
@@ -189,6 +239,7 @@ final class RouterSession {
             if (question && trying && reply.refusal() != null && !aboutTheWish(reply.refusal())) return;
             var then = action.reply(reply, question, now());
             if (then != RouterAction.Step.SEND) { end(then); return; }
+            if (dropIfUnsent()) return;
             // The link gave up on the wish, and the question goes on as it would.
             if (!question && (asking || planned && reply.refusal() == null)) return;
             plan(action.waitMillis());
