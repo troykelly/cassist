@@ -1040,6 +1040,23 @@ class Rules(unittest.TestCase):
         self.apply({'kind': 'setRoute', 'route': id, 'gain': -10})
         self.assertEqual(self.route(id), (-10, False, None))
 
+    def test_only_late_removal_holds_the_outgoing_gain(self):
+        for batch in (False, True):
+            for age, line, gain in ((0, None, 0), (0, ('ws', 4000), 0), (3000, None, 0), (5000, None, -70), (None, None, -70), (12000, None, -70)):
+                with self.subTest(batch=batch, age=age, line=line):
+                    self.setUp()
+                    old = self.fading()
+                    incoming = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 5000})['results'][0]['id']
+                    self.now += 4
+                    changes = [{'kind': 'unroute', 'route': incoming}]
+                    if batch:
+                        changes.append({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5})
+                    body = {'changes': changes, 'requestId': 'remove', 'engineInstance': self.engine.instance}
+                    if age is not None:
+                        body['ageMs'] = age
+                    self.assertNotIn('code', self.ask('apply', body, line=line))
+                    self.assertEqual(self.route(old), (gain, False, None))
+
     def test_a_crossfade_takes_its_time(self):
         old = self.fading()
         new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000})['results'][0]['id']

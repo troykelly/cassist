@@ -676,7 +676,7 @@ class Engine(lines.Setup, listing.Listing):
             try:
                 def guard(new=None):
                     # A list of quiet changes can restore a muted line without its mute.
-                    if new is not None and self._raises_route(new):
+                    if new is not None and self._raises_route(new, age > AGE_MS or keep and asked['ageMs'] is None, line, wished, late or age >= 100):
                         if keep and asked['ageMs'] is None:
                             raise Refused('invalid_request', 'ageMs')
                         if age > AGE_MS:
@@ -689,7 +689,7 @@ class Engine(lines.Setup, listing.Listing):
                            for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
                         raise Refused('newer_command')
 
-                if (operation == 'apply' and not unsafe and not body.get('check') and len(changes) > 1
+                if (operation == 'apply' and not unsafe and not body.get('check') and (len(changes) > 1 or any(r['fade'] and r['_fade']['end'] for r in self.data['routes'].values()))
                         and (line or late or age >= 100 or keep and asked['ageMs'] is None)):
                     answer = self._apply(body, client, name, guard)
                 else:
@@ -798,14 +798,17 @@ class Engine(lines.Setup, listing.Listing):
         if RIGHTS.index(right) > RIGHTS.index(self.right):
             raise Refused('forbidden')
 
-    def _raises_route(self, new):
+    def _raises_route(self, new, expired, line, wished, delayed):
         for id, route in new['routes'].items():
             old = self.data['routes'].get(id)
             if not route['mute'] and (not old or old['mute']):
                 return True
             if old and self._sounds(new, route) and self._gain(route) > self._gain(old):
                 if old['fade'] and old['_fade']['end'] and not route['fade']:
-                    route['gain'] = self._gain(old)  # Keep the outgoing side where it was.
+                    if expired or any(there[1] > line[1] if line and there and there[0] == line[0] else delayed and when > wished
+                                      for thing in (old['to'], ('gain', id), ('gain', old['_fade']['pair']))
+                                      for when, there in self.last.get(thing, {}).values()):
+                        route['gain'] = self._gain(old)
                 else:
                     return True
         return False
