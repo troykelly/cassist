@@ -82,7 +82,17 @@ test('one button stands out on each page, and it is the right one',()=>{
 
 test('an uncertain result replaces stale billing choices with one marked status check',()=>{
   assert.match(text(billingPage(states.unsure,mark,{code:'unsure'})),/please do not pay or change your card/);
-  for (const code of ['confirming','two','unavailable','changed','unsure','unknown']) {
+  const unavailable=/Stripe unavailable .*your payment may have gone through: please do not pay again/;
+  const notices={
+    confirming:/Confirming payment .*Your payment is still being confirmed\. Please do not pay again/,
+    two:/Two plans need attention .*at least one is not paid/,
+    unavailable,
+    changed:/Plans changed .*nothing was ended/,
+    unsure:/Cancellation not confirmed .*please do not pay or change your card/,
+    unknown:unavailable,
+  };
+  for (const [code,notice] of Object.entries(notices)) {
+    assert.match(text(billingPage(states.none,mark,{code})),notice,code);
     for (const [state,view] of Object.entries(states)) for (const chosen of [null,'month','year']) {
       const page=billingPage(view,mark,{code},chosen);
       const label=`${state}/${code}/${chosen??'no plan'}`;
