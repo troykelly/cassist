@@ -220,10 +220,11 @@ async fn independent_osc_bytes_control_volume_and_receive_complete_feedback() {
         received.into_iter().all(|seen| seen),
         "complete initial state"
     );
-    assert_eq!(
-        feedback.try_recv(&mut bytes).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock,
-        "no extra initial-state feedback packet"
+    assert!(
+        timeout(Duration::from_millis(100), feedback.recv_from(&mut bytes))
+            .await
+            .is_err(),
+        "no extra initial-state feedback packet during quiet window"
     );
 
     peer.send(SET_HALF).await.unwrap();
@@ -240,6 +241,14 @@ async fn independent_osc_bytes_control_volume_and_receive_complete_feedback() {
     assert!(matches!(parsed[0].messages[0].args.as_slice(), [Arg::Float(value)] if *value == 0.5));
     assert_eq!(*house.volume.lock().unwrap(), 0.5);
     assert_eq!(*house.told.lock().unwrap(), [0.5]);
+    // Hold a bounded quiet window after the change: one matching packet must not
+    // conceal a duplicate or unrelated feedback datagram queued just afterward.
+    assert!(
+        timeout(Duration::from_millis(100), feedback.recv_from(&mut bytes))
+            .await
+            .is_err(),
+        "no second changed-phase packet during quiet window"
+    );
 }
 
 /// In the name of a controller, somebody asks for the whole state a thousand times a second.
