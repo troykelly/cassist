@@ -12,6 +12,7 @@ import app.cassist.android.RouterLink.Outcome;
 import app.cassist.android.RouterLink.Reply;
 import app.cassist.android.RouterSession.Access;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -299,7 +300,7 @@ public final class RouterSessionTest {
             "After an own step up, too");
 
     @Test public void theSharedRepeats() throws IOException {
-        String all = Files.readString(Paths.get("../../api/router/examples.json")), name = "\n  \"client\": [\n";
+        String all = new String(Files.readAllBytes(Paths.get("../../api/router/examples.json")), StandardCharsets.UTF_8), name = "\n  \"client\": [\n";
         int start = all.indexOf(name) + name.length(), cases = 0;
         var left = new HashSet<>(NOT_YET);
         for (String line : all.substring(start, all.indexOf("\n  ]", start)).split(",?\n")) {
