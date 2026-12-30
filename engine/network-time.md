@@ -161,9 +161,12 @@ neighbour over virtual network cards.
   the previous time can still be `Holding`, for 30 s at most.
   If the same grandmaster comes back in that time, all goes on as before.
 - **Transmit timestamps** are matched by payload on a fresh, dedicated socket configured for one
-  software transmit timestamp per send. Payloads with unresolved completions are never sent again
-  on that socket, even after a link error. If the 64-entry retirement list overflows, the follower
-  stops timestamped sends until started on a new socket; normal holdover and expiry still apply.
+  software transmit timestamp per send. The 64-entry list prevents reuse of recent unresolved
+  payloads even after a link error. A late completion within the timestamp age limit removes its
+  entry without updating the clock. Overflow discards the oldest entry without stopping sends.
+  Request payloads repeat only after at least 65,536 seconds. The one-second software timestamp
+  age limit rejects completions from a previous wrap unless the wall clock changed enough to make
+  the old timestamp appear recent. Response payloads also contain the request's receive time.
   Each drain reads at most eight records, including records without timestamps.
 - **The error** is made of the way to the neighbour, of what a time stamp can be off, and of the
   measurements that lie furthest from the line. How far the kernel's time stamps are off is set to 5 us.

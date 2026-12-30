@@ -15,6 +15,7 @@ use crate::io::RawTime;
 use cassist_raw_ethernet::{Sent, Socket, Stamp};
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use std::{
+    collections::VecDeque,
     io,
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -136,12 +137,11 @@ struct Runner {
 
 /// At most one peer-delay request and one response await timestamps. A response follow-up
 /// needs no timestamp. With only one software TX stamp per send, consuming its completion
-/// resolves the payload. Never reuse a payload whose completion was not consumed.
+/// resolves the payload. Keep a bounded history of recent unresolved sends.
 #[derive(Default)]
 struct Pending {
     live: [Option<([u8; PEER_BYTES], u64)>; 2],
-    retired: Vec<[u8; PEER_BYTES]>,
-    blocked: bool,
+    retired: VecDeque<[u8; PEER_BYTES]>,
 }
 
 impl Pending {
@@ -169,19 +169,24 @@ impl Pending {
 
     fn retire(&mut self, frame: [u8; PEER_BYTES]) {
         if self.retired.len() == RETIRED_LIMIT {
-            self.blocked = true;
-        } else {
-            self.retired.push(frame);
+            self.retired.pop_front();
         }
+        self.retired.push_back(frame);
     }
 
     fn complete(&mut self, bytes: &[u8], now: u64) -> bool {
         self.expire(now);
-        Self::slot(bytes).is_some_and(|index| {
+        let live = Self::slot(bytes).is_some_and(|index| {
             self.live[index]
                 .take_if(|(sent, _)| bytes.starts_with(sent))
                 .is_some()
-        })
+        });
+        if !live {
+            if let Some(index) = self.retired.iter().position(|sent| bytes.starts_with(sent)) {
+                self.retired.remove(index);
+            }
+        }
+        live
     }
 
     fn sent(
@@ -192,9 +197,7 @@ impl Pending {
     ) -> io::Result<bool> {
         self.expire(now);
         let index = Self::slot(frame);
-        if index
-            .is_some_and(|i| self.blocked || self.live[i].is_some() || self.retired.contains(frame))
-        {
+        if index.is_some_and(|i| self.live[i].is_some() || self.retired.contains(frame)) {
             return Ok(false);
         }
         match send() {
@@ -306,12 +309,12 @@ impl Runner {
                 let Some(bytes) = frame.get(ETHERNET..length) else {
                     return Ok(());
                 };
-                if !self.pending.complete(bytes, RawTime::now().ns()) {
-                    return Ok(());
-                }
                 let Some(at) = local(stamp)? else {
                     return Ok(());
                 };
+                if !self.pending.complete(bytes, RawTime::now().ns()) {
+                    return Ok(());
+                }
                 after = self.follower.sent(bytes, at).or(after);
                 Ok(())
             },
@@ -474,18 +477,48 @@ mod tests {
             assert!(!pending.complete(&first, FETCH_MOST_NS + 1));
             assert!(pending.complete(&second, FETCH_MOST_NS + 2));
         }
-        let mut pending = Pending::default();
-        for seq in 0..=RETIRED_LIMIT {
-            assert!(pending
-                .sent(&question(port, seq as u16), 0, || Ok(()))
+    }
+
+    #[test]
+    fn timestamped_sends_recover_after_sustained_loss() {
+        use super::super::message::question;
+        let port = Port {
+            clock: [1; 8],
+            number: 1,
+        };
+        const SECOND: u64 = 1_000_000_000;
+        for (send_error, abandon) in [(false, false), (false, true), (true, false)] {
+            let mut pending = Pending::default();
+            for seq in 0..1000 {
+                let request = question(port, seq);
+                let result = pending.sent(&request, u64::from(seq) * SECOND, || {
+                    if send_error {
+                        Err(io::Error::other("link unavailable"))
+                    } else {
+                        Ok(())
+                    }
+                });
+                if send_error {
+                    assert!(result.is_err());
+                } else {
+                    assert!(result.unwrap());
+                }
+                if abandon {
+                    pending.abandon();
+                }
+            }
+            let now = 1000 * SECOND;
+            let recent = question(port, 999);
+            assert!(!pending
+                .sent(&recent, now, || panic!("sent ambiguous bytes"))
                 .unwrap());
-            pending.abandon();
+            assert_eq!(pending.retired.len(), RETIRED_LIMIT);
+            let fresh = question(port, 1000);
+            assert!(pending.sent(&fresh, now, || Ok(())).unwrap());
+            assert!(!pending.complete(&recent, now + 1));
+            assert_eq!(pending.retired.len(), RETIRED_LIMIT - 1);
+            assert!(pending.complete(&fresh, now + 2));
         }
-        assert!(!pending
-            .sent(&question(port, u16::MAX), 0, || panic!(
-                "retirement overflow must fail closed"
-            ))
-            .unwrap());
     }
 
     fn system(words: &str) {
