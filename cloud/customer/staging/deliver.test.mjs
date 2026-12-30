@@ -6,7 +6,7 @@ import test from 'node:test';
 import {bindings,compatibility,difference,files,green,pattern,recording,run,settings,whole,worker,zone} from './deliver.mjs';
 import {createSite,host} from './site.mjs';
 
-const css=await readFile(new URL('../static/portal.css',import.meta.url),'utf8'), good=createSite({environment:'staging',css}), id=n=>`${String(n).repeat(8)}-1111-4111-8111-111111111111`;
+const css=await readFile(new URL('./staging.css',import.meta.url),'utf8'), good=createSite({environment:'staging',css}), id=n=>`${String(n).repeat(8)}-1111-4111-8111-111111111111`;
 const code=files.map(([name,,type])=>({name,type,text:name.endsWith('.css')?css:'code'})), old=request=>new Response('old '+new URL(request.url).pathname), alien={id:'r9',pattern:'other.invalid/*',script:'other'};
 const base='/accounts/A/workers/scripts', ours=`${base}/${worker}`, self=`/accounts/A/workers/workers/${worker}`, routes='/zones/Z/workers/routes';
 

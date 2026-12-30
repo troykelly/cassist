@@ -16,7 +16,7 @@ import {host,page,policy,transport} from './site.mjs';
 
 export const worker='cassist-portal-staging', zone='cassist.app', pattern=`${host}/*`, repository='troykelly/cassist';
 export const compatibility='2026-12-01', bindings=[{type:'plain_text',name:'CASSIST_ENVIRONMENT',text:'staging'}];
-export const files=[['staging/worker.mjs','./worker.mjs','application/javascript+module'],['staging/site.mjs','./site.mjs','application/javascript+module'],['static/portal.css','../static/portal.css','text/plain']];
+export const files=[['staging/worker.mjs','./worker.mjs','application/javascript+module'],['staging/site.mjs','./site.mjs','application/javascript+module'],['staging/staging.css','./staging.css','text/plain']];
 export const settings={logpush:false,tail_consumers:[],observability:{enabled:false,head_sampling_rate:0,redact_query_string:true,
   logs:{enabled:false,head_sampling_rate:0,invocation_logs:false,persist:false},traces:{enabled:false,head_sampling_rate:0,persist:false}}};
 const id=/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, need=(good,reason)=>{if (!good) throw Error(reason);};

@@ -184,8 +184,11 @@ from there.
   touches only plans of ours without any paid time left, read from Stripe at that moment, and
   only those that he was shown. The open bill is made void first, then the plan ends at
   once, then Stripe is read again. The row notes it before the first step. If it breaks off,
-  the page says "not certain yet", nothing is for sale, and the next use or Stripe's own
-  event finishes it. A bill that is paid in part or being paid stops it before anything is
+  the immediate reply says "Cancellation not confirmed". The plan page then says
+  "We are not certain yet". Both warn against payment or a card change. The next
+  use or Stripe's own event finishes the check. Except for rate limits, an error
+  replaces the previous choices with "Refresh plan status" so that stale choices
+  cannot start a new purchase. A bill that is paid in part or being paid stops it before anything is
   done. Directly before a plan ends it is read once more, so one that he pays for meanwhile
   stays: a test pays at every single call. **A gap remains** between
   that reading and the end: a payment that goes through exactly there. **Before the first

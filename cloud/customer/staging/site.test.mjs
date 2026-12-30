@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import {createSite,host,page,policy} from './site.mjs';
 
-const css=await readFile(new URL('../static/portal.css',import.meta.url),'utf8'), origin=`https://${host}`, site=createSite({environment:'staging',css});
+const css=await readFile(new URL('./staging.css',import.meta.url),'utf8'), origin=`https://${host}`, site=createSite({environment:'staging',css});
 const ask=(path,init)=>site(new Request(origin+path,init));
 
 test('the page says that it is staging, sells nothing, and loads only our own style sheet',async()=>{

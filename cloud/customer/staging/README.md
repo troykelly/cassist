@@ -12,7 +12,7 @@ Nothing here is for customers, and production has no configuration here.
 | [`site.mjs`](site.mjs) | The answers. No answer repeats anything of the request |
 | [`worker.mjs`](worker.mjs) | What Cloudflare runs |
 | [`check-runtime.mjs`](check-runtime.mjs) | Sends marked values through Cloudflare's local runtime and looks for them in what it prints and answers. CI runs it on the files that go out |
-| [`deliver.mjs`](deliver.mjs) | Host, Worker and settings as constants; delivers, compares, goes back. The style sheet that it also sends is the portal's own, [`portal.css`](../static/portal.css), and is not on the owner's list |
+| [`deliver.mjs`](deliver.mjs) | Host, Worker and settings as constants; delivers, compares, goes back. It sends [`staging.css`](staging.css) as the only style sheet, served at `/portal.css`. The staging sheet preserves the original screen independently of billing design changes |
 | [`begin.mjs`](begin.mjs) | Makes the empty Worker once, and the workflow's key |
 
 ## Delivery

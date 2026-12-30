@@ -12,155 +12,115 @@ const html=(parts,...values)=>new Markup(parts.reduce((out,part,i)=>{
 }));
 
 const plans=Object.freeze({
-  year:Object.freeze({name:'Annual',price:'US$40',per:'per year',note:'Saves US$8 a year compared with monthly',paid:'paid annually'}),
-  month:Object.freeze({name:'Monthly',price:'US$4',per:'per month',note:'Billed each month',paid:'paid monthly'}),
+  year:Object.freeze({name:'Annual',price:'US$40',per:'per year',paid:'paid annually'}),
+  month:Object.freeze({name:'Monthly',price:'US$4',per:'per month',paid:'paid monthly'}),
 });
 const day=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'});
 const date=time=>html`<time datetime="${new Date(time).toISOString()}">${day.format(time)}</time>`;
 
-const shapes={
-  brand:'M3 9v6M7.5 5.5v13M12 2.5v19M16.5 5.5v13M21 9v6',
-  billing:'M4 5h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 10h20M5 16h5',
-  shield:'M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6',
-  check:'M5 12l5 5L20 7',
-  arrow:'M8 5l7 7-7 7',
-  back:'M15 5l-7 7 7 7',
-  refresh:'M20 12A8 8 0 1 1 17 6l2 2M20 3v6h-6',
-  warn:'M12 3l10 18H2ZM12 9v5M12 17.5v.1',
-  clock:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 6v7l4 2',
-  lock:'M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 10V7a4 4 0 0 1 8 0v3',
-  end:'M6 6l12 12M18 6L6 18',
-  leave:'M10 4H5v16h5M9 12h12M17 8l4 4-4 4',
-};
-// Pictures only repeat what the text beside them says.
-const icon=name=>html`<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${shapes[name]}"/></svg>`;
-
-// mark: of the session that made the page, see billing-http.mjs. Every form carries it, but
-// not the one for signing out: that must never be refused, and ends only this session.
 const field=mark=>html`<input type="hidden" name="mark" value="${mark}">`;
-const button=(action,label,{mark,kind='primary',shape='arrow'}={})=>html`<form method="post" action="${action}">${mark?field(mark):''}
-<button class="${kind}">${icon(shape)}<span>${label}</span></button></form>`;
-const link=(href,label,{kind='outline',shape='arrow'}={})=>html`<a class="button ${kind}" href="${href}">${icon(shape)}<span>${label}</span></a>`;
-const note=(kind,title,text,id='note')=>html`<section class="note ${kind}" aria-labelledby="${id}">${icon(kind==='bad'?'warn':'clock')}<div><h2 id="${id}">${title}</h2><p>${text}</p></div></section>`;
-const local=html`<p class="quiet">Using Cassist at home needs no plan.</p>`;
+const submit=(label,kind)=>html`<button class="${kind}"><span>${label}</span></button>`;
+const post=(action,label,mark,kind='primary')=>html`<form method="post" action="${action}">${mark?field(mark):''}${submit(label,kind)}</form>`;
+const link=(href,label,kind='primary')=>html`<a class="button ${kind}" href="${href}"><span>${label}</span></a>`;
+const refresh=(mark,kind,label='Refresh plan status')=>post('/billing/refresh',label,mark,kind);
+const manage=(mark,label='Manage or cancel in Stripe')=>post('/billing/manage',label,mark);
+const endLink=(count,kind)=>count?link('/billing/end',count>2?`Review ${count} unpaid plans`:count===2?'End both plans':'End the unpaid plan',kind):'';
+const local=html`<p class="local">Local use is free without an account.</p>`;
 
-// signedIn: with the menu. Without it, nothing on the page tells whether somebody is.
-function page({title,signedIn=true,body}) {
-  const menu=signedIn?html`<nav aria-label="Portal"><a href="/billing" aria-current="page">${icon('billing')}<span>Billing</span></a>
-${button('/_auth/logout','Sign out',{kind:'plain',shape:'leave'})}</nav>`:'';
+function page({title,body,signedIn=true,section='Customer portal',notice='',sheet=false,tone='bad'}) {
+  const menu=signedIn?html`<nav aria-label="Portal"><a href="/billing" aria-current="page">Billing</a>${post('/_auth/logout','Sign out',null,'plain')}</nav>`:'';
   return `<!doctype html>\n${html`<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="dark"><title>${title} · Cassist</title><link rel="stylesheet" href="/portal.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light"><title>${title} · Cassist</title><link rel="stylesheet" href="/portal.css"></head>
 <body><a class="skip" href="#main">Skip to content</a>
-<header><a class="brand" href="/"><span>${icon('brand')}</span>Cassist</a><p>Customer portal</p>${menu}</header>
-<main id="main" tabindex="-1">${body}</main></body></html>`.text}\n`;
+<header><a class="brand" href="/">Cassist</a><p>Customer portal</p>${menu}</header>
+<main id="main" tabindex="-1" class="${sheet?'sheet':tone}"><p class="section">${section}</p><h1>${title}</h1>${notice}${body}</main>
+<footer><b>Cassist</b> Customer portal</footer></body></html>`.text}\n`;
 }
 
-const included=html`<section class="card" aria-labelledby="included"><h2 id="included">${icon('shield')}What’s included</h2>
-<ul><li>${icon('check')}Check your Cassist system from anywhere</li><li>${icon('check')}Control speakers, sources, mixes and sessions</li></ul>
-<p class="quiet rule">You cannot listen from elsewhere: sound stays on your home network. Using Cassist at home needs no plan.</p></section>`;
+// One equivalent for the two paths. Text labels reflow independently of the lines.
+const boundary=html`<div class="boundary" role="img" aria-label="From away, commands reach the Cassist engine at home. Sound goes from the home engine to your speakers, not to your remote device.">
+<div aria-hidden="true"><small>Away</small><b>You</b><strong>Commands</strong></div>
+<div aria-hidden="true"><small>At home</small><b>Cassist engine</b><strong>Sound → speakers</strong>No audio sent back</div></div>`;
 
-const heading=(title,text)=>html`<div class="title"><h1>${title}</h1>${text?html`<p>${text}</p>`:''}</div>`;
+function subscription(state,mark,chosen,notice) {
+  const started=state==='started', secondary=started || notice;
+  return page({sheet:true,section:'Subscription',title:'Remote access',notice,body:html`
+${started && !notice?html`<h2 class="flag">We have not seen a payment yet</h2><p>Already paid? Refresh first. Not paid? Choose a plan below. Cassist checks with Stripe first so you do not pay twice.</p>`:''}
+${secondary?refresh(mark,notice?'outline':'primary'):''}
+<div class="spread"><div><h2>Control from away.<br>Listen at home.</h2>
+<p>Check your system and control speakers, sources, mixes and sessions from away.</p>${boundary}
+<p class="limits">Local use is free without an account. No remote listening.</p></div>
+<form method="post" action="/billing/buy" autocomplete="off">${field(mark)}<fieldset><legend>Choose your plan</legend>
+${Object.entries(plans).map(([value,plan])=>html`<label><input type="radio" name="plan" value="${value}"${value===chosen?html` checked`:''}>${plan.name}<strong>${plan.price} ${plan.per}</strong></label>`)}</fieldset>
+<p>Review and pay in Stripe. Remote access starts after Cassist confirms your plan. Cancel anytime and keep access through the paid period.</p>
+${submit('Continue to Stripe',secondary?'outline':'primary')}</form></div>`});
+}
 
-// unsure: a payment may have gone through that is not known here yet. Then the button that
-// looks for it stands out, and the one for buying does not.
-// Followed in Stripe's sandbox: a new card is not charged at once, but at the next try.
 const again='Update your payment method in Stripe. Stripe then tries the payment again; that can take up to a few days. Remote access comes back as soon as it is paid.';
-const ending=(kind,count)=>link('/billing/end',count>1?'End both plans':'End the unpaid plan',{kind,shape:'end'});
-
-// blocked: too many tries, so no button stands out: each would be refused.
-function choose(state,mark,chosen,failed,blocked) {
-  const waiting=state==='started', unsure=waiting || failed;
-  return html`${waiting && !failed?note('wait','We have not seen a payment yet','Already paid? Press “Refresh plan status”. Not paid? Choose a plan below. We ask Stripe first, so you do not pay twice.'):''}
-${unsure?button('/billing/refresh','Refresh plan status',{mark,kind:blocked?'outline':'primary',shape:'refresh'}):''}
-<div class="columns"><form class="card" method="post" action="/billing/buy">${field(mark)}<fieldset><legend><h2>Choose your plan</h2></legend>
-${Object.entries(plans).map(([value,plan])=>html`<label class="plan"><input type="radio" name="plan" value="${value}"${value===chosen?html` checked`:''}><span><b>${plan.name}</b>
-<strong>${plan.price} <small>${plan.per}</small></strong><em>${plan.note}</em></span></label>`)}</fieldset>
-<button class="${unsure || blocked?'outline':'primary'}">${icon('arrow')}<span>Continue to Stripe</span></button>
-<p class="quiet">You review and pay on Stripe’s page. Remote access starts when Cassist has confirmed your plan. You can cancel at any time and keep it to the end of the time you paid for.</p></form>
-${included}</div>`;
-}
-
-const both=(...buttons)=>html`<div class="actions">${buttons}</div>`;
-const manage=(mark,label='Manage or cancel in Stripe')=>button('/billing/manage',label,{mark});
-const retry=mark=>button('/billing/refresh','Refresh plan status',{mark,kind:'outline',shape:'refresh'});
-
-function running({state,plan,until,failed,other,end},mark) {
-  const {price,per,paid}=plans[plan];
-  // After a declined payment Stripe can name a plan that is not paid. Show no price then.
-  if (failed && state==='renewing') return html`${note('bad','Payment didn’t go through',`Your last paid time has ended. Remote access will be switched off within two hours. ${again}`)}
-${both(manage(mark,'Update payment in Stripe'),retry(mark),end?ending('outline',1):'')}${local}`;
-  // Only a change of plan can do this. He may not want it any more, so there is no advice.
-  if (failed) return html`${note('bad','A change of your plan was not paid',html`Remote access stays on until ${date(until)}, the end of the time you have paid for. A new card pays for that change.`)}
-${both(manage(mark),retry(mark))}${local}`;
-  const leaving=state==='ending', renewing=state==='renewing';
-  return html`<div class="columns"><section class="card" aria-labelledby="plan"><h2 id="plan">${icon('billing')}Remote access</h2>
-<p class="state ${leaving?'':'good'}">${leaving?html`Active until ${date(until)} · will not renew`:renewing?'Active · renewing now':`Active · ${paid}`}</p>
-<p class="price">${price} <small>${per}</small></p>
-${leaving?'':html`<dl><dt>${renewing?'Paid until':'Next renewal'}</dt><dd>${date(until)}</dd></dl>`}
-${leaving?html`<p>This plan was cancelled and will not renew. Changed your mind? You can still keep it.</p>`:
-  renewing?html`<p>Your next payment is due now. There is nothing to do.</p>`:''}
+function ledger(view,mark,notice) {
+  const {state,twice,until,failed,other}=view, count=view.end?.split(',').length??0;
+  const entry=(title,body,category='Payment',tone='bad')=>page({title,section:`Billing / ${category}`,notice,tone,body:html`${body}${local}`});
+  const retry=refresh(mark,'outline');
+  if (state==='unsure') return entry('We are not certain yet',html`<p><b>You asked us to end a plan, and Stripe has not confirmed it yet. Until then, please do not pay or change your card. Look again in a few minutes.</b></p>${refresh(mark,'primary','Look again')}`,'Cancellation');
+  // A new card could pay open bills across subscriptions. Never offer Stripe or buying here.
+  if (twice==='owed') {
+    const paid=state==='active' || state==='ending';
+    const access=paid?html`Remote access stays on until ${date(until)}.`:state==='renewing'?
+      'Your last paid time has ended. Remote access will be switched off within two hours.':'Remote access is off.';
+    const heading=count>2?`${count} unpaid plans`:count===2?'Two unpaid plans':'Plans need attention';
+    const scope=count>2?`these ${count} plans`:count===2?'both plans':'this plan';
+    return entry(heading,html`<p><b>${access}</b></p>
+${count?html`<p>${count>2?'Review each eligible unpaid plan.':count===2?'Review both unpaid plans before ending them.':'Review the unpaid plan eligible to end before ending it.'} Ending ${scope} is immediate and cannot be undone.</p>`:''}
+${endLink(count,'primary')}`,'Plan overlap');
+  }
+  if (twice) return entry('You have two plans',html`<p>Both renew. Stripe shows both prices and dates. Cancel the one that you do not want there. It runs to the end of its paid time and won’t charge again. Nothing is paid back.</p><p>Remote access stays on as long as one plan is paid.</p>${manage(mark,'See both plans in Stripe')}`,'Plan overlap','pending');
+  if (state==='confirming') return entry('Confirming your plan',html`<p>Stripe is still confirming payment. Please do not pay again. This can take a few minutes, or longer with some banks.</p><p>Remote access stays off until your plan is confirmed.</p>${refresh(mark)}`,'Payment','pending');
+  // Never name or price a declined change, or call renewal grace paid time.
+  if (state==='unpaid' || (failed && state==='renewing')) {
+    const off=state==='unpaid';
+    return entry(off?'Remote access off':'Payment didn’t go through',html`<p><b>${off?'Payment didn’t go through.':'Your last paid time has ended. Remote access will be switched off within two hours.'}</b></p><p>${again}</p>${manage(mark,'Update payment in Stripe')}${retry}${endLink(count,'outline')}`);
+  }
+  if (failed) return entry('A change of your plan was not paid',html`<p><b>Remote access stays on until ${date(until)}, the end of the time you have paid for.</b></p><p>A new card pays for that change.</p>${manage(mark)}${retry}`);
+  const {price,per,paid}=plans[view.plan], leaving=state==='ending', renewing=state==='renewing';
+  return entry(`Active · ${leaving?'will not renew':renewing?'renewing now':paid}`,html`<h2>${price} ${per}</h2>
+<p>${leaving?html`Access stays on until ${date(until)}. This plan was cancelled and will not renew. You can still keep it in Stripe.`:
+    renewing?html`Paid until ${date(until)}. Your next payment is due now. There is nothing to do.`:html`Next renewal ${date(until)}.`}</p>
 ${other?html`<p>You also have a plan that was cancelled. It runs until ${date(other)} and does not renew.</p>`:''}
-${leaving?manage(mark,'Keep my plan in Stripe'):manage(mark)}<p class="quiet">Opens Stripe’s secure billing page.</p></section>
-${included}</div>`;
+<p>Opens Stripe’s secure billing page.</p>${manage(mark,leaving?'Keep my plan in Stripe':undefined)}`,'Remote access',leaving?'pending':'good');
 }
 
-const waiting=mark=>html`${note('wait','Confirming your plan','We are waiting for Stripe to confirm the payment. Please do not pay again. This can take a few minutes, with some banks longer.')}
-${button('/billing/refresh','Refresh plan status',{mark,shape:'refresh'})}
-<p>Remote access stays off until your plan is confirmed.</p>${local}`;
-
-const unpaid=(mark,end)=>html`${note('bad','Payment didn’t go through',`Remote access is off. ${again}`)}
-${both(manage(mark,'Update payment in Stripe'),retry(mark),end?ending('outline',1):'')}${local}`;
-
-// view: what billing.view() says. error: what went wrong with the last button, or null.
-// chosen: the plan, if that button was the one for buying.
 export function billingPage(view,mark,error=null,chosen=null) {
-  const {state,twice}=view, end=view.end?.split(',').length??0, selling=state==='none' || state==='started', paid=['active','ending','renewing'].includes(state);
-  let body=paid?running(view,mark):state==='confirming'?waiting(mark):state==='unpaid'?unpaid(mark,view.end):
-    choose(state,mark,chosen==='month'?'month':'year',error!==null && chosen===null,['wait','tomorrow'].includes(error?.code));
-  // Two plans can only come about by hand at Stripe. With an open bill there is no advice and
-  // no way to Stripe: a new card would pay for both plans, also for one just cancelled.
-  if (state==='unsure') body=html`${note('wait','We are not certain yet','You asked us to end a plan, and Stripe has not confirmed it yet. Until then, please do not pay or change your card. Look again in a few minutes.')}
-${button('/billing/refresh','Look again',{mark,shape:'refresh'})}${local}`;
-  else if (twice==='owed') body=html`${note('bad',paid?'You have two plans, and one is not paid':'You have two plans that are not paid',paid?html`Remote access stays on until ${date(view.until)}. ${end?'End the unpaid one here, so that your card is not charged for it.':''}`:`Remote access is off. ${end===2?'Neither has paid time left. End both here, then choose one new plan.':''}`)}${end?ending('primary',end):''}${local}`;
-  else if (twice) body=html`${note('wait','You have two plans',html`Both renew. Stripe’s page shows both, with price and date. Cancel the one that you do not want there. It then runs to the end of its paid time and is not charged again. Nothing is paid back. Remote access stays on as long as one plan is paid.`)}
-${manage(mark,'See both plans in Stripe')}${local}`;
-  return page({title:selling?'Remote access':'Billing',body:html`${selling && !twice?heading('Remote access','Choose a plan. Using Cassist at home does not need one.'):heading('Billing','Your plan for remote access.')}
-${error?html`<div role="alert">${note('bad',chosen===null?'That did not work':'No new purchase was made',billingMessage(error),'problem')}</div>`:''}
-${body}`});
+  let notice='';
+  if (error) {
+    const message=billingMessage(error);
+    if (!['wait','tomorrow'].includes(error.code)) {
+      const title=new Map([['confirming','Confirming payment'],['two','Two plans need attention'],['changed','Plans changed'],['unsure','Cancellation not confirmed'],['unavailable','Stripe unavailable']]).get(error.code)??'Plan status unknown';
+      const category=['changed','unsure'].includes(error.code)?'Cancellation':error.code==='confirming'?'Payment':'Check';
+      return page({title,section:`Billing / ${category}`,body:html`<div role="alert"><p><b>${title==='Plan status unknown'?'We cannot confirm your plan status. If you just paid, your payment may have gone through: please do not pay again. Check again in a few minutes.':message}</b></p></div>${refresh(mark)}${local}`});
+    }
+    notice=html`<div role="alert"><h2 class="flag danger">${chosen===null?'Too many tries':'No new purchase was made'}</h2><p>${message}</p></div>`;
+  }
+  if (!view.twice && ['none','started'].includes(view.state)) return subscription(view.state,mark,chosen==='month'?'month':'year',notice);
+  return ledger(view,mark,notice);
 }
 
-// names: as billing.view() says them, and as they come back with the button.
 export function endPage(names,mark) {
   const list=names.split(','), many=list.length>1;
-  return page({title:many?'End these plans?':'End this plan?',body:html`${heading(many?'End these plans?':'End this plan?','')}
-<section class="card" aria-labelledby="end"><h2 id="end">${icon('billing')}Not paid</h2>
-<ul>${list.map(name=>html`<li>${plans[name].name}, ${plans[name].price} ${plans[name].per}</li>`)}</ul>
-<p>${many?'They end':'It ends'} at once, and the open bill for ${many?'each':'it'} is cancelled, so a new card is not charged for ${many?'them':'it'}. This cannot be undone.</p>
-<form method="post" action="/billing/end">${field(mark)}<input type="hidden" name="plans" value="${names}">
-<div class="actions">${link('/billing','Go back',{kind:'primary',shape:'back'})}<button class="outline">${icon('end')}<span>${many?'End these plans':'End this plan'}</span></button></div></form></section>`});
+  const action=list.length>2?`End these ${list.length} plans`:many?'End these plans':'End this plan';
+  return page({section:'Billing / Review',tone:'review',title:`${action}?`,body:html`<p class="flag danger">Unpaid · ends immediately</p>
+${list.map(name=>html`<p><b>${plans[name].name}, ${plans[name].price} ${plans[name].per}</b></p>`)}
+<p>The open bill for ${many?'each named plan':'this plan'} is cancelled before ${many?'the plans end':'the plan ends'}. A new card will not be charged for ${many?'the ended plans':'the ended plan'}.</p>
+<p class="danger"><b>This cannot be undone.</b></p>${link('/billing','Go back')}
+<form method="post" action="/billing/end">${field(mark)}<input type="hidden" name="plans" value="${names}">${submit(action,'outline')}</form>`});
 }
 
-// Says the same whether the thing does not exist or belongs to somebody else.
-export const deniedPage=()=>page({title:'Not available',signedIn:false,body:html`${heading('Not available','')}
-<section class="card" aria-labelledby="denied"><h2 id="denied">${icon('lock')}We can’t open this page</h2>
-<p>It may have moved, or your account may not have access to it.</p><p>If you have more than one account, sign out and sign in with the one that you paid with.</p>
-${both(link('/','Back to the start',{kind:'primary',shape:'back'}),button('/_auth/logout','Sign out',{kind:'outline',shape:'leave'}))}</section>`});
-
-// For a button on a page that another session made, such as a tab that stayed open while
-// somebody else signed in. The new page then shows whose plan it is about.
-export const changedPage=()=>page({title:'Please check your account',signedIn:false,body:html`${heading('Please check your account','')}
-${note('bad','Nothing was changed or bought','That page was out of date: you, or someone else who uses this browser, signed in again after it was opened, maybe with another account. Open the billing page again and check it before you go on.')}
-${link('/billing','Open the billing page',{kind:'primary',shape:'arrow'})}`});
-
-export const brokenPage=()=>page({title:'Not available right now',signedIn:false,body:html`${heading('Not available right now','')}
-${note('bad','We cannot show your plan','This is a fault on our side. If you have just paid, please do not pay again. Try again in a few minutes.')}
-${link('/billing','Try again',{kind:'primary',shape:'refresh'})}${local}`});
-
-export const oldBrowserPage=signingOut=>page({title:signingOut?'You have not been signed out':'This browser is too old',signedIn:false,
-  body:html`${heading(signingOut?'You have not been signed out':'This browser is too old','')}
-${signingOut?note('bad','This browser is too old to sign out safely here','If you were signed in, you still are. That ends by itself within 24 hours after you signed in. On a shared computer do not wait: clear the data (cookies) of this site in the settings of the browser. Or update the browser and sign out again. Your plan is not affected.'):
-  note('bad','The portal needs a newer browser','Update this browser and try again. Cassist at home works without the portal.')}
-${link('/','Back to the start',{kind:'primary',shape:'back'})}`});
+const entry=(title,warning,actions)=>page({title,signedIn:false,body:html`<p><b>${warning}</b></p>${actions}`});
+const back=link('/','Back to the start');
+export const deniedPage=()=>entry('We can’t open this page','It may have moved, or your account may not have access to it. If you have more than one account, sign out and sign in with the one you paid with.',html`${back}${post('/_auth/logout','Sign out',null,'outline')}`);
+export const changedPage=()=>entry('Please check your account','Nothing was changed or bought by this request. That page was out of date: someone signed in again, possibly with another account. Open the billing page and check it before continuing.',link('/billing','Open the billing page'));
+export const brokenPage=()=>entry('Not available right now','We cannot show your plan. This is a fault on our side. If you have just paid, please do not pay again. Try again in a few minutes.',html`${link('/billing','Try again')}${local}`);
+export const oldBrowserPage=signingOut=>signingOut?entry('You have not been signed out','This browser is too old to sign out safely here. If you were signed in, you still are. The session ends within 24 hours of signing in.',html`<p>On a shared computer, clear the data (cookies) of this site in browser settings now, or update the browser and sign out again. Your plan is not affected.</p>${back}`):
+  entry('This browser is too old','Update this browser and try again. Cassist at home works without the portal.',back);
 
 // Buttons send people on to Stripe and Identity, and browsers check that address, too.
 // same-origin: with no-referrer a browser hides where a button is, and it is refused.

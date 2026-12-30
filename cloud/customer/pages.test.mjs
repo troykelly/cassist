@@ -33,15 +33,39 @@ test('every page is whole, has one heading and carries nothing that could run or
 
 test('each state says what is true and offers the right button',()=>{
   const expect=(name,words,buttons)=>{const page=billingPage(states[name],mark);for (const word of words) assert.ok(text(page).includes(word),`${name}: ${word}`);assert.deepEqual(forms(page),buttons,name);};
-  expect('none',['US$40 per year','US$4 per month','does not need one'],['/billing/buy']);
+  expect('none',['US$40 per year','US$4 per month','Local use is free'],['/billing/buy']);
   expect('started',['We have not seen a payment yet','you do not pay twice'],['/billing/refresh','/billing/buy']);
   expect('confirming',['Please do not pay again','stays off until'],['/billing/refresh']);
-  expect('unpaid',['Payment didn’t go through','Remote access is off'],['/billing/manage','/billing/refresh']);
+  expect('unpaid',['Payment didn’t go through','Remote access off'],['/billing/manage','/billing/refresh']);
   expect('month',['Active · paid monthly','US$4 per month','Next renewal 18 December 2027'],['/billing/manage']);
   expect('year',['Active · paid annually','US$40 per year'],['/billing/manage']);
-  expect('ending',['Active until 18 December 2027 · will not renew','was cancelled'],['/billing/manage']);
+  expect('ending',['Active · will not renew','Access stays on until 18 December 2027','was cancelled'],['/billing/manage']);
   expect('renewing',['renewing now','There is nothing to do'],['/billing/manage']);
   expect('twice',['You have two plans','Cancel the one that you do not want there'],['/billing/manage']);
+});
+
+test('explain the remote plan and its limits before choosing or paying',()=>{
+  for (const view of [states.none,states.started]) {
+    const page=billingPage(view,mark,null,'month');
+    const before=page.split('action="/billing/buy"')[0];
+    assert.match(text(before),/control speakers, sources, mixes and sessions from away.*Local use is free without an account. No remote listening/);
+    assert.match(before,/role="img" aria-label="From away, commands reach the Cassist engine at home. Sound goes from the home engine to your speakers, not to your remote device."/);
+    assert.match(page,/<legend>Choose your plan<\/legend>/);
+    assert.ok(page.indexOf("Cancel anytime")<page.indexOf("Continue to Stripe"));
+    assert.match(page,/name="plan" value="month" checked/);
+    assert.doesNotMatch(page,/name="plan" value="year" checked/);
+    assert.match(text(page),/Remote access starts after Cassist confirms your plan/);
+  }
+});
+
+test('only show the off heading when paid time and the renewal grace period have ended',()=>{
+  for (const [name,view] of Object.entries(states)) {
+    const page=billingPage(view,mark);
+    assert.equal(page.includes('Remote access off'),['unpaid','endable'].includes(name),name);
+    if (view.state==='unpaid' && !view.twice) {
+      assert.match(text(page),/Remote access off .*Remote access comes back as soon as it is paid.*Update payment in Stripe/);
+    }
+  }
 });
 
 test('one button stands out on each page, and it is the right one',()=>{
@@ -53,17 +77,43 @@ test('one button stands out on each page, and it is the right one',()=>{
   // out then, and "Try again" never stands on it.
   const failed=(state,...plan)=>billingPage({state},mark,{code:'unavailable'},...plan);
   assert.deepEqual([failed('none'),failed('started'),failed('started','year'),failed('none','year')].map(main),
-    [['Refresh plan status'],['Refresh plan status'],['Refresh plan status'],['Continue to Stripe']]);
+    Array(4).fill(['Refresh plan status']));
   for (const page of all().filter(page=>page.includes('/billing/buy'))) assert.doesNotMatch(page,/Try again</);
   assert.deepEqual([changedPage(),brokenPage(),deniedPage()].map(main),[['Open the billing page'],['Try again'],['Back to the start']]);
+});
+
+test('an uncertain result replaces stale billing choices with one marked status check',()=>{
+  assert.match(text(billingPage(states.unsure,mark,{code:'unsure'})),/please do not pay or change your card/);
+  const unavailable=/Stripe unavailable .*your payment may have gone through: please do not pay again/;
+  const notices={
+    confirming:/Confirming payment .*Your payment is still being confirmed\. Please do not pay again/,
+    two:/Two plans need attention .*at least one is not paid/,
+    unavailable,
+    changed:/Plans changed .*nothing was ended/,
+    unsure:/Cancellation not confirmed .*please do not pay or change your card/,
+    unknown:/Plan status unknown .*your payment may have gone through: please do not pay again/,
+  };
+  for (const [code,notice] of Object.entries(notices)) {
+    assert.match(text(billingPage(states.none,mark,{code})),notice,code);
+    for (const [state,view] of Object.entries(states)) for (const chosen of [null,'month','year']) {
+      const page=billingPage(view,mark,{code},chosen);
+      const label=`${state}/${code}/${chosen??'no plan'}`;
+      assert.deepEqual(forms(page),['/billing/refresh'],label);
+      assert.equal(page.split('role="alert"').length,2,label);
+      assert.equal(page.split('<h1>').length,2,label);
+      assert.match(page,/class="primary">.*Refresh plan status/,label);
+      assert.doesNotMatch(page,/US\$|Choose your plan|Continue to Stripe|not seen a payment|\/billing\/end|name="plan"|No new purchase/,label);
+    }
+  }
 });
 
 test('two plans: Stripe’s page only if both are paid; with an open bill he ends the unpaid ones here',()=>{
   const see=name=>{const page=billingPage(states[name],mark);return {page:text(page),forms:forms(page),ends:page.split('href="/billing/end"').length-1};};
   let x=see('twice');assert.deepEqual([x.forms,x.ends],[['/billing/manage'],0]);assert.match(x.page,/Cancel the one that you do not want there/);
   for (const name of ['owed','owedBeside','stuck']) {x=see(name);assert.deepEqual([x.forms,x.ends],[[],name==='stuck'?0:1],name);assert.doesNotMatch(x.page,/Stripe|US\$|payment method/,name);}
-  assert.match(see('owed').page,/not paid Remote access is off\. Neither has paid time left\. End both here, then choose one new plan/);
-  assert.match(see('owedBeside').page,/one is not paid Remote access stays on until 18 December 2027/);
+  assert.match(see('owed').page,/Two unpaid plans Remote access is off\. Review both unpaid plans.*cannot be undone\. End both plans/);
+  assert.match(see('owedBeside').page,/Plans need attention Remote access stays on until 18 December 2027.*End the unpaid plan/);
+  assert.match(see('stuck').page,/Plans need attention Remote access is off/);
   assert.equal(see('endable').ends,1);assert.deepEqual(see('endable').forms,['/billing/manage','/billing/refresh']);
   assert.match(see('other').page,/a plan that was cancelled\. It runs until 2 January 2028 and does not renew/);assert.doesNotMatch(see('other').page,/two plans/);
   x=see('unsure');assert.deepEqual([x.forms,x.ends],[['/billing/refresh'],0]);assert.match(x.page,/not certain yet/);assert.doesNotMatch(x.page,/US\$|has ended|charged/);
@@ -91,7 +141,8 @@ test('what a new card does is said as it was followed in the sandbox: not at onc
 test('no text about a problem says that nothing was paid: that can be untrue',()=>{
   for (const code of ['wait','tomorrow','confirming','unavailable']) for (const state of ['none','started']) for (const chosen of [null,'year']) {
     const page=text(billingPage({state},mark,{code,after:until},chosen));
-    assert.doesNotMatch(page,/nothing was (bought|charged|paid|changed)/i);assert.match(page,/do not pay again/i);assert.equal(page.includes('No new purchase was made'),chosen!==null);
+    assert.doesNotMatch(page,/nothing was (bought|charged|paid|changed)/i);assert.match(page,/do not pay again/i);
+    assert.equal(page.includes('No new purchase was made'),chosen!==null && ['wait','tomorrow'].includes(code));
   }
 });
 
@@ -114,9 +165,9 @@ test('after a declined payment the page names the paid time and not the plan tha
 
 test('a problem is said in our words, before everything else, and never with a detail of Stripe',()=>{
   const page=billingPage(states.none,mark,Object.assign(Error('cus_private <b>detail</b>'),{code:'wait'}),'month');
-  assert.match(page,/<\/h1><p>[^<]*<\/p><\/div>\s*<div role="alert">/);assert.match(text(page),/Please wait ten minutes/);assert.doesNotMatch(page,/private|<b>detail/);
+  assert.ok(page.includes('</h1><div role="alert">'));assert.match(text(page),/Please wait ten minutes/);assert.doesNotMatch(page,/private|<b>detail/);
   assert.match(page,/value="month" checked/);assert.doesNotMatch(page,/value="year" checked/);
-  assert.match(text(billingPage(states.none,mark,Error('x'))),/does not answer right now/);
+  assert.match(text(billingPage(states.none,mark,Error('x'))),/Plan status unknown .*please do not pay again/);
   assert.match(billingPage(states.none,mark,null,'"><script>'),/value="year" checked/);
 });
 
@@ -135,4 +186,26 @@ test('the headers allow our style sheet, our buttons and the two services, and k
   assert.throws(()=>pageHeaders('x'));
   const css=await readFile(new URL('static/portal.css',import.meta.url),'utf8');
   assert.doesNotMatch(css,/@import|url\(|expression/i);assert.ok(css.length<6000,`${css.length}`);
+});
+
+test('limits retain the interval but never highlight another purchase',()=>{
+  for (const code of ['wait','tomorrow']) for (const chosen of ['month','year']) {
+    const page=billingPage(states.started,mark,{code,after:until,hours:3},chosen);
+    assert.deepEqual(forms(page),['/billing/refresh','/billing/buy']);
+    assert.ok(page.includes(`value="${chosen}" checked`));
+    assert.equal(page.split(' checked').length,2);
+    assert.match(page,/<button class="outline"><span>Continue to Stripe/);
+    assert.doesNotMatch(page,/autofocus|class="primary"/);
+    const limited=billingPage(states.month,mark,{code,after:until,hours:3});
+    assert.deepEqual(forms(limited),['/billing/manage']);
+    assert.doesNotMatch(limited,/No new purchase/);
+  }
+});
+
+test('the safe exit comes before and outside the irreversible form',()=>{
+  for (const names of ['month','month,year']) {
+    const page=endPage(names,mark);
+    assert.match(page,/href="\/billing"><span>Go back<\/span><\/a>\s*<form method="post" action="\/billing\/end"/);
+    assert.doesNotMatch(page,/autofocus/);
+  }
 });

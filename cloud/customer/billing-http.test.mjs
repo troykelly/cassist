@@ -142,9 +142,9 @@ test('the page is private, holds no session and says in our words when Stripe do
   assert.ok(!page.includes(a.sessionId) && !page.includes(a.browser) && !page.includes(await nameOf('a')));
   assert.equal(p.calls.length,0,'looking at the page asks nobody');
   const failed=await press(p,a,'buy',{mark:markIn(page),plan:'month'}), text=await failed.text();
-  assert.equal(failed.status,503);assert.match(text,/does not answer right now/);assert.match(text,/value="month" checked/);
-  assert.equal(markIn(text),markIn(page),'the button on that page works again');
-  assert.match(text,/class="primary">.*Continue to Stripe/);
+  assert.equal(failed.status,503);assert.match(text,/Plan status unknown .*please do not pay again/s);assert.doesNotMatch(text,/\/billing\/buy|name="plan"/);
+  assert.equal(markIn(text),markIn(page),'refresh carries the session mark');
+  assert.match(text,/action="\/billing\/refresh".*class="primary">.*Refresh plan status/s);
   assert.match(await (await press(p,a,'manage',{mark:markIn(page)})).text(),/class="primary">.*Refresh plan status/);
   for (let i=0;i<19;i++) await press(p,a,'buy',{mark:markIn(page),plan:'month'});
   assert.equal((await press(p,a,'buy',{mark:markIn(page),plan:'month'})).status,429);
