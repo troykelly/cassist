@@ -1057,6 +1057,18 @@ class Rules(unittest.TestCase):
                     self.assertNotIn('code', self.ask('apply', body, line=line))
                     self.assertEqual(self.route(old), (gain, False, None))
 
+    def test_volume_answers_capture_each_step_and_replay_the_original_levels(self):
+        room = 'out-kitchen'
+        step = {'kind': 'setVolume', 'output': room}
+        answers = self.apply({**step, 'percent': 15}, {**step, 'percent': 5})['results']
+        self.assertEqual([one['volumes'] for one in answers], [{room: 15}, {room: 5}])
+        request = {'id': room, 'percent': 20, 'onlyDown': True, **self.old('quiet-step')}
+        answer = self.ask('output', request)
+        self.assertEqual(answer['volumes'], {room: 5})
+        self.ask('output', {'id': room, 'percent': 2}, client='other')
+        self.assertEqual(self.ask('output', request)['volumes'], {room: 5})
+        self.assertEqual(self.state()['outputs'][room]['volume'], 2)
+
     def test_only_down_cannot_raise_a_room_or_restore_a_silent_group(self):
         group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
         self.ask('output', {'id': 'out-kitchen', 'percent': 5}, client='other')
@@ -1733,7 +1745,7 @@ class Lines(Rules):
         self.engine.pretend('out-kitchen', volume=35, volumeUnread=True, exactSync='cannot')
         out = self.state()['outputs']['out-kitchen']
         self.assertEqual((out['volume'], out['volumeUnread'], out['exactSync']), (35, True, 'cannot'))
-        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {})
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {'volumes': {'out-kitchen': 35}})
         self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
         self.engine.pretend('out-kitchen', volumeUnread=True)
         self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})

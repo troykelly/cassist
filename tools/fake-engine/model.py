@@ -808,7 +808,7 @@ class Engine(lines.Setup, listing.Listing):
             self.needs('setup')
             raise Refused('unsupported', 'correctionMs', body['id'])
         answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], 'onlyDown': body.get('onlyDown', False)}], client, name, 'output')
-        return done(answer.get('changed', True))
+        return {**done(answer.get('changed', True)), 'volumes': answer['results'][0]['volumes']}
 
     def needs(self, right):
         if RIGHTS.index(right) > RIGHTS.index(self.right):
@@ -861,6 +861,10 @@ class Engine(lines.Setup, listing.Listing):
                     command_states.update(id for id, one in new['inputs'].items()
                                           if id in before['inputs'] and one['state'] != (skipped[id] if skip else before['inputs'][id]['state']))
                 results.append({'changed': new != before, 'id': id, 'warning': warning})
+                if change['kind'] == 'setVolume':
+                    rooms = new['groups'][id]['outputs'] if id in new['groups'] else (id,)
+                    results[-1]['volumes'] = {room: out['volume'] for room in rooms
+                                              if (out := new['outputs'][room])['available'] and out['volume'] is not None}
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
             if guard:
