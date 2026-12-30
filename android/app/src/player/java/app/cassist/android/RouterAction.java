@@ -38,6 +38,8 @@ final class RouterAction {
     private final long tapped;
     /** Bytes of it may have left this phone. */
     private boolean left;
+    /** On this connection only the question goes, and whether the engine said that it has the wish. */
+    private boolean asks, arrived;
     private RouterWire.Refusal refusal;
     private Map<String, Object> answer;
 
@@ -56,9 +58,16 @@ final class RouterAction {
     Step now(String connected, long nowNanos) {
         if (connected != null && !connected.equals(instance)) return left ? Step.UNSURE : Step.NOT_DONE; // It knows nothing of the old one.
         if (nowNanos - tapped < AGAIN_NANOS) return Step.SEND;
-        if (!left) return Step.NOT_DONE;
+        if (!left && !asks) return Step.NOT_DONE;
         return nowNanos - tapped < ASK_NANOS ? Step.SEND : Step.UNSURE;
     }
+
+    /** A check changes nothing, and nobody can ask about it. */
+    boolean canAsk() { return !wish.containsKey("check"); }
+    /** It was sent, and no answer came for a while. */
+    void silent() { asks = true; }
+    /** What was lost with the old connection may be sent again, unless the engine has it. */
+    void newConnection() { asks = arrived; }
 
     /** The same id and content each time, with the time since the tap. Later it only asks, and nothing is done. */
     Map<String, Object> body(long nowNanos) {
@@ -67,16 +76,23 @@ final class RouterAction {
         body.put("engineInstance", instance);
         // The real one, also 1 or 40: rounded, an older wish of this phone could look newer than the next one. A check has none.
         if (!wish.containsKey("check")) body.put("ageMs", TimeUnit.NANOSECONDS.toMillis(nowNanos - tapped));
-        if (nowNanos - tapped >= AGAIN_NANOS) body.put("ask", true);
+        if (asks || nowNanos - tapped >= AGAIN_NANOS) body.put("ask", true);
         return body;
     }
 
     /** What follows from a reply. SEND: the outcome is not certain, so send {@link #body} again after {@link #waitMillis}. */
-    Step reply(RouterLink.Reply reply, long nowNanos) {
-        boolean doubt = left; // An earlier try may have arrived.
+    Step reply(RouterLink.Reply reply, long nowNanos) { return reply(reply, false, nowNanos); }
+
+    /** @param question it answers the question, and not the wish itself */
+    Step reply(RouterLink.Reply reply, boolean question, long nowNanos) {
+        boolean doubt = left || question; // An earlier try may have arrived.
         refusal = reply.refusal();
         // The link itself says `rate_limited` without a message. Then nothing left.
         if (reply.outcome() == RouterLink.Outcome.UNKNOWN || refusal != null && refusal.uncertain()) left = true;
+        if (refusal != null && refusal.code().equals("still_working")) {
+            left = asks = arrived = true;
+            return now(null, nowNanos);
+        }
         switch (reply.outcome()) {
             case DONE -> { answer = reply.body(); return Step.DONE; }
             case REFUSED -> {

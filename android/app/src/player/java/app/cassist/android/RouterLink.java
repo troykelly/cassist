@@ -209,7 +209,8 @@ final class RouterLink implements RouterConnection {
      * without a message, if all places are taken or too much was sent in the last second. A stop always goes.
      */
     @Override public CompletableFuture<Reply> ask(String operation, Map<String, Object> body) {
-        boolean stop = operation.equals("transport") && "stop".equals(body.get("action"));
+        // The question about a stop makes nothing silent, so it leaves that place to a real one.
+        boolean stop = operation.equals("transport") && "stop".equals(body.get("action")) && !body.containsKey("ask");
         // The question about a request that is still open takes no place; the caller asks once at a time.
         boolean free = body.containsKey("ask") && requests.values().stream().anyMatch(one -> one.about != null && one.about.equals(body.get("requestId")));
         long taken = requests.values().stream().filter(one -> !one.free).count();
