@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 // What Cloudflare runs at staging.cassist.app. See README.md.
-import css from '../static/portal.css';
+import css from './staging.css';
 import {createSite} from './site.mjs';
 
 let site;
