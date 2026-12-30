@@ -12,9 +12,15 @@ import app.cassist.android.RouterLink.Outcome;
 import app.cassist.android.RouterLink.Reply;
 import app.cassist.android.RouterSession.Access;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import org.junit.Test;
 
@@ -271,16 +277,81 @@ public final class RouterSessionTest {
     @Test public void aWishThatWasLostIsSentAgainOnce() {
         live();
         var ended = session.act("transport", NEXT);
-        var first = link.last().body();
+        var first = new HashMap<>(link.last().body());
         link.lose(false);
         assertFalse(ended.isDone());
         advance(2000);
         connect("engine-1").live();
-        assertEquals("the same id and content", first, link.last().body());
+        first.put("ageMs", 2000L);
+        assertEquals("the same id and content, two seconds old", first, link.last().body());
         link.last().reply().complete(new Reply(Outcome.DONE, Map.of("repeated", true), null));
         assertEquals(Step.DONE, ended.getNow(null).step());
         advance(120_000);
         assertEquals(1, link.asked.size());
+    }
+
+    /** Of <code>repeats</code> in api/router/examples.json, what this app does not do yet, or cannot meet. */
+    private static final Set<String> NOT_YET = Set.of(
+            "It had to wait for a connection", // Without one, a wish ends at once.
+            "Two seconds without an answer",
+            "After the own Stop, the older Play is not sent again",
+            "After an own newer Play, the older Stop is only asked about, and the person is told",
+            "After an own step up, too");
+
+    @Test public void theSharedRepeats() throws IOException {
+        String all = Files.readString(Paths.get("../../api/router/examples.json")), name = "\n  \"client\": [\n";
+        int start = all.indexOf(name) + name.length(), cases = 0;
+        var left = new HashSet<>(NOT_YET);
+        for (String line : all.substring(start, all.indexOf("\n  ]", start)).split(",?\n")) {
+            var one = WatchJson.parse(line);
+            if (left.remove(one.get("note"))) continue;
+            repeat((String) one.get("note"), (String) one.get("wish"), (List<?>) one.get("steps"));
+            cases++;
+        }
+        assertTrue("" + left, left.isEmpty());
+        assertTrue(cases >= 9);
+    }
+
+    private void repeat(String note, String wish, List<?> steps) {
+        openings.clear();
+        timers.clear();
+        session(true);
+        connect("engine-1").live();
+        long tap = now;
+        int sent = 0;
+        CompletableFuture<RouterSession.Ended> ended = null;
+        for (Object each : steps) {
+            var step = (Map<?, ?>) each;
+            if (step.get("says") instanceof String says) {
+                assertEquals(note, Step.valueOf(says.toUpperCase(Locale.ROOT)), ended.getNow(null).step());
+                advance(60_000);
+                assertEquals(note, sent, link.asked.size());
+                return;
+            }
+            long at = tap + Long.parseLong(((WatchJson.Num) step.get("atMs")).token()) * 1_000_000;
+            advance((at - now) / 1_000_000);
+            if (ended == null) ended = session.act("transport", Map.of("input", "i1", "action", wish));
+            if (step.get("sends") instanceof Map<?, ?> sends) {
+                assertEquals(note + " at " + step.get("atMs"), ++sent, link.asked.size());
+                var body = link.last().body();
+                assertEquals(note, ((WatchJson.Num) sends.get("ageMs")).token(), String.valueOf(body.get("ageMs")));
+                assertEquals(note, sends.containsKey("ask"), body.containsKey("ask"));
+            } else if (step.get("hears") instanceof String hears) {
+                link.last().reply().complete(hears.equals("done") ? new Reply(Outcome.DONE, Map.of(), null)
+                        : new Reply(Outcome.REFUSED, null, new RouterWire.Refusal(hears, -1, null, null, 0)));
+            } else if (step.containsKey("lost")) {
+                link.lose(false);
+            } else if (step.get("connected") instanceof String which) {
+                connect(which.equals("same") ? "engine-1" : "engine-2").live();
+                sent = 0;
+            } else if (step.get("then") instanceof String then) {
+                session.act("transport", Map.of("input", "i1", "action", then));
+            } else {
+                assertTrue(note, step.containsKey("nothing"));
+                advance(1000); // Without a connection it looks once a second.
+            }
+        }
+        throw new AssertionError(note);
     }
 
     @Test public void laterTheAppOnlyAsks() {
@@ -294,6 +365,7 @@ public final class RouterSessionTest {
         advance(8000);
         connect("engine-1").live();
         assertEquals(true, link.last().body().get("ask"));
+        assertEquals("the question has an age too", 14_000L, link.last().body().get("ageMs"));
         link.last().reply().complete(new Reply(Outcome.REFUSED, null, new RouterWire.Refusal("not_received", -1, null, null, 0)));
         assertEquals(Step.NOT_DONE, ended.getNow(null).step());
     }
