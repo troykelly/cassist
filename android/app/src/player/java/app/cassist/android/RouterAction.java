@@ -60,11 +60,13 @@ final class RouterAction {
         return nowNanos - tapped < ASK_NANOS ? Step.SEND : Step.UNSURE;
     }
 
-    /** The same id and content each time. Later it only asks, and nothing is done. */
+    /** The same id and content each time, with the time since the tap. Later it only asks, and nothing is done. */
     Map<String, Object> body(long nowNanos) {
         var body = new HashMap<>(wish);
         body.put("requestId", id);
         body.put("engineInstance", instance);
+        // The real one, also 1 or 40: rounded, an older wish of this phone could look newer than the next one. A check has none.
+        if (!wish.containsKey("check")) body.put("ageMs", TimeUnit.NANOSECONDS.toMillis(nowNanos - tapped));
         if (nowNanos - tapped >= AGAIN_NANOS) body.put("ask", true);
         return body;
     }

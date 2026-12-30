@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 import app.cassist.android.RouterAction.Step;
 import app.cassist.android.RouterLink.Outcome;
 import app.cassist.android.RouterLink.Reply;
+import java.util.List;
 import java.util.Map;
 import org.junit.Test;
 
@@ -24,12 +25,26 @@ public final class RouterActionTest {
         assertEquals("engine-1", first.get("engineInstance"));
         assertTrue(((String) first.get("requestId")).matches("[A-Za-z0-9_-]{22}"));
         assertFalse(first.containsKey("ask"));
-        assertEquals(first, action.body(TAP + 9 * SECOND));
+        assertEquals("the first try is 0 old", 0L, first.remove("ageMs"));
+        for (long millis : new long[]{1, 40, 99, 100}) assertEquals("never rounded", millis, action.body(TAP + millis * 1_000_000).get("ageMs"));
+        var again = action.body(TAP + 9 * SECOND);
+        assertEquals(9000L, again.remove("ageMs"));
+        assertEquals(first, again);
         var asks = action.body(TAP + 10 * SECOND);
         assertEquals(true, asks.remove("ask"));
+        assertEquals(10_000L, asks.remove("ageMs"));
         assertEquals(first, asks);
         assertNotEquals(first.get("requestId"), next().body(TAP).get("requestId"));
         assertEquals("RouterAction transport", action.toString());
+    }
+
+    /** The schema of <code>apply</code> refuses both together. */
+    @Test public void aCheckHasNoAge() {
+        var action = new RouterAction("apply", Map.of("changes", List.of(), "check", true), "engine-1", TAP);
+        var body = action.body(TAP + SECOND);
+        assertEquals(true, body.get("check"));
+        assertTrue(body.containsKey("requestId"));
+        assertFalse(body.containsKey("ageMs"));
     }
 
     @Test public void aCertainAnswerIsTheEnd() {
