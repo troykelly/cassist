@@ -1057,6 +1057,42 @@ class Rules(unittest.TestCase):
                     self.assertNotIn('code', self.ask('apply', body, line=line))
                     self.assertEqual(self.route(old), (gain, False, None))
 
+    def test_crossfade_wishes_are_specific_to_the_pair(self):
+        for related in (False, True):
+            self.setUp()
+            old = self.fading()
+            incoming = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 20000})['results'][0]['id']
+            self.now += 15
+            wishes = [{'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-1', 'in-studio']}] if related else [
+                {'kind': 'createInput', 'inputKind': 'player', 'name': 'Third', 'ref': 'p'},
+                {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
+            self.assertNotIn('code', self.apply(*wishes, client='other'))
+            self.now += 1
+            self.assertNotIn('code', self.apply({'kind': 'unroute', 'route': incoming}, **self.old('remove')))
+            self.assertEqual(self.route(old), (-70 if related else 0, False, None))
+
+    def test_late_stop_and_mixed_list_hold_the_outgoing_gain(self):
+        for age in (None, 12000, 8000):
+            with self.subTest(age=age):
+                self.setUp()
+                old = self.fading()
+                created = self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'New', 'ref': 'n', 'temporary': True},
+                                     {'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'ref:n', 'ms': 20000},
+                                     {'kind': 'transport', 'input': 'ref:n', 'action': 'play', 'source': {'id': 'tide'}})['results']
+                request = {'requestId': 'end', 'engineInstance': self.engine.instance}
+                if age is not None:
+                    request['ageMs'] = age
+                if age == 8000:
+                    self.now += 5
+                    answer = self.apply({'kind': 'unroute', 'route': created[1]['id']},
+                                        {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 80}, **request)
+                    self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 80)
+                else:
+                    self.now += 16
+                    answer = self.ask('transport', {'input': created[0]['id'], 'action': 'stop', **request})
+                self.assertNotIn('code', answer)
+                self.assertEqual(self.route(old), (-12 if age == 8000 else -70, False, None))
+
     def test_a_crossfade_takes_its_time(self):
         old = self.fading()
         new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000})['results'][0]['id']

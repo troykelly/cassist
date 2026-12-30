@@ -676,7 +676,7 @@ class Engine(lines.Setup, listing.Listing):
             try:
                 def guard(new=None):
                     # A list of quiet changes can restore a muted line without its mute.
-                    if new is not None and self._raises_route(new, age > AGE_MS or keep and asked['ageMs'] is None, line, wished, late or age >= 100):
+                    if new is not None and self._raises_route(new, age > AGE_MS or keep and asked['ageMs'] is None, line, wished, late or age >= 100, not unsafe):
                         if keep and asked['ageMs'] is None:
                             raise Refused('invalid_request', 'ageMs')
                         if age > AGE_MS:
@@ -689,9 +689,10 @@ class Engine(lines.Setup, listing.Listing):
                            for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
                         raise Refused('newer_command')
 
-                if (operation == 'apply' and not unsafe and not body.get('check') and (len(changes) > 1 or any(r['fade'] and r['_fade']['end'] for r in self.data['routes'].values()))
-                        and (line or late or age >= 100 or keep and asked['ageMs'] is None)):
-                    answer = self._apply(body, client, name, guard)
+                if (operation in ('apply', 'transport') and not body.get('check')
+                        and (line or late or age >= 100 or keep and asked['ageMs'] is None)
+                        and (not unsafe and len(changes) > 1 or any(r['fade'] and r['_fade']['end'] for r in self.data['routes'].values()))):
+                    answer = getattr(self, f'_{operation}')(body, client, name, guard)
                 else:
                     guard()
                     answer = getattr(self, f'_{operation}')(body, client, name)
@@ -700,6 +701,13 @@ class Engine(lines.Setup, listing.Listing):
                     if not result.get('warning'):
                         result['warning'] = {'code': 'age_missing', 'message': API['warnings']['age_missing']}
                 if not body.get('check'):
+                    for change in changes:
+                        if change['kind'] not in ('crossfade', 'setRoutes'):
+                            continue
+                        sources = change['from'] if change['kind'] == 'setRoutes' else [change['out']]
+                        for route in self.data['routes'].values():
+                            if route['fade'] and route['_fade']['end'] and route['to'] == change['to'] and route['from'] in sources:
+                                wishes.append(('quiet', {('pair', route['_fade']['pair'])}))
                     for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
                         for old in [old for old, (when, _) in mine.items() if now - when > KEEP_SECONDS]:
@@ -782,9 +790,9 @@ class Engine(lines.Setup, listing.Listing):
             return 'loud', ids | set(rooms(change['output']) if 'output' in change else [route['to'] for route in self.data['routes'].values() if route['from'] in ids])
         return 'add', {('list', id) for id in ids}
 
-    def _transport(self, body, client, name):
+    def _transport(self, body, client, name, guard=None):
         change = {'kind': 'transport', **body}
-        answer = self._run([change], client, name, 'transport')
+        answer = self._run([change], client, name, 'transport', guard=guard)
         return short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning')})
 
     def _output(self, body, client, name):
@@ -798,18 +806,18 @@ class Engine(lines.Setup, listing.Listing):
         if RIGHTS.index(right) > RIGHTS.index(self.right):
             raise Refused('forbidden')
 
-    def _raises_route(self, new, expired, line, wished, delayed):
+    def _raises_route(self, new, expired, line, wished, delayed, compare):
         for id, route in new['routes'].items():
             old = self.data['routes'].get(id)
-            if not route['mute'] and (not old or old['mute']):
+            if compare and not route['mute'] and (not old or old['mute']):
                 return True
             if old and self._sounds(new, route) and self._gain(route) > self._gain(old):
                 if old['fade'] and old['_fade']['end'] and not route['fade']:
                     if expired or any(there[1] > line[1] if line and there and there[0] == line[0] else delayed and when > wished
-                                      for thing in (old['to'], ('gain', id), ('gain', old['_fade']['pair']))
+                                      for thing in (('pair', old['_fade']['pair']), ('gain', id), ('gain', old['_fade']['pair']))
                                       for when, there in self.last.get(thing, {}).values()):
                         route['gain'] = self._gain(old)
-                else:
+                elif compare:
                     return True
         return False
 
