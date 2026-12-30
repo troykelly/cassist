@@ -810,7 +810,15 @@ class Engine(lines.Setup, listing.Listing):
         step = {'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], 'onlyDown': body.get('onlyDown', False)}
         if 'from' in body:
             step['from'] = body['from']
-        answer = self._run([step], client, name, 'output')
+        def compare(new):
+            id = step['output']
+            rooms = new['groups'][id]['outputs'] if id in new['groups'] else (id,)
+            old = self.data['outputs']
+            if any((volume := new['outputs'][room]['volume']) is not None and
+                   (old[room]['volume'] is None or volume > old[room]['volume']) for room in rooms):
+                self._expect(body['expect'])
+
+        answer = self._run([step], client, name, 'output', guard=compare if 'expect' in body else None)
         return {**done(answer.get('changed', True)), 'volumes': answer['results'][0]['volumes']}
 
     def needs(self, right):
@@ -832,13 +840,16 @@ class Engine(lines.Setup, listing.Listing):
                     return True
         return False
 
-    def _apply(self, body, client, name, guard=None):
-        for id, revision in body.get('expect', {}).items():
+    def _expect(self, revisions):
+        for id, revision in revisions.items():
             if id in self.data['routes']:
                 raise Refused('invalid_request', 'expect', id)
             one = next((self.data[where][id] for where in ('inputs', 'outputs', 'buses', 'groups') if id in self.data[where]), None)
             if not one or one['revision'] != revision:
                 raise Refused('stale', 'expect', id, one and self._now_there(self.data, id))
+
+    def _apply(self, body, client, name, guard=None):
+        self._expect(body.get('expect', {}))
         return self._run(body['changes'], client, name, 'apply', body.get('check', False), guard)
 
     def _run(self, changes, client, name, operation, check=False, guard=None):

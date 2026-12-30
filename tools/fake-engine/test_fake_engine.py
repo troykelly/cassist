@@ -1057,6 +1057,18 @@ class Rules(unittest.TestCase):
                     self.assertNotIn('code', self.ask('apply', body, line=line))
                     self.assertEqual(self.route(old), (gain, False, None))
 
+    def test_output_expect_only_compares_revision_when_volume_would_rise(self):
+        room = 'out-kitchen'
+        self.ask('output', {'id': room, 'percent': 10})
+        revision = self.state()['outputs'][room]['revision']
+        request = {'id': room, 'from': {room: 10}, 'expect': {room: 'wrong'}}
+        at = self.ask('state', {})['at']
+        answer = self.ask('output', {**request, 'percent': 20})
+        self.assertEqual((answer['code'], answer['id']), ('stale', room))
+        self.assertEqual(self.ask('state', {})['at'], at)
+        self.assertEqual(self.ask('output', {**request, 'percent': 5})['volumes'], {room: 5})
+        self.assertEqual(self.ask('output', {**request, 'from': {room: 5}, 'expect': {room: revision}, 'percent': 20})['volumes'], {room: 20})
+
     def test_volume_from_rejects_stale_steps_and_rolls_back_the_batch(self):
         room = 'out-kitchen'
         self.ask('output', {'id': room, 'percent': 10})
