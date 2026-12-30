@@ -6,6 +6,7 @@ a,button{color:var(--blue);text-decoration:none}
 button,.button,.skip:focus,nav a,.brand{display:flex;align-items:center;min-height:44px}
 button,.button,.skip{background:none;border:1px solid;border-radius:4px;width:100%;padding:.65rem .75rem;font:bold .94rem/1.3 Arial,sans-serif;text-align:left;cursor:pointer;overflow-wrap:anywhere}
 .primary{background:var(--blue);color:white;border-color:var(--blue)}
+@media(forced-colors:active){.primary{forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}.primary:focus-visible{outline-color:Highlight;box-shadow:0 0 0 3px Canvas}}
 .review button,.danger{color:var(--rust)}
 :focus-visible,label:focus-within{outline:2px solid #512984;outline-offset:3px;box-shadow:0 0 0 3px var(--paper)}
 input:focus-visible,main:focus{outline:none;box-shadow:none}

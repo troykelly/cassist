@@ -339,6 +339,27 @@ test('of several subscriptions the paid one of ours counts, the longest first, a
   for (const order of [[ended,foreign],[foreign,ended]]) {s.subscriptions.splice(0,9,...order);await s.event();assert.equal(s.billing.view(account).until,start+365*day);}
 });
 
+test('overlapping open bills never turn renewal grace into paid access',async t=>{
+  for (const end of ['month,year','month',undefined]) {
+    const s=setup(t), month=await s.buyPaid();
+    s.subscribe(account,'year',{status:end==='month,year'?'past_due':'active',latest_invoice:unpaidInvoice()});
+    s.move(30*day+hour);s.renew(month,{status:'open'});
+    if (end) month.status='past_due';
+    await s.event();
+    const view=s.billing.view(account);
+    assert.equal(view.state,'renewing');assert.equal(view.twice,'owed');assert.equal(view.end,end);
+    assert.equal(view.until,start+30*day);
+    const page=billingPage(view,'M'.repeat(43));
+    assert.match(page,/Your last paid time has ended\. Remote access will be switched off within two hours\./);
+    assert.doesNotMatch(page,/<time|\/billing\/(buy|manage)|Stripe/);
+    assert.match(page,end==='month,year'?/<h1>Two unpaid plans<\/h1>/ : /<h1>Plans need attention<\/h1>/);
+    assert.equal(page.includes('href="/billing/end"'),!!end);
+    assert.equal(page.includes('End both plans'),end==='month,year');
+    assert.equal(page.includes('End the unpaid plan'),end==='month');
+    assert.equal(page.includes('cannot be undone'),!!end);
+  }
+});
+
 test('foreign prices, amounts and unreadable answers give no access and change nothing',async t=>{
   const s=setup(t), item=await s.buyPaid(), good=structuredClone(item);
   for (const change of [x=>{x.items.data[0].price.id='price_other';},x=>{x.items.data[0].quantity=2;},x=>{x.items.has_more=true;},

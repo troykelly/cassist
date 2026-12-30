@@ -64,10 +64,12 @@ function ledger(view,mark,notice) {
   if (state==='unsure') return entry('We are not certain yet',html`<p><b>You asked us to end a plan, and Stripe has not confirmed it yet. Until then, please do not pay or change your card. Look again in a few minutes.</b></p>${refresh(mark,'primary','Look again')}`,'Cancellation');
   // A new card could pay both bills. Never offer Stripe or buying here.
   if (twice==='owed') {
-    const paid=['active','ending','renewing'].includes(state);
-    return entry(paid?'Two plans; one unpaid':'Two unpaid plans',html`<p><b>${paid?html`Remote access stays on until ${date(until)}.`:'Remote access is off.'}</b></p>
-${paid && count?html`<p>End only the unpaid plan here so that your card is not charged for it.</p>`:''}
-${!paid && count===2?html`<p>Neither has paid time left. End both here, then choose one new plan.</p>`:''}${endLink(count,'primary')}`,'Plan overlap');
+    const paid=state==='active' || state==='ending', both=count===2;
+    const access=paid?html`Remote access stays on until ${date(until)}.`:state==='renewing'?
+      'Your last paid time has ended. Remote access will be switched off within two hours.':'Remote access is off.';
+    return entry(both?'Two unpaid plans':'Plans need attention',html`<p><b>${access}</b></p>
+${count?html`<p>Review ${both?'both unpaid plans':'the unpaid plan eligible to end'} before ending ${both?'them':'it'}. Ending ${both?'both plans':'this plan'} is immediate and cannot be undone.</p>`:''}
+${endLink(count,'primary')}`,'Plan overlap');
   }
   if (twice) return entry('You have two plans',html`<p>Both renew. Stripe shows both prices and dates. Cancel the one that you do not want there. It runs to the end of its paid time and won’t charge again. Nothing is paid back.</p><p>Remote access stays on as long as one plan is paid.</p>${manage(mark,'See both plans in Stripe')}`,'Plan overlap','pending');
   if (state==='confirming') return entry('Confirming your plan',html`<p>Stripe is still confirming payment. Please do not pay again. This can take a few minutes, or longer with some banks.</p><p>Remote access stays off until your plan is confirmed.</p>${refresh(mark)}`,'Payment','pending');

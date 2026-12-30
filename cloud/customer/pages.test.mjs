@@ -111,8 +111,9 @@ test('two plans: Stripe’s page only if both are paid; with an open bill he end
   const see=name=>{const page=billingPage(states[name],mark);return {page:text(page),forms:forms(page),ends:page.split('href="/billing/end"').length-1};};
   let x=see('twice');assert.deepEqual([x.forms,x.ends],[['/billing/manage'],0]);assert.match(x.page,/Cancel the one that you do not want there/);
   for (const name of ['owed','owedBeside','stuck']) {x=see(name);assert.deepEqual([x.forms,x.ends],[[],name==='stuck'?0:1],name);assert.doesNotMatch(x.page,/Stripe|US\$|payment method/,name);}
-  assert.match(see('owed').page,/Two unpaid plans Remote access is off\. Neither has paid time left\. End both here, then choose one new plan/);
-  assert.match(see('owedBeside').page,/one unpaid Remote access stays on until 18 December 2027/);
+  assert.match(see('owed').page,/Two unpaid plans Remote access is off\. Review both unpaid plans.*cannot be undone\. End both plans/);
+  assert.match(see('owedBeside').page,/Plans need attention Remote access stays on until 18 December 2027.*End the unpaid plan/);
+  assert.match(see('stuck').page,/Plans need attention Remote access is off/);
   assert.equal(see('endable').ends,1);assert.deepEqual(see('endable').forms,['/billing/manage','/billing/refresh']);
   assert.match(see('other').page,/a plan that was cancelled\. It runs until 2 January 2028 and does not renew/);assert.doesNotMatch(see('other').page,/two plans/);
   x=see('unsure');assert.deepEqual([x.forms,x.ends],[['/billing/refresh'],0]);assert.match(x.page,/not certain yet/);assert.doesNotMatch(x.page,/US\$|has ended|charged/);
