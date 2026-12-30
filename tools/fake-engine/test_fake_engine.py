@@ -1065,7 +1065,8 @@ class Rules(unittest.TestCase):
         self.assertEqual((answer['code'], answer['id'], answer['current']['volume']), ('stale', room, 10))
         self.assertEqual(self.ask('output', {**request, 'from': {}})['code'], 'invalid_request')
         step = {'kind': 'setVolume', 'output': room}
-        self.assertEqual(self.apply({**step, 'percent': 5}, {**step, 'percent': 20, 'from': {room: 10}}, expect=request['expect'])['code'], 'stale')
+        rolled_back = self.apply({**step, 'percent': 5}, {**step, 'percent': 20, 'from': {room: 10}}, expect=request['expect'])
+        self.assertEqual((rolled_back['code'], rolled_back['current']['volume']), ('stale', 10))
         self.assertEqual(self.state()['outputs'][room]['volume'], 10)
         self.assertEqual(self.ask('output', {**request, 'from': {room: 12}})['volumes'], {room: 20})
 
