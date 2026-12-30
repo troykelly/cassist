@@ -8,14 +8,14 @@ LISTS = ('inputs', 'buses', 'outputs', 'groups', 'routes')
 SOUND = {'media': ['audio'], 'channels': 2}
 # What a field means that is missing in a whole entry. A field that is not here and can be null is null.
 USUAL = {
-    'inputs': {**SOUND, 'created': False, 'createdBy': None, 'removable': False, 'temporary': False, 'reason': None, 'forMs': None,
+    'inputs': {**SOUND, 'created': False, 'createdBy': None, 'removable': False, 'temporary': False, 'notOnDisk': False, 'reason': None, 'forMs': None,
                'waitsFor': None, 'startsInMs': None,
                'can': [], 'whenUnheard': None, 'pausedByStop': None, 'lead': None, 'duck': None, 'player': None},
     'buses': {**SOUND, 'createdBy': None, 'reason': None},
     'outputs': {**SOUND, 'available': True, 'reason': None, 'listeners': None, 'members': None, 'volume': None, 'volumeUnread': False, 'can': [], 'delayMs': None,
                 'sync': None, 'syncInSeconds': None, 'exactSync': None, 'stillHeard': None, 'correctionMs': 0, 'correctionRange': None},
     'groups': {'outputs': [], 'together': False, 'volume': None, 'createdBy': None},
-    'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None},
+    'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None, 'notOnDisk': False},
 }
 del USUAL['routes']['channels']  # A route has none.
 PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skipped': None, 'sleep': None}

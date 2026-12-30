@@ -1,0 +1,25 @@
+Cassist is a remote control for your own music player. The music is on a computer in your home and plays there. Your phone chooses what plays.
+
+What you can do
+• Open your music folders and play a track or a folder.
+• Play, pause, stop, and go to the next or the previous track.
+• Move to another position in a track.
+• See what is playing, also with a pairing that may only look.
+
+What you need
+• A Linux computer with your music files and speakers.
+• The Cassist player on that computer. The app does not work with other players.
+• Your phone in the same local network.
+
+You pair the phone once, with an address and a code from the player. The code works once. After that the app recognises your player and uses an encrypted connection.
+
+A demonstration without Cassist
+Under "New to Cassist? Start here", "About this app", there is a simulated player with made-up music. It makes no sound and needs no network.
+
+Privacy
+No account, no advertising, no tracking. The app sends your data only to your own player, and nothing to us.
+
+Good to know
+• The sound comes from the computer, not from the phone.
+• The app works only in your local network, not from outside.
+• A pairing ends about 90 days after this phone last used it. Then you pair again.

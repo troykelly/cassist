@@ -15,4 +15,11 @@
     <color name="warning">#7A4A00</color>
     <color name="ripple">#334E8178</color>
     <color name="error">#902A24</color>
+    <!-- Of the boards for the router (design gate 1). -->
+    <color name="now">#D6EAE3</color>
+    <color name="alert">#FBE9CC</color>
+    <color name="dead">#ECEFEB</color>
+    <!-- Around and over what the camera sees: the same in both themes. -->
+    <color name="camera">#0C1214</color>
+    <color name="finder">#DDF78A</color>
 </resources>

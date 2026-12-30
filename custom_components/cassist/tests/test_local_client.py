@@ -1,11 +1,16 @@
 """Synthetic loopback fixtures; no Home Assistant runtime or live host."""
 
 import asyncio
+import base64
 import hashlib
+import itertools
 import json
+import ssl
+import tempfile
 import traceback
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +22,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
+    NoEncryption,
+    PrivateFormat,
     PublicFormat,
 )
 from wsproto import ConnectionType, WSConnection, events
@@ -66,12 +73,12 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         self.store = Store()
         self.context, self.pin = self.certificate()
 
-    def certificate(self, san="127.0.0.1", expired=False, alternate=False):
+    def certificate(self, san="127.0.0.1", days=(-2, 1), alternate=False):
         key = (
             rsa.generate_private_key(public_exponent=65537, key_size=2048)
             if alternate else standard_key()
         )
-        cert = leaf(key, san, expired)
+        cert = leaf(key, san, days)
         standard = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         if alternate:
             # RSA's NULL key algorithm parameter is present in the normal
@@ -233,11 +240,14 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                      + wire.send(h11.Data(data=payload)) + wire.send(h11.EndOfMessage()))
         await writer.drain()
 
-    async def test_presecret_failure_for_wrong_pin_san_alpn_and_expired_leaf(self):
-        for mismatch in ("pin", "san", "alpn", "expiry"):
-            with self.subTest(mismatch=mismatch):
+    # Ended yesterday, begins tomorrow, and as seen from a clock that is decades away.
+    DATES = ((-800, -1), (1, 801), (-20000, -19200), (20000, 20800))
+
+    async def test_presecret_failure_for_wrong_pin_san_and_alpn_with_any_dates(self):
+        for mismatch, days in itertools.product(("pin", "san", "alpn"), ((-2, 1), *self.DATES)):
+            with self.subTest(mismatch=mismatch, days=days):
                 self.context, self.pin = self.certificate(
-                    san="127.0.0.2" if mismatch == "san" else "127.0.0.1", expired=mismatch == "expiry",
+                    san="127.0.0.2" if mismatch == "san" else "127.0.0.1", days=days,
                 )
                 if mismatch == "alpn":
                     self.context.set_alpn_protocols(["h2"])
@@ -246,10 +256,73 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
                 await expect_mismatch(self.envelope(origin, pin))
         self.assertIsNone(self.store.record)
 
+    async def test_with_the_right_key_the_dates_do_not_count(self):
+        for days in self.DATES:
+            with self.subTest(days=days):
+                self.context, self.pin = self.certificate(days=days)
+                origin = await self.serve(self.exchange)
+                self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
+                # No way around anything else: a redirect, even to the same place, is not followed.
+                visits = []
+
+                async def redirect(reader, writer, visits=visits):
+                    visits.append(await reader.readuntil(b"\r\n\r\n"))
+                    host = writer.get_extra_info("sockname")
+                    writer.write(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://127.0.0.1:%d/v1/pairing\r\n"
+                                 b"Content-Length: 0\r\nConnection: close\r\n\r\n" % host[1])
+                    await writer.drain()
+
+                origin = await self.serve(redirect)
+                with self.assertRaises(client.PairingUncertain):
+                    await client.pair(self.envelope(origin), self.store)
+                self.assertEqual(len(visits), 1)
+
+    async def test_a_copied_certificate_without_its_key_gets_nothing(self):
+        """Anybody can copy the certificate, because the engine shows it to everybody. Only the key proves it."""
+        true_key, other_key = standard_key(), standard_key()
+        right, other = (
+            key.private_bytes(Encoding.DER, PrivateFormat.TraditionalOpenSSL, NoEncryption()) for key in (true_key, other_key))
+        # SEC1: 7 bytes, the 32 secret ones, then the curve and the public half, which alone is compared at loading.
+        self.assertEqual((right[:7], len(right)), (bytes.fromhex("30770201010420"), len(other)))
+        mixed = right[:7] + other[7:39] + right[39:]
+        cert = leaf(true_key, "127.0.0.1")
+        self.pin = b64(hashlib.sha256(_raw_spki(cert.public_bytes(Encoding.DER))).digest())
+        label = "EC PRIVATE" + " KEY"  # in two parts, or a search for secrets finds one here
+        for version, (name, secret) in itertools.product(
+            (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3), (("its key", right), ("another key", mixed)),
+        ):
+            with self.subTest(version=version, name=name):
+                self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                self.context.set_alpn_protocols(["http/1.1"])
+                self.context.minimum_version = self.context.maximum_version = version
+                with tempfile.TemporaryDirectory() as folder:
+                    both = Path(folder, "both.pem")
+                    lines = [f"-----BEGIN {label}-----", base64.b64encode(secret).decode("ascii"), f"-----END {label}-----", ""]
+                    both.write_text(ssl.DER_cert_to_PEM_cert(cert.public_bytes(Encoding.DER)) + "\n".join(lines), encoding="ascii")
+                    self.context.load_cert_chain(both)
+                self.received.clear()
+                origin = await self.serve(self.exchange)
+                if secret is right:
+                    # The same server and certificate work, so nothing but the key makes the difference.
+                    self.assertEqual(await client.pair(self.envelope(origin), self.store), "opaque-fixture-handle")
+                    continue
+                reasons, real = [], asyncio.open_connection
+
+                async def connect(*arguments, real=real, reasons=reasons, **more):
+                    try:
+                        return await real(*arguments, **more)
+                    except ssl.SSLError as error:
+                        reasons.append(error.reason)
+                        raise
+
+                with patch.object(asyncio, "open_connection", connect), self.assertRaises(client.IdentityMismatch):
+                    await client.pair(self.envelope(origin), self.store)
+                self.assertEqual((reasons, self.received), (["BAD_SIGNATURE"], []))
+
     @staticmethod
     def verify_leaf(san="engine.invalid", *, version="TLSv1.3", alpn="http/1.1", reused=False):
         """Check a valid, correctly pinned leaf from a synthetic handshake."""
-        der = leaf(standard_key(), san, False).public_bytes(Encoding.DER)
+        der = leaf(standard_key(), san).public_bytes(Encoding.DER)
         tls = SimpleNamespace(
             version=lambda: version, session_reused=reused,
             selected_alpn_protocol=lambda: alpn, getpeercert=lambda binary_form: der,

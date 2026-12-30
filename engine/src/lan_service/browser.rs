@@ -126,6 +126,8 @@ pub(super) enum Refusal {
     TooLarge,
     TooMany,
     Unavailable,
+    /// The cookie is good, and this version cannot tell what it allows.
+    NoAccessNow,
 }
 
 impl From<Problem> for Refusal {
@@ -136,6 +138,7 @@ impl From<Problem> for Refusal {
             Problem::NoPlace => Self::NoPlace,
             Problem::NotSaved => Self::NotSaved,
             Problem::RateLimited => Self::TooMany,
+            Problem::NoAccessNow => Self::NoAccessNow,
             _ => Self::Unavailable,
         }
     }
@@ -218,11 +221,21 @@ impl From<Refusal> for Answer {
                 "For a change: ask with the same requestId what became of it. Otherwise try again \
                  later.",
             ),
+            Refusal::NoAccessNow => (
+                "503 Service Unavailable",
+                "no_access_now",
+                "This device has no access now.",
+                "Keep its pairing, and try again after the time in Retry-After.",
+            ),
         };
-        let later = matches!(refusal, Refusal::TooMany | Refusal::Unavailable);
+        let later = match refusal {
+            Refusal::TooMany | Refusal::Unavailable => Some(1),
+            Refusal::NoAccessNow => Some(super::http::NO_ACCESS_WAIT),
+            _ => None,
+        };
         let mut error = serde_json::json!({"code": code, "message": message, "next": next});
-        if later {
-            error["retryAfterMs"] = 1_000.into();
+        if let Some(seconds) = later {
+            error["retryAfterMs"] = (seconds * 1_000).into();
         }
         if let Refusal::UnknownField(Some(field)) = &refusal {
             error["field"] = field.as_str().into();
@@ -230,15 +243,19 @@ impl From<Refusal> for Answer {
         let number: u16 = status[..3]
             .parse()
             .expect("a status begins with its number");
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "type": format!("/problems/{code}"), "title": message, "status": number,
             "error": error,
         });
-        let headers = if later { "Retry-After: 1\r\n" } else { "" };
+        if matches!(refusal, Refusal::NoAccessNow) {
+            body["noAccess"] = serde_json::json!(crate::lan::NoAccess::LimitUnknown);
+        }
+        let headers = later.map(|seconds| format!("Retry-After: {seconds}\r\n"));
+        let headers = headers.unwrap_or_default();
         Self {
             status,
             media: "application/problem+json",
-            headers: Zeroizing::new(headers.into()),
+            headers: Zeroizing::new(headers),
             body: body.to_string().into_bytes(),
             may_stay: false,
             for_whom: None,
@@ -398,10 +415,9 @@ impl Head {
             if let Some(receipt) = authority.repeated(&grant, &nonce, &kind)? {
                 return Ok(paired(&receipt));
             }
-            let replaces = self.cookie.as_ref().and_then(|cookie| {
-                let user = authority.authenticate_as(now, cookie, &kind).ok()?;
-                Some(user.controller_id())
-            });
+            let cookie = self.cookie.as_ref();
+            // Also one without access now: this browser has one place, not two.
+            let replaces = cookie.and_then(|cookie| authority.whose(cookie, &kind));
             (grant, replaces)
         };
         let request = Arc::new(PairingRequest {
@@ -434,15 +450,11 @@ impl Head {
         let kind = self.kind();
         let (changed, id) = {
             let mut authority = state.authority()?;
-            let now = now(state)?;
-            let own = match &self.cookie {
-                Some(cookie) => match authority.authenticate_as(now, cookie, &kind) {
-                    Ok(user) => Some(user.controller_id()),
-                    Err(crate::lan::AccessError::Unauthenticated) => None,
-                    Err(_) => return Err(Refusal::Unavailable),
-                },
-                None => None,
-            };
+            let expired = authority.maintain(now(state)?);
+            expired.map_err(|_| Refusal::Unavailable)?;
+            // Also one without access now. Nothing may bring it back later.
+            let cookie = self.cookie.as_ref();
+            let own = cookie.and_then(|cookie| authority.whose(cookie, &kind));
             let removed = || authority.removed_with(self.cookie.as_ref()?, &kind);
             (own.is_some(), own.or_else(removed))
         };
@@ -485,6 +497,7 @@ impl Head {
             Err(crate::lan::AccessError::Unauthenticated) => {
                 not(authority.removed_with(cookie, &kind).is_some())
             }
+            Err(crate::lan::AccessError::LimitUnknown) => Err(Refusal::NoAccessNow),
             Err(_) => Err(Refusal::Unavailable),
         }
     }
@@ -567,10 +580,7 @@ fn object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Refusal> {
 
 /// The caller holds the authority, so no other sample is newer.
 fn now(state: &State) -> Result<ClockSample, Refusal> {
-    ClockSample::now()
-        .ok()
-        .filter(|now| state.identity.valid_at(now.unix_seconds))
-        .ok_or(Refusal::Unavailable)
+    state.now().map_err(|_| Refusal::Unavailable)
 }
 
 /// Ours alone, by its exact name. Another service at the same address can set one with

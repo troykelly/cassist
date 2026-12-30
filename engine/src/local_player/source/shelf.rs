@@ -38,16 +38,14 @@ const NOT_FOUND: Refusal = "not_found";
 pub(super) const BUSY: Refusal = "library_busy";
 pub(super) const FAILED: Refusal = "library_io";
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, PartialEq, Serialize)]
 pub(in crate::local_player) struct Row {
     pub(in crate::local_player) name: String,
     pub(in crate::local_player) title: String,
     pub(in crate::local_player) directory: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize, PartialEq, Serialize)]
 pub(in crate::local_player) struct Rows {
     pub(in crate::local_player) rows: Vec<Row>,
     pub(in crate::local_player) truncated: bool,

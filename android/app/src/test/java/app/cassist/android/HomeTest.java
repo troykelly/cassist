@@ -38,6 +38,12 @@ public final class HomeTest extends PlayerFixture {
     @Rule public final TemporaryFolder folder = new TemporaryFolder();
     private final Net net = new Net(), forPairing = new Net();
     private final Object window = new Object();
+    private final Nearby.Ears ears = new Nearby.Ears() {
+        @Override public void start(Nearby.Heard heard) { searches++; }
+        @Override public void stop() { searches--; }
+        @Override public Nearby.Ways ways() { return places -> java.util.Map.of(); }
+    };
+    private int searches;
     private PairingFile file;
     private boolean full;
     private Home home;
@@ -70,7 +76,7 @@ public final class HomeTest extends PlayerFixture {
 
     private Home make(boolean live) throws PairingFile.Failed {
         file.save(pairing(live), false);
-        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener(), ears, new Knock((place, id, way) -> Knock.Answer.NONE, Runnable::run, Runnable::run, new java.util.Random()));
         home.show(window, () -> { });
         return home;
     }
@@ -146,6 +152,21 @@ public final class HomeTest extends PlayerFixture {
         home.hide(newer, false);
         assertTrue(link.closing);
         assertTrue(timers.isEmpty());
+    }
+
+    @Test public void thePrivacyPolicyLeadsBackToWhereItWasOpened() throws Exception {
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener(), ears, new Knock((place, id, way) -> Knock.Answer.NONE, Runnable::run, Runnable::run, new java.util.Random()));
+        home.go(Home.Page.PRIVACY);
+        assertTrue(home.canGoBack());
+        home.back();
+        assertEquals(Home.Page.ABOUT, home.page);
+        home.back();
+        assertEquals("nothing is paired", Home.Page.PLAYER, home.page);
+        play();
+        home.go(Home.Page.PRIVACY);
+        home.back();
+        home.back();
+        assertEquals(Home.Page.OPTIONS, home.page);
     }
 
     // Folders
@@ -231,7 +252,7 @@ public final class HomeTest extends PlayerFixture {
     @Test public void aDoneThatFailedIsSaid() throws Exception {
         file.beginAttempt("a".repeat(64));
         file.save(pairing(true), true);
-        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener(), ears, new Knock((place, id, way) -> Knock.Answer.NONE, Runnable::run, Runnable::run, new java.util.Random()));
         full = true;
         home.leftoverDone();
         assertEquals(Home.Undone.DONE, home.undone);
@@ -245,10 +266,10 @@ public final class HomeTest extends PlayerFixture {
     @Test public void pairingHasTheNetworkForItself() throws Exception {
         make(true);
         assertEquals(1, net.starts);
-        home.address = "127.0.0.1:8443";
-        home.code = Base64.getUrlEncoder().withoutPadding().encodeToString(("{\"version\":1,\"origin\":\"https://127.0.0.1:8443\",\"spkiSha256\":\""
-                + secret('p') + "\",\"grant\":\"" + secret('g') + "\"}").getBytes(StandardCharsets.UTF_8));
-        home.pair();
+        home.go(Home.Page.PAIR);
+        home.start().open(Start.Page.PASTE);
+        home.start().code(code('p'));
+        home.start().confirm();
         assertTrue(home.pairing());
         assertNull("the player's connection has ended", net.listener);
         home.hide(window, false);
@@ -258,16 +279,70 @@ public final class HomeTest extends PlayerFixture {
         assertNotNull(forPairing.listener);
         advance(5000);
         assertEquals(PairingFlow.Outcome.NO_LOCAL_NETWORK, home.problem);
-        assertFalse("the code was not sent", home.code.isEmpty());
+        assertNotNull("the code was not sent", home.start().read());
         assertEquals("then it goes on", 2, net.starts);
+    }
+
+    private static String code(char pin) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(("{\"version\":1,\"origin\":\"https://127.0.0.1:8443\",\"spkiSha256\":\""
+                + secret(pin) + "\",\"grant\":\"" + secret('g') + "\"}").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void nothingStored() {
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener(), ears, new Knock((place, id, way) -> Knock.Answer.NONE, Runnable::run, Runnable::run, new java.util.Random()));
+    }
+
+    @Test public void onlyACodeThatCanStillWorkStays() {
+        nothingStored();
+        for (var outcome : PairingFlow.Outcome.values()) {
+            home.start().reset();
+            home.start().open(Start.Page.PASTE);
+            home.start().code(code('p'));
+            home.paired(outcome);
+            boolean stays = switch (outcome) {
+                case NO_LOCAL_NETWORK, CANNOT_REACH, NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE, UPDATE_NEEDED -> true;
+                default -> false;
+            };
+            assertEquals(outcome.name(), stays, home.start().read() != null);
+        }
+    }
+
+    @Test public void itLooksForCassistOnlyOnItsPageAndOnlyWhileSeen() throws Exception {
+        nothingStored();
+        assertEquals(0, searches);
+        home.show(window, () -> { });
+        assertTrue(home.starting());
+        assertFalse("Back leaves the app", home.canGoBack());
+        assertEquals(1, searches);
+        home.go(Home.Page.SIMULATION);
+        home.back();
+        assertEquals("the demonstration is a page of the app's own", Home.Page.ABOUT, home.page);
+        assertEquals(0, searches);
+        home.back();
+        assertEquals(1, searches);
+        home.hide(window, true);
+        assertEquals("a rotation costs no search", 1, searches);
+        home.hide(window, false);
+        assertEquals(0, searches);
+        make(true);
+        assertFalse(home.starting());
+        assertEquals("a paired app looks for nobody", 0, searches);
+        home.go(Home.Page.PAIR);
+        assertEquals(1, searches);
+        home.start().open(Start.Page.NEW);
+        home.back();
+        assertEquals(Start.Page.SEARCH, home.start().page());
+        home.back();
+        assertFalse(home.starting());
+        assertEquals(0, searches);
     }
 
     @Test public void aNewUnknownPairingIsSaidAlsoAfterLater() throws Exception {
         file.beginAttempt("a".repeat(64));
-        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener(), ears, new Knock((place, id, way) -> Knock.Answer.NONE, Runnable::run, Runnable::run, new java.util.Random()));
         home.leftoverLater = true;
         home.undone = Home.Undone.DONE;
-        home.paired(PairingFlow.Outcome.INVALID_CODE);
+        home.paired(PairingFlow.Outcome.CODE_REFUSED);
         assertTrue("nothing new to say", home.leftoverLater);
         home.paired(PairingFlow.Outcome.UNCERTAIN);
         assertFalse(home.leftoverLater);

@@ -13,7 +13,7 @@ use super::{
     Entry, Linked,
 };
 use crate::lan_service::ws::LocalPlayer;
-use crate::local_player::preparing::{Stage, View};
+use crate::local_player::preparing::{Stage, View, OTHER_VERSION};
 use crate::local_player::remote::{
     self, FolderList, Handed, LibraryError, RemoteChanges, RemotePlayer, RemoteState,
 };
@@ -211,6 +211,8 @@ fn preparing_error(name: &'static str) -> &'static str {
     match name {
         "source_unavailable" | "source_no_space" | "not_found" | "unsupported_type"
         | "nothing_playable" => name,
+        // The devices of this player do not know that one, and could refuse all of it.
+        OTHER_VERSION => "source_unavailable",
         _ => "library_io",
     }
 }

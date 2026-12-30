@@ -18,10 +18,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let now = ClockSample {
-            monotonic: Instant::now(),
-            unix_seconds: 1_800_000_000,
-        };
+        let now = ClockSample::at(Instant::now(), 1_800_000_000);
         let mut authority = LanAuthority::start(now).unwrap();
         let grant = authority
             .issue(

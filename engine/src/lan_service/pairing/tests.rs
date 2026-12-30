@@ -28,20 +28,50 @@ pub(in crate::lan_service) struct Fixture {
 
 impl Fixture {
     pub(in crate::lan_service) fn new() -> Self {
+        Self::below(&std::env::temp_dir())
+    }
+
+    /// For a test in which a save has only about a second. On a busy disk, a single one can
+    /// take longer. In memory, it waits only for what the test itself holds.
+    fn in_memory() -> Self {
+        Self::below(std::path::Path::new("/dev/shm"))
+    }
+
+    fn below(parent: &std::path::Path) -> Self {
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        Self::with(&params, parent)
+    }
+
+    /// Its certificate is valid for ten days, and ended a year ago or begins in a year.
+    pub(in crate::lan_service) fn dated(is_ended: bool) -> Self {
+        let now = i64::try_from(ClockSample::now().unwrap().unix_seconds).unwrap();
+        let begins = now + if is_ended { -375 } else { 365 } * 24 * 60 * 60;
+        let time = |at| {
+            let at = x509_parser::time::ASN1Time::from_timestamp(at).unwrap();
+            at.to_datetime()
+        };
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.not_before = time(begins);
+        params.not_after = time(begins + 10 * 24 * 60 * 60);
+        Self::with(&params, &std::env::temp_dir())
+    }
+
+    fn with(params: &rcgen::CertificateParams, parent: &std::path::Path) -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
-        let path = std::env::temp_dir().join(format!(
+        let path = parent.join(format!(
             "cassist-synthetic-service-{:032x}",
             u128::from_ne_bytes(nonce)
         ));
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
-        let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
         Self {
             path,
             listener: TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap(),
-            leaf: certificate.cert.into(),
-            key: certificate.signing_key.serialize_der(),
+            leaf: certificate.into(),
+            key: key.serialize_der(),
         }
     }
 
@@ -196,6 +226,51 @@ fn status(response: &str) -> u16 {
     response.split(' ').nth(1).unwrap().parse().unwrap()
 }
 
+/// The dates of the certificate refuse nobody. What else can go wrong still does.
+#[test]
+fn a_certificate_with_wrong_dates_refuses_no_device() {
+    for is_ended in [true, false] {
+        let fixture = Fixture::dated(is_ended);
+        let service = fixture.start().unwrap();
+        let token = pair(&service, &player(&service));
+        assert_eq!(get(&service, "/v1/capabilities", &token), 200);
+        assert_eq!(upgrade(&service, &token), 101);
+        // The regular maintenance ends no connection either.
+        let bearer = Secret::parse(&token).unwrap();
+        let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+        service.state.maintain_authority(true);
+        assert!(!socket.is_invalidated());
+        service.state.count_open_connections(|| service.state.now());
+        assert!(!socket.is_invalidated());
+        // Each device has one connection at a time.
+        drop(socket);
+        assert_eq!(upgrade(&service, &token), 101);
+        let unknown = URL_SAFE_NO_PAD.encode([7; 32]);
+        assert_eq!(get(&service, "/v1/capabilities", &unknown), 401);
+        service.shutdown().unwrap();
+        // After a new start, too.
+        let service = fixture.start().unwrap();
+        assert_eq!(upgrade(&service, &token), 101);
+        // A clock that cannot be read ends every connection, as before.
+        let bearer = Secret::parse(&token).unwrap();
+        let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+        {
+            let mut authority = service.state.authority().unwrap();
+            let failed = Err(PairingError::Unavailable);
+            service.state.maintain_locked(&mut authority, false, failed);
+        }
+        assert!(socket.is_invalidated());
+        drop(socket);
+        // So does an authority in which a thread has failed.
+        let bearer = Secret::parse(&token).unwrap();
+        let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+        panic_holding(|| service.state.authority.lock().unwrap());
+        service.state.maintain_authority(false);
+        assert!(socket.is_invalidated());
+        assert_eq!(upgrade(&service, &token), 503);
+    }
+}
+
 fn body(response: &str) -> Value {
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
@@ -238,7 +313,7 @@ fn redeem_grant(service: &LocalService, grant: &PairingHandoff, nonce: u8) -> St
 }
 
 /// Pairs, and returns the access token.
-fn pair(service: &LocalService, grant: &PairingHandoff) -> String {
+pub(in crate::lan_service) fn pair(service: &LocalService, grant: &PairingHandoff) -> String {
     let response = redeem_grant(service, grant, 1);
     assert_eq!(status(&response), 201, "{response}");
     body(&response)["accessToken"].as_str().unwrap().to_owned()
@@ -387,10 +462,6 @@ fn a_pairing_that_is_not_saved_is_unavailable_and_keeps_the_grant() {
     pair(&service, &grant);
 
     let problem = |error: RedeemError| Problem::from(error);
-    assert!(matches!(
-        problem(RedeemError::ClockBehind),
-        Problem::Unavailable
-    ));
     assert!(matches!(
         problem(PairingError::Capacity.into()),
         Problem::RateLimited
@@ -549,6 +620,8 @@ fn the_list_shows_when_and_how_each_controller_was_paired() {
     pair(&service, &narrow(&service)); // Not stored, so not listed.
     let after = ClockSample::now().unwrap().unix_seconds;
     let list = service.paired_controllers().unwrap();
+    let days = |c: &PairedController| c.ends_after_seconds.div_ceil(24 * 60 * 60);
+    assert!(list.iter().all(|c| days(c) == 90));
     let shown: Vec<_> = list.iter().map(|c| (c.grant_id, c.permission)).collect();
     let expected = [
         (read.id, Permission::Read),
@@ -560,17 +633,27 @@ fn the_list_shows_when_and_how_each_controller_was_paired() {
     assert!(list.iter().all(|c| c.name.is_empty()));
     for controller in &list {
         assert!((before..=after).contains(&controller.paired_at_unix_seconds));
-        assert!(controller.expires_at_unix_seconds > after);
+        assert_eq!(controller.last_used_at_unix_seconds, None);
+        assert_eq!(controller.no_access, None);
     }
     service.shutdown().unwrap();
     let service = fixture.start().unwrap();
-    assert_eq!(service.paired_controllers().unwrap(), list);
+    let listed = || {
+        let mut again = service.paired_controllers().unwrap();
+        // Some seconds may have passed.
+        for (now, before) in again.iter_mut().zip(&list) {
+            assert!(before.ends_after_seconds - now.ends_after_seconds < 60);
+            now.ends_after_seconds = before.ends_after_seconds;
+        }
+        again
+    };
+    assert_eq!(listed(), list);
 
     let id = list[1].controller_id;
     let revocation = service.revoke_controller_saved(id, reopen(&fixture));
     let save = revocation.unwrap().wait(LONG).unwrap();
     assert_eq!(save, RevocationSave::Saved);
-    assert_eq!(service.paired_controllers().unwrap(), list[..1]);
+    assert_eq!(listed(), list[..1]);
 }
 
 /// Leaves a revocation that is in effect, but not saved.
@@ -1151,7 +1234,7 @@ fn the_address_of_a_device_is_forgotten_when_it_is_removed() {
 #[test]
 fn a_late_pairing_on_a_slow_disk_gets_its_answer() {
     let real = RealPlayer::new();
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let service = real.start(&fixture).unwrap();
     let grant = player(&service);
     let request = redeem_request(&service, &secret(&grant), 1);
@@ -1176,7 +1259,7 @@ fn a_late_pairing_on_a_slow_disk_gets_its_answer() {
 #[test]
 fn a_late_browser_on_a_slow_disk_gets_its_answer_and_is_known() {
     let real = RealPlayer::new();
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let service = real.start(&fixture).unwrap();
     let code = service.issue_browser_code(Permission::Control, false);
     let code = code.unwrap_or_else(|error| panic!("{error:?}")).code;
@@ -1550,7 +1633,7 @@ const HEALTHY: PairingHealth = PairingHealth {
     saving_for: None,
     restart_needed: false,
     waiting: 0,
-    clock_behind: false,
+    was_off_since: None,
     failed_pairing: None,
 };
 
@@ -1612,18 +1695,6 @@ fn the_owner_sees_why_the_last_pairing_failed() {
     assert_eq!(revoked, (true, RevocationSave::Saved));
     pair(&service, &one_more);
     assert_eq!(failure(), None);
-}
-
-#[test]
-fn the_owner_sees_that_the_clock_stops_pairings() {
-    let fixture = Fixture::new();
-    let service = fixture.start().unwrap();
-    service.pretend_clock_was_ahead(Duration::from_secs(84 * 24 * 60 * 60));
-    assert!(service.pairing_health().unwrap().clock_behind);
-    let grant = player(&service);
-    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
-    let failed = settled(&service).failed_pairing;
-    assert_eq!(failed, Some(RedeemError::ClockBehind));
 }
 
 #[test]
@@ -1842,27 +1913,22 @@ fn a_silent_connection_counts_as_a_use_until_it_is_told_to_close() {
     let grant = player(&service);
     let bearer = Secret::parse(&pair(&service, &grant)).unwrap();
     let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
-    let ends = || service.paired_controllers().unwrap()[0].expires_at_unix_seconds;
-    let paired = ends();
-
-    let days = Duration::from_secs(10 * 24 * 60 * 60);
-    let later = |days: Duration| {
-        ClockSample::now().map(|mut now| {
-            now.unix_seconds += days.as_secs();
-            now
-        })
-    };
+    // How much of its life is gone since its last use.
+    let left = || service.paired_controllers().unwrap()[0].ends_after_seconds;
+    let now = ClockSample::now().unwrap();
+    let later = |days: u64| now.after(days * 24 * 60 * 60);
     service
         .state
         .count_open_connections(|| Err(PairingError::Unavailable));
-    assert_eq!(ends(), paired);
-    service.state.count_open_connections(|| later(days));
-    assert!(ends() >= paired + days.as_secs());
+    let full = crate::lan::CREDENTIAL_SECS;
+    assert!(left() <= full);
+    service.state.count_open_connections(|| Ok(later(10)));
+    assert_eq!(left(), full);
 
-    let used = ends();
     service.state.app.invalidate(|_, _| true);
-    service.state.count_open_connections(|| later(days * 2));
-    assert_eq!(ends(), used, "a connection that closes is no use");
+    service.state.count_open_connections(|| Ok(later(20)));
+    // A connection that closes is no use.
+    assert_eq!(left(), full - 10 * 24 * 60 * 60);
     drop(socket);
 }
 
@@ -1902,13 +1968,44 @@ fn the_service_counts_open_connections_by_itself() {
 
     let bearer = Secret::parse(&pair(&service, &player(&service))).unwrap();
     let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
-    let ends = || service.paired_controllers().unwrap()[0].expires_at_unix_seconds;
-    let before = ends();
-    let days = Duration::from_secs(10 * 24 * 60 * 60);
-    service.pretend_clock_was_ahead(days);
-    wait_for("a use of the open connection", || ends() > before);
-    assert!(ends() >= before + days.as_secs());
+    let left = || service.paired_controllers().unwrap()[0].ends_after_seconds;
+    service.pretend_to_sleep(Duration::from_secs(5 * 24 * 60 * 60));
+    wait_for("a use of the open connection", || {
+        left() == crate::lan::CREDENTIAL_SECS
+    });
     drop(socket);
+}
+
+/// The keeper looks only once a minute. The first clock that is believed must not wait for that.
+#[test]
+fn the_first_clock_that_is_believed_is_saved_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static IS_SET: AtomicBool = AtomicBool::new(false);
+    let now = || {
+        IS_SET
+            .load(SeqCst)
+            .then(crate::clock::system_clock)
+            .flatten()
+    };
+    let fixture = Fixture::new();
+    let address = fixture.address();
+    let origin = format!("https://{address}");
+    let time = Time::with(Duration::ZERO, now, crate::clock::running);
+    let (leaf, web) = (fixture.leaf.clone(), Arc::default());
+    let (identity, tls) =
+        Identity::configure_with(address, &origin, leaf, &fixture.key(), web, time).unwrap();
+    let state = open(identity, fixture.directory(), given(None), &Arc::default()).unwrap();
+    let listener = fixture.listener.try_clone().unwrap();
+    let service = LocalService::listen_with_pairings(listener, state, tls).unwrap();
+    let stored = || fs::read_to_string(fixture.path.join("controllers.json")).unwrap();
+    assert!(stored().contains("\"clock\":null"));
+    let begin = Instant::now();
+    IS_SET.store(true, SeqCst);
+    wait_for("the date on the disk", || {
+        !stored().contains("\"clock\":null")
+    });
+    assert!(begin.elapsed() < KEEP_INTERVAL / 2);
+    service.shutdown().unwrap();
 }
 
 /// Another thread that uses the authority must never make a count look like a clock
@@ -2062,7 +2159,7 @@ fn a_new_try_never_gets_the_result_of_one_that_has_ended() {
 /// Two others are being saved. A right code waits for its turn, and is not turned away.
 #[test]
 fn a_right_code_waits_for_its_turn_at_the_disk() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let service = fixture.start().unwrap();
     let grants = [player(&service), player(&service), player(&service)];
     let slots = &pairings(&service).redeems;

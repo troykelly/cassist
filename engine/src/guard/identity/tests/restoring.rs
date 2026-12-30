@@ -71,7 +71,7 @@ impl Backup {
 fn start(state: &Synthetic) -> Result<Identity, Error> {
     let user = current_user().unwrap();
     let folder = open_when_free(&state.path(""), user, Access::Closed, || true)?.settle()?;
-    folder.load(ADDRESS, NOW.try_into().unwrap())
+    folder.load(ADDRESS, NOW.try_into().unwrap(), true)
 }
 
 fn mode(state: &Synthetic) -> u32 {

@@ -4,18 +4,14 @@ use std::sync::{Arc, Barrier, Mutex};
 const START: u64 = 1_800_000_000;
 
 fn at(lan: &LanAuthority, seconds: u64) -> ClockSample {
-    ClockSample {
-        monotonic: lan.last.monotonic + Duration::from_secs(seconds),
-        unix_seconds: START + seconds,
-    }
+    ClockSample::at(
+        lan.last.monotonic + Duration::from_secs(seconds),
+        START + seconds,
+    )
 }
 
 fn authority() -> LanAuthority {
-    LanAuthority::start(ClockSample {
-        monotonic: Instant::now(),
-        unix_seconds: START,
-    })
-    .unwrap()
+    LanAuthority::start(ClockSample::at(Instant::now(), START)).unwrap()
 }
 
 fn acl() -> AccessList {
@@ -33,10 +29,7 @@ fn committed_output_keeps_only_the_resource_deadline() {
     let grant = lan.issue(start, Permission::Control, acl()).unwrap();
     let pair = lan.redeem(start, &grant.secret, &nonce(1)).unwrap();
     let at = |seconds| start.monotonic + Duration::from_secs(seconds);
-    let sample = |seconds| ClockSample {
-        monotonic: at(seconds),
-        unix_seconds: START + seconds,
-    };
+    let sample = |seconds| ClockSample::at(at(seconds), START + seconds);
     let pending = Arc::new(HandoffFence::default());
     let active = Arc::new(HandoffFence::default());
     let unrelated = Arc::new(HandoffFence::default());
@@ -84,10 +77,7 @@ fn watchdog_skips_empty_and_saturated_not_due_passes() {
 
     for batch in 0..(MAX_CONTROLLERS / MAX_RECEIPTS) {
         let secs = batch as u64 * RECOVERY_SECS;
-        let sample = ClockSample {
-            monotonic: start.monotonic + Duration::from_secs(secs),
-            unix_seconds: START + secs,
-        };
+        let sample = ClockSample::at(start.monotonic + Duration::from_secs(secs), START + secs);
         for _ in 0..MAX_RECEIPTS {
             let grant = lan.issue(sample, Permission::Read, acl()).unwrap();
             lan.redeem(sample, &grant.secret, &nonce(1)).unwrap();
@@ -98,20 +88,17 @@ fn watchdog_skips_empty_and_saturated_not_due_passes() {
     assert_eq!(lan.consumed.len(), MAX_CONSUMED);
     let passes = lan.expiry_passes;
     for _ in 0..10 {
-        let now = ClockSample {
-            monotonic: lan.last.monotonic + Duration::from_secs(1),
-            unix_seconds: lan.last.unix_seconds + 1,
-        };
+        let now = ClockSample::at(
+            lan.last.monotonic + Duration::from_secs(1),
+            lan.last.unix_seconds + 1,
+        );
         assert!(!lan.maintain_idle(now).unwrap());
     }
     assert_eq!(lan.expiry_passes, passes);
 
     let receipt_deadline = lan.next_record_expiry.unwrap();
     assert!(lan
-        .maintain_idle(ClockSample {
-            monotonic: receipt_deadline,
-            unix_seconds: START + 240,
-        })
+        .maintain_idle(ClockSample::at(receipt_deadline, START + 240))
         .unwrap());
     assert!(lan.receipts.is_empty());
     assert_eq!(lan.expiry_passes, passes + 1);
@@ -119,38 +106,37 @@ fn watchdog_skips_empty_and_saturated_not_due_passes() {
 }
 
 #[test]
-fn watchdog_hints_preserve_exact_deadlines_and_wall_high_water() {
+fn watchdog_hints_preserve_exact_deadlines_and_no_clock_moves_them() {
     let mut lan = authority();
     let start = lan.last;
     let grant = lan.issue(start, Permission::Read, acl()).unwrap();
     let paired = lan.redeem(start, &grant.secret, &nonce(1)).unwrap();
-    let wall_at = |seconds| ClockSample {
-        monotonic: start.monotonic,
-        unix_seconds: seconds,
+    // Whatever the clock says, nothing is due.
+    for wall in [0, paired.expires_at_unix_seconds, u64::MAX] {
+        let sample = ClockSample::at(start.monotonic, wall);
+        assert!(!lan.maintain_idle(sample).unwrap());
+    }
+    // Each sleep counts for a week at most.
+    let slept = |weeks: u64| ClockSample {
+        running: start.running + Duration::from_secs(weeks * 7 * 24 * 60 * 60),
+        ..start
     };
-    let wall_expiry = paired.expires_at_unix_seconds;
-    assert!(!lan.maintain_idle(wall_at(wall_expiry - 1)).unwrap());
+    for weeks in 1..=12 {
+        assert!(!lan.maintain_idle(slept(weeks)).unwrap(), "{weeks}");
+    }
     assert!(lan.receipts[0].key.is_some());
-    assert!(lan.maintain_idle(wall_at(wall_expiry)).unwrap());
+    assert!(lan.maintain_idle(slept(13)).unwrap());
     assert!(lan.controllers.is_empty());
     assert!(lan.receipts[0].key.is_none());
     assert!(lan.expired_binding());
     assert!(!lan.maintain_idle(start).unwrap());
-    assert_eq!(lan.last.unix_seconds, wall_expiry);
     assert!(lan.expired_binding());
     assert!(lan.authenticate(start, &paired.access_token).is_err());
     lan.acknowledge_expired_bindings();
     assert!(!lan.expired_binding());
 
-    let later = lan.issue(start, Permission::Read, acl()).unwrap();
-    assert!(matches!(
-        lan.redeem(start, &later.secret, &nonce(2)),
-        Err(PairingError::Unavailable)
-    ));
-    let mono_at = |offset| ClockSample {
-        monotonic: start.monotonic + offset,
-        unix_seconds: START,
-    };
+    lan.issue(start, Permission::Read, acl()).unwrap();
+    let mono_at = |offset| ClockSample::at(start.monotonic + offset, START);
     assert!(lan
         .maintain_idle(mono_at(Duration::from_secs(RECOVERY_SECS)))
         .unwrap());
@@ -188,10 +174,10 @@ fn control_plane_cost_probe() {
     let mut last = None;
     for batch in 0..(MAX_CONTROLLERS / MAX_RECEIPTS) {
         let seconds = batch as u64 * RECOVERY_SECS;
-        sample = ClockSample {
-            monotonic: start.monotonic + Duration::from_secs(seconds),
-            unix_seconds: START + seconds,
-        };
+        sample = ClockSample::at(
+            start.monotonic + Duration::from_secs(seconds),
+            START + seconds,
+        );
         for _ in 0..MAX_RECEIPTS {
             let grant = full.issue(sample, Permission::Read, acl()).unwrap();
             let paired = full.redeem(sample, &grant.secret, &nonce).unwrap();
@@ -279,10 +265,10 @@ fn control_plane_cost_probe() {
             .ct_eq(&last_paired.access_token.digest())
     ));
     assert_eq!(full.controllers.len(), MAX_CONTROLLERS);
-    let end = ClockSample {
-        monotonic: start.monotonic + Duration::from_secs(CREDENTIAL_SECS + GRANT_SECS),
-        unix_seconds: START + CREDENTIAL_SECS + GRANT_SECS,
-    };
+    let end = ClockSample::at(
+        start.monotonic + Duration::from_secs(CREDENTIAL_SECS + GRANT_SECS),
+        START + CREDENTIAL_SECS + GRANT_SECS,
+    );
     full.maintain(end).unwrap();
     assert!(
         full.pending.is_empty()
@@ -313,19 +299,14 @@ fn redemption_recovers_same_receipt_after_grant_expiry_without_a_second_controll
     let mut lan = authority();
     let t0 = at(&lan, 0);
     let grant = lan.issue(t0, Permission::Control, acl()).unwrap();
-    let at = |s| ClockSample {
-        monotonic: t0.monotonic + Duration::from_secs(s),
-        unix_seconds: START + s,
-    };
+    let at = |s| ClockSample::at(t0.monotonic + Duration::from_secs(s), START + s);
     let first = lan.redeem(at(299), &grant.secret, &nonce(1)).unwrap();
     assert!(matches!(
         lan.redeem(at(300), &grant.secret, &nonce(2)),
         Err(PairingError::InvalidGrant)
     ));
-    let last_millisecond = ClockSample {
-        monotonic: at(359).monotonic - Duration::from_millis(1),
-        unix_seconds: START + 358,
-    };
+    let last_millisecond =
+        ClockSample::at(at(359).monotonic - Duration::from_millis(1), START + 358);
     let retry = lan
         .redeem(last_millisecond, &grant.secret, &nonce(1))
         .unwrap();
@@ -359,13 +340,8 @@ fn clock_faults_are_not_authentication_failures() {
     let paired = lan.redeem(now, &grant.secret, &nonce(1)).unwrap();
     let later = at(&lan, 1);
     lan.maintain(later).unwrap();
-    for bad in [
-        now,
-        ClockSample {
-            unix_seconds: 0,
-            ..later
-        },
-    ] {
+    {
+        let bad = now;
         assert_eq!(
             lan.authorize(bad, &paired.access_token, Operation::ReadEngine),
             Err(AccessError::Unavailable)
@@ -447,15 +423,15 @@ fn caps_are_independent_and_failed_reservation_preserves_grant() {
             .expose(),
         paired.access_token.expose()
     );
-    let deadline = ClockSample {
-        monotonic: now.monotonic + Duration::from_secs(GRANT_SECS),
-        unix_seconds: START + GRANT_SECS,
-    };
+    let deadline = ClockSample::at(
+        now.monotonic + Duration::from_secs(GRANT_SECS),
+        START + GRANT_SECS,
+    );
     let unredeemed = lan.issue(later, Permission::Read, acl()).unwrap();
-    let receipt_end = ClockSample {
-        monotonic: now.monotonic + Duration::from_secs(RECOVERY_SECS),
-        unix_seconds: START + RECOVERY_SECS,
-    };
+    let receipt_end = ClockSample::at(
+        now.monotonic + Duration::from_secs(RECOVERY_SECS),
+        START + RECOVERY_SECS,
+    );
     assert!(lan.redeem(receipt_end, &next.secret, &nonce(3)).is_ok());
     assert!(lan.redeem(deadline, &unredeemed.secret, &nonce(1)).is_ok());
 }
@@ -464,10 +440,7 @@ fn caps_are_independent_and_failed_reservation_preserves_grant() {
 fn expired_grants_and_changed_bindings_never_recover_or_extend_authority() {
     let mut lan = authority();
     let t0 = at(&lan, 0);
-    let at = |s| ClockSample {
-        monotonic: t0.monotonic + Duration::from_secs(s),
-        unix_seconds: START + s,
-    };
+    let at = |s| ClockSample::at(t0.monotonic + Duration::from_secs(s), START + s);
     let pending = lan.issue(t0, Permission::Read, acl()).unwrap();
     assert!(matches!(
         lan.redeem(at(GRANT_SECS), &pending.secret, &nonce(1)),
@@ -526,32 +499,25 @@ fn expired_grants_and_changed_bindings_never_recover_or_extend_authority() {
 }
 
 #[test]
-fn wall_clock_rollback_cannot_resurrect_an_expired_bearer() {
+fn no_clock_ends_a_bearer_or_brings_an_ended_one_back() {
     let mut lan = authority();
     let now = at(&lan, 0);
     let grant = lan.issue(now, Permission::Read, acl()).unwrap();
     let paired = lan.redeem(now, &grant.secret, &nonce(1)).unwrap();
-    let future = ClockSample {
-        monotonic: now.monotonic + Duration::from_secs(1),
-        unix_seconds: START + CREDENTIAL_SECS,
-    };
+    let later = |seconds| now.monotonic + Duration::from_secs(seconds);
+    for wall in [START + 900 * CREDENTIAL_SECS, START, 0, u64::MAX] {
+        let sample = ClockSample::at(later(1), wall);
+        assert!(lan
+            .authorize(sample, &paired.access_token, Operation::ReadEngine)
+            .is_ok());
+    }
+    let end = ClockSample::at(later(1 + CREDENTIAL_SECS), START);
     assert_eq!(
-        lan.authorize(future, &paired.access_token, Operation::ReadEngine),
+        lan.authorize(end, &paired.access_token, Operation::ReadEngine),
         Err(AccessError::Unauthenticated)
     );
-    let rollback = ClockSample {
-        monotonic: future.monotonic + Duration::from_secs(1),
-        unix_seconds: START,
-    };
-    assert_eq!(
-        lan.authorize(rollback, &paired.access_token, Operation::ReadEngine),
-        Err(AccessError::Unauthenticated)
-    );
-    let grant = lan.issue(rollback, Permission::Read, acl()).unwrap();
-    assert!(matches!(
-        lan.redeem(rollback, &grant.secret, &nonce(2)),
-        Err(PairingError::Unavailable)
-    ));
+    let grant = lan.issue(end, Permission::Read, acl()).unwrap();
+    assert!(lan.redeem(end, &grant.secret, &nonce(2)).is_ok());
 }
 
 #[test]

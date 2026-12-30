@@ -9,7 +9,6 @@ import ipaddress
 import re
 import ssl
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from asn1crypto import parser
 from asn1crypto.x509 import Certificate
@@ -56,9 +55,10 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         if not der or len(der) > 8192:
             raise ValueError
         leaf = x509.load_der_x509_certificate(der)
-        now = datetime.now(UTC)
         # v1 uses the independently authenticated leaf key, not the Web PKI.
-        # TLS proves possession; only exact SANs are valid for local engines.
+        # TLS proves possession; only exact SANs are valid for local engines. The dates
+        # do not count: the engine renews them with the same key, so whoever has that
+        # key can write any dates, and a wrong one only shows that some clock is wrong.
         names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         matches = (
             origin.ip in names.get_values_for_type(x509.IPAddress)
@@ -69,8 +69,7 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         # original certificate bytes: two SPKI encodings may yield one key.
         leaf.public_key()
         actual = hashlib.sha256(_raw_spki(der)).digest()
-        valid = leaf.not_valid_before_utc <= now <= leaf.not_valid_after_utc
-        if not (matches and valid and hmac.compare_digest(pin, actual)):
+        if not (matches and hmac.compare_digest(pin, actual)):
             raise ValueError
     # Parser/backend exceptions may contain certificate data. Cancellation
     # and other BaseException subclasses must still propagate.

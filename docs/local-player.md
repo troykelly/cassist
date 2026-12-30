@@ -79,7 +79,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 | `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
-| `source` | `source_user_refused`, only if `CASSIST_SOURCE_USER` or `CASSIST_SOURCE_SOCKET` makes no sense. The [service for books](#source-service) is not asked then. Music plays all the same |
+| `source` | `source_user_refused`, only if `CASSIST_SOURCE_USER` or `CASSIST_SOURCE_SOCKET` makes no sense. The [service for books](#source-service) is not asked then. Or `source_other_version`, if that service last gave an answer that only a newer player can read. Books and music servers are not available then until the next version. Music plays all the same |
 | `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known. `running` with the `reason` `home_network_unknown` means that only this computer gets in for now, because the player cannot read its network |
 
 All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
@@ -193,7 +193,7 @@ A device that you pair sees the names of your music folders and files, and the
 title, artist and album in each file that plays. If you connected a
 music server, it also sees the titles there.
 It can also control the player.
-A pairing ends 90 days after its last use.
+A pairing ends after about 90 days without use.
 
 Enter this address on the device:
 
@@ -219,8 +219,8 @@ The code is
 shown once and cannot be shown again. Run `pair` again for another one. It is kept out
 of errors and of the player's messages, but your terminal may keep what it showed.
 
-`pair` makes no code if this computer's clock seems to be wrong. Before the code, it also
-says if the player has no record of an earlier pairing. That is normal the first time.
+`pair` works whatever the date and time of this computer are. Before the code, it says if the
+player has no record of an earlier pairing. That is normal the first time.
 Later, it can mean that the state folder is missing or empty.
 
 `paired` lists the pairings, newest first:
@@ -232,33 +232,40 @@ ID  Access     Paired                           Last used        Ends
 12  control    5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
 3   view only  21 days ago (2026-12-01 UTC)     18 days ago      in 71 days
 
-A pairing ends 90 days after its last use, which is shown to about a day.
+A pairing ends after about 90 days without use. Of a time in which the player is
+off, at most 7 days count. The dates are as far as known: they are wrong if the
+clock of this computer was wrong then.
+A lost device keeps its access until you remove it.
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
 cassist-engine player unpair 12
 ```
 
-**A pairing stays valid while the device uses it.** It ends 90 days after the last use, or at
-once when you remove it. A device that stays connected uses it all the time. After a power cut,
-`Last used` can be up to about a week too early. If the music
-computer is off for more than 90 days, every pairing has ended: run
-`cassist-engine player pair` and pair each device again.
+**A pairing stays valid while the device uses it.** It ends after about 90 days without use, or
+at once when you remove it. A device that stays connected uses it all the time. The player counts
+the time that it runs, and at most 7 days of each time that it was off or that the computer slept.
+It does not go by the date, so a wrong clock ends no pairing and stops no new one.
 
-Look at `Last used` now and then. A device that you no longer use, or do not know, keeps its
-access for as long as something uses its pairing. Remove it.
+**A lost phone keeps its access until you remove it,** or until it was not used for about 90 days.
+Because a long time off counts as 7 days, a lost phone can still get in after the player was off
+for months. So remove it: `cassist-engine player paired` shows the devices, and
+`cassist-engine player unpair ID` removes one.
 
-Below the list it names problems, such as a full disk, a wrong clock or a removal that
-is not saved. The dates are in UTC, so near midnight they can differ from yours by one
-day. Ages and remaining times are rounded down. If this computer's clock was wrong when
-a device was paired, they are wrong too: `in the future` means that the clock was ahead
-then, or is behind now. A pairing that has ended leaves the list.
+Look at the list now and then. A device that you no longer use, or do not know, keeps its access
+for as long as something uses its pairing. Remove it. `Last used` helps, but an old date does not
+prove that a device is not used: `Ends` does. It starts at about 90 days again with each use.
 
-If the player says that the clock is wrong although it is right, the clock was far ahead
-before, and the saved pairings hold that time. This does not end by itself while the
-player runs, and a short stop does not help. Begin a new list of pairings, as described
-below. Until then a pairing can end earlier than the list says, by as much as the clock was
-ahead.
+Below the list it names problems, such as a full disk, and devices that you removed while the
+disk could not save that. The dates are in UTC, so near midnight they can differ from yours by
+one day. They are as far as known: `in the future` means that this computer's clock was ahead
+then, or is behind now, and `unknown` that it was not set or not yet known to be right. While the
+clock is not known to be right, uses count, but `Last used` keeps its old date. After a power
+cut, both can be up to about a week behind. A pairing that has ended leaves the list.
+
+If the player was off for more than 7 days by the clock, the list says since when, for a month.
+If you did not switch it off that long, somebody may have put back an old copy of its folder: look
+whether a device is in the list that you had removed.
 
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.
@@ -339,6 +346,9 @@ start repeats it, and it can be missing if a start was interrupted or failed.
 If you use the installer, only its own `status` notices that this computer has lost its address.
 `cassist-engine player status` still says that network control is on.
 
+If somebody has copied the player's key, only a new key helps. Waiting does not, although the
+certificate has an end: paired devices look at the key and not at the dates.
+
 Never run two players with copies of the same state folder. They have the same key, so a
 device cannot tell them apart, and a device that you remove from one stays paired with the
 other.
@@ -366,8 +376,7 @@ The player closes its state folder (mode 0400) and leaves it so when it stops. T
 even your own programs can look inside. To change something in it,
 stop the player and run `chmod 700` on the folder first. Then any program of yours can read
 the key, until the next start with `--state` closes the folder again. Do not start the player
-without `--state` in between. A backup program saves the closed folder empty, so use
-[`player backup`](#backup). Never run `chmod` on it while the player runs: network control then
+without `--state` in between. A backup program saves the closed folder empty. Never run `chmod` on it while the player runs: network control then
 ends until the next start. The player closes the folder again when it starts.
 
 If it cannot close the folder, network control stays off. This happens as root, on a disk
@@ -404,63 +413,15 @@ another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and s
 have no limits, so one that was taken over could remove it: restart the computer after such a
 start, before you turn network control on.
 
-#### Backup
+#### If the disk dies
 
-Without a backup, a lost disk means a new key: every device must be paired again. Make one
-while the player runs with network control:
+Cassist has no backup yet. If the disk with the state folder dies, set Cassist up anew: the player
+then has a new key, and every device must be paired again. `player backup` and `player restore`
+only say that. A backup file from an earlier version stays where it is.
 
-```sh
-cassist-engine player backup "$HOME/cassist-player.backup"
-```
-
-If the player is stopped, name its state folder:
-
-```sh
-cassist-engine player backup --state "$HOME/cassist-state" "$HOME/cassist-player.backup"
-```
-
-**The file holds the player's secret key.** Whoever can read it can pretend to be your player.
-Keep it like a password: never in a shared or synced folder, and best not only on this
-computer. It has the mode 0000. So you cannot open it, and neither can `ffmpeg` while its limits
-apply. Without limits, as in every start without `--state`, a hostile music file could change
-that mode.
-
-To copy it, stop the player itself first. A pause is not enough, because `ffmpeg` still runs
-then, and a paired device can start the music again. Run `chmod 400` on the file, copy it, run
-`chmod 000` on both files, and start the player. A USB stick often cannot do that: then keep the
-whole stick like a password.
-
-Make a new backup after you pair or remove a device. `status` shows when the last one was made,
-and whether the pairings were changed since. It cannot know whether that file still exists.
-
-To put a backup back, stop the player itself, and **keep it stopped until the restore has
-ended**. The command opens the file for a moment, and refuses while the player runs. Then run
-this, which only explains and changes nothing:
-
-```sh
-cassist-engine player restore "$HOME/cassist-player.backup"
-```
-
-You then choose one of two ways. The state folder must have no key: an existing one is never
-replaced.
-
-- `--with-pairings`: the devices of the backup may connect again. **That includes a device that
-  you removed after the backup,** so remove it again. A pairing that nobody uses ends at most
-  90 days after the backup; one that is used stays valid.
-- `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
-  player on each device, and pair it again.
-
-A backup does not hold the volume. So after a restore it can be 50 again: set it before you play music.
-
-If a restore is interrupted, run it again with the same file and the same options: that also
-closes the file of the backup, which can stay readable then. Until it has
-ended, no player starts network control with that folder. Then start the player. The installer's
-service finds the key only in `~/.local/state/cassist-player`, or below `XDG_STATE_HOME` if you
-set that. A player that you start by hand needs `--state` and `--lan-address`.
-
-Use a backup only if the old player is gone. Two players with the same key cannot be told apart,
-and a device that you remove from one stays paired with the other. **If the file or the computer
-was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-others).
+If you copy the folder yourself, with the player stopped, **the copy holds the player's secret
+key.** Whoever can read it can pretend to be your player. A copy that you put back also brings back
+every device that you removed since, with all its rights: check the list and remove it again.
 
 #### If you used `default` or a sound server
 
@@ -920,7 +881,8 @@ because the file is read from its start. On slow storage that can be too long, a
 is then skipped: use `--from-start`, or play one file. And if the file with that place and all
 files after it are damaged, the files before it are not tried.
 
-After an update, restart the player and the source service together.
+After an update, restart both the player and the source service. If only one of them is newer, your
+own music plays on, but books may be missing until both are.
 
 `play` copies the whole item first, which can take minutes for a long book, and then the
 player starts it. Ending the command ends the copy. Only one copy is made at a time.

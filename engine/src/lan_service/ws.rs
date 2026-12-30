@@ -467,10 +467,7 @@ impl<'a> Admission<'a> {
         detail: bool,
     ) -> Result<Self, Problem> {
         let mut authority = state.authority()?;
-        let now = ClockSample::now()?;
-        if !state.identity.valid_at(now.unix_seconds) {
-            return Err(Problem::Unavailable);
-        }
+        let now = state.now()?;
         let user = authority.authenticate(now, &bearer)?;
         let controller = super::app_client(&user)?.controller_id;
         let only_player = super::only_player(&user);
@@ -572,7 +569,7 @@ impl<'a> Admission<'a> {
         state: &State,
         work: impl FnOnce(&crate::lan::Authenticated<'_>, ClockSample) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
-        self.authorized_with(state, false, ClockSample::now, work)
+        self.authorized_with(state, false, || state.now(), work)
     }
 
     // An active packet owner may reject an optional seek, never wait for
@@ -585,7 +582,7 @@ impl<'a> Admission<'a> {
         work: impl FnOnce(&crate::lan::Authenticated<'_>, ClockSample) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
         #[cfg(not(test))]
-        let sample = ClockSample::now;
+        let sample = || state.now();
         self.authorized_with(state, true, sample, work)
     }
 
@@ -620,17 +617,6 @@ impl<'a> Admission<'a> {
         })?;
         let inactive =
             self.wake.invalid.load(Ordering::Acquire) || now.monotonic >= self.deadline.into_std();
-        // Preserve ordinary request error precedence, while a paced seek
-        // must close outputs on observed service identity failure.
-        if !nonblocking && inactive {
-            return Err(Problem::Unauthenticated);
-        }
-        if !state.identity.valid_at(now.unix_seconds) {
-            if nonblocking {
-                authority.close_outputs();
-            }
-            return Err(Problem::Unavailable);
-        }
         if inactive || (nonblocking && self.wake.invalid.load(Ordering::Acquire)) {
             return Err(Problem::Unauthenticated);
         }
@@ -1531,13 +1517,12 @@ fn write_authority<'a>(
 ) -> io::Result<std::sync::MutexGuard<'a, crate::lan::LanAuthority>> {
     let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app authority ended");
     let mut authority = state.authority().map_err(|_| denied())?;
-    let now = ClockSample::now().map_err(|_| denied())?;
+    let now = state.now().map_err(|_| denied())?;
     let at = Instant::from_std(now.monotonic);
     if admission.wake.invalid.load(Ordering::Acquire)
         || at >= admission.deadline
         || !release_live(deadline, at)
         || watch.is_some_and(|fence| !fence.current())
-        || !state.identity.valid_at(now.unix_seconds)
     {
         return Err(denied());
     }

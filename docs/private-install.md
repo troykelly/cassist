@@ -246,10 +246,27 @@ is mounted in the folder. If you renamed the folder to get a new key, the old on
 no command deletes it. If the tool cannot remove the install and prints steps to do by hand, that
 folder is yours to keep or delete after the player has stopped.
 
+**If the paired devices are from an earlier version** that this one cannot read, the update stays
+and the music plays, but network control does not run. `upgrade` and `status` say so. Then run:
+
+```sh
+tools/private-install/private_install.py begin-anew
+```
+
+It stops the player for a moment, puts the old list aside in the same folder as
+`pairings-old-` with the date and a number, and starts the player again. Then pair every device
+again. Nothing is deleted, and the key stays. If anything fails, the old list gets its name back.
+Never put it back yourself later: a device that you removed could come back.
+`uninstall --delete-pairings` deletes these old lists too. With any other list, `begin-anew`
+refuses. If you go back to the earlier version after you have paired devices again, that version
+cannot read the new list, and network control stays off there. Nothing is lost by that.
+
 **Before a backup of that folder, stop the player:**
 `systemctl --user stop cassist-player.socket cassist-player.service`. While it runs,
 and after a crash, the folder is closed even to you (mode 0400), so a backup would
-miss it. Whoever has a copy of the key can pretend to be this player.
+miss it. Whoever has a copy of the key can pretend to be this player. If you ever put such a copy
+back, look at the list of devices at once and remove what you do not know: a device that you
+removed since then can be back with all its rights.
 
 ## If something goes wrong
 

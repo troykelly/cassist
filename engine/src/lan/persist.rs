@@ -8,8 +8,8 @@
 //!
 //! The checksum detects damage, not tampering: whoever can write the file can
 //! also write a matching checksum. Nor can the store tell that an older copy
-//! was restored. Such a copy can bring back a revoked controller until its
-//! stored expiry, and for as long as it is used. Stop the player before restoring
+//! was restored. Such a copy can bring back a revoked controller, for as long as
+//! it is used, and for about 90 days without. Stop the player before restoring
 //! one. If the directory is replaced while the store is open, saves go to the old directory, not to the
 //! one that the path names now. `Store::is_directory` lets the caller check.
 //!
@@ -17,8 +17,8 @@
 //! The caller creates the directory, and makes its own entry durable.
 
 use super::{
-    is_unsafe_in_name, Claim, CodeFrom, ControllerId, GrantId, Hash, InvalidScope, Kind, MadeFor,
-    Permission, MAX_NAME, MAX_WIRE_INTEGER,
+    is_unsafe_in_name, life::Kept, Claim, CodeFrom, ControllerId, GrantId, Hash, InvalidScope,
+    Kind, MadeFor, Permission, MAX_NAME, MAX_WIRE_INTEGER,
 };
 use nix::{
     errno::Errno,
@@ -48,9 +48,12 @@ const TEMPORARY: &str = "controllers.json.tmp";
 /// `tests` are for one thread only, and a service opens and saves on threads of its own.
 #[cfg(test)]
 pub(crate) const FULL: &str = "synthetic-full-disk";
-/// Versions 1 and 2 were never published. They are refused like any other version, and
-/// not converted: the owner pairs again.
-const VERSION: u64 = 3;
+/// The format of the first release, or a lower one, means that the player was updated. Whoever
+/// adds backups takes the next number, so that a store in the new format without its marker
+/// means that it was restored; writes the marker first, and only then the new format; and does
+/// neither while an update is on trial. Versions 1 to 3 were never published. They are refused
+/// and not converted: the owner pairs again.
+const VERSION: u64 = 4;
 const MAX_FILE: usize = 64 * 1024;
 pub(super) const MAX_RECORDS: usize = 32;
 const MAX_ORIGIN: usize = 512;
@@ -64,8 +67,7 @@ pub(super) struct Identity {
     pub(super) pin: [u8; 32],
 }
 
-#[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Record {
     /// Names this controller to the owner. Below `Loaded::next_number`, and
     /// never given to another one.
@@ -79,13 +81,20 @@ pub(super) struct Record {
     pub(super) right: Permission,
     pub(super) made_for: MadeFor,
     pub(super) claims: Option<Claim>,
+    pub(super) outputs: Outputs,
+    /// When a browser moved to its present address. This version moves none, and keeps it.
+    pub(super) moved_at: Option<u64>,
     /// Whether it was ever used. Without that, a pairing may be the left-over of an
     /// answer that never arrived.
     pub(super) used: bool,
-    /// Unix seconds, by the wall clock at that moment.
+    /// How much time had passed at the last use, as `Kept::passed` counts it. Pairing is one.
+    /// This alone decides when it ends.
+    pub(super) last_use: u64,
+    /// Unix seconds, by the clock of then, or 0 if that was never set. These two only show
+    /// something and decide nothing.
     pub(super) paired_at: u64,
-    /// Unix seconds. A use moves it, a load never does.
-    pub(super) expires_at: u64,
+    /// `None` if it was never used, or not since a clock was believed.
+    pub(super) last_used_at: Option<u64>,
 }
 
 const ENGINE: &str = "engine";
@@ -100,17 +109,61 @@ fn code_from(text: &str) -> Result<CodeFrom, InvalidScope> {
     })
 }
 
-#[derive(Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
-pub(super) struct Loaded {
-    /// May include expired records: this module does not read a clock.
+/// Which outputs a controller may use. A version that knows only `All` keeps a list as it is,
+/// and gives that controller no access: it cannot tell what the list allows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Outputs {
+    All,
+    /// Their ids, from 1 to `MAX_OUTPUTS`, each once.
+    Only(Vec<String>),
+}
+
+const MAX_OUTPUTS: usize = 8;
+/// Of the ids of the router.
+const MAX_OUTPUT_ID: usize = 16;
+
+/// The player was off for longer than what counts of it. Shown to the owner for some time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WasOff {
+    /// Unix seconds, by the clock.
+    pub(super) since: u64,
+    /// How much time had passed when this was found.
+    pub(super) found: u64,
+}
+
+/// What a store holds. Nothing in it is checked before it is written or after it was read
+/// elsewhere than here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Content {
+    /// May include some that have ended: this module does not count time.
     pub(super) records: Vec<Record>,
-    pub(super) wall_high_water: u64,
+    pub(super) kept: Kept,
+    pub(super) was_off: Option<WasOff>,
     /// The number for the next controller, from 1.
     pub(super) next_number: u32,
     /// Whether a client was ever paired here. Unlike the number, a pairing that could
     /// not be saved does not count.
     pub(super) ever_paired: bool,
+}
+
+impl Content {
+    /// Of a new store.
+    pub(super) const EMPTY: Self = Self {
+        records: Vec::new(),
+        kept: Kept {
+            passed: 0,
+            clock: None,
+        },
+        was_off: None,
+        next_number: 1,
+        ever_paired: false,
+    };
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub(super) struct Loaded {
+    pub(super) content: Content,
     /// The file names another origin. The next save replaces that.
     pub(super) moved: bool,
 }
@@ -141,7 +194,7 @@ pub(super) enum Durable {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Cause {
-    /// A record or the wall time is not one this format can hold.
+    /// A record or a time is not one this format can hold.
     Invalid,
     TooLarge,
     NoSpace,
@@ -156,7 +209,10 @@ pub(super) enum Error {
     UnsafeFile,
     TooLarge,
     Damaged,
+    /// By a newer version. Going back to that one can still read it.
     UnsupportedVersion,
+    /// By an earlier version, none of which was ever published.
+    OldVersion,
     OtherIdentity,
     /// Opening failed in the operating system. Says nothing about the content.
     Unavailable(Errno),
@@ -177,6 +233,7 @@ impl Error {
             Self::TooLarge => "pairing_store_too_large",
             Self::Damaged => "pairing_store_damaged",
             Self::UnsupportedVersion => "pairing_store_unsupported_version",
+            Self::OldVersion => "pairing_store_old_version",
             Self::OtherIdentity => "pairing_store_other_identity",
             Self::Unavailable(_) => "pairing_store_unavailable",
             // Not knowing matters more to the caller than the cause.
@@ -261,7 +318,8 @@ pub(super) struct Store {
     directory: Flock<OwnedFd>,
     owner: u32,
     identity: Identity,
-    wall_high_water: u64,
+    /// The highest that was loaded or given to a save.
+    passed: u64,
     next_number: u32,
     /// Whether the visible file is known to be durable. Only a complete save
     /// by this store shows that: see `open`.
@@ -284,15 +342,12 @@ impl Store {
         let loaded = match read_file(&store.directory, store.owner)? {
             Some(bytes) => decode(&bytes, identity)?,
             None => Loaded {
-                records: Vec::new(),
-                wall_high_water: 0,
-                next_number: 1,
-                ever_paired: false,
+                content: Content::EMPTY,
                 moved: false,
             },
         };
-        store.wall_high_water = loaded.wall_high_water;
-        store.next_number = loaded.next_number;
+        store.passed = loaded.content.kept.passed;
+        store.next_number = loaded.content.next_number;
         store.clear_temporary()?;
         // An earlier process may have renamed the file and then stopped before
         // its directory sync. This does not settle the store: if that sync was
@@ -301,7 +356,7 @@ impl Store {
         Ok((store, loaded))
     }
 
-    /// Discards every record and the wall time, starts the numbers again, and
+    /// Discards every record and the time that has passed, starts the numbers again, and
     /// opens the empty store. For an explicit request only, never as a reaction
     /// to a failed `open`.
     ///
@@ -314,7 +369,7 @@ impl Store {
         store.clear_temporary()?;
         // Replacing is safer than removing. A second attempt to remove finds
         // nothing to do, and cannot show that the first one became durable.
-        store.save(&[], 0, 1, false)?;
+        store.save(Content::EMPTY)?;
         Ok(store)
     }
 
@@ -361,45 +416,33 @@ impl Store {
             directory,
             owner,
             identity: identity.clone(),
-            wall_high_water: 0,
+            passed: 0,
             next_number: 1,
             settled: false,
         })
     }
 
-    /// Replaces the stored content. The stored wall time and next number are the
+    /// Replaces the stored content. The stored passed time and next number are the
     /// highest ones loaded or given to any accepted save so far, even if that
     /// save failed. `ever_paired` is stored as given: after a pairing that failed, it
     /// can go back.
-    pub(super) fn save(
-        &mut self,
-        records: &[Record],
-        wall_high_water: u64,
-        next_number: u32,
-        ever_paired: bool,
-    ) -> Result<(), Error> {
-        let wall_high_water = wall_high_water.max(self.wall_high_water);
-        let next_number = next_number.max(self.next_number);
-        encode(
-            &self.identity,
-            records,
-            wall_high_water,
-            next_number,
-            ever_paired,
-        )
-        .and_then(|bytes| {
-            self.wall_high_water = wall_high_water;
-            self.next_number = next_number;
-            self.replace(&bytes).map_err(Cause::from)
-        })
-        .map_err(|cause| Error::Save {
-            cause,
-            durable: if self.settled {
-                Durable::Old
-            } else {
-                Durable::Unknown
-            },
-        })
+    pub(super) fn save(&mut self, mut content: Content) -> Result<(), Error> {
+        content.kept.passed = content.kept.passed.max(self.passed);
+        content.next_number = content.next_number.max(self.next_number);
+        encode(&self.identity, &content)
+            .and_then(|bytes| {
+                self.passed = content.kept.passed;
+                self.next_number = content.next_number;
+                self.replace(&bytes).map_err(Cause::from)
+            })
+            .map_err(|cause| Error::Save {
+                cause,
+                durable: if self.settled {
+                    Durable::Old
+                } else {
+                    Durable::Unknown
+                },
+            })
     }
 
     fn replace(&mut self, bytes: &[u8]) -> nix::Result<()> {
@@ -630,11 +673,21 @@ struct Envelope<'a> {
 struct Body<'a> {
     origin: &'a str,
     pin: Hex,
-    wall_high_water: u64,
+    /// Seconds. See `life.rs`.
+    passed: u64,
+    clock: Option<u64>,
+    was_off: Option<WasOffEntry>,
     next_number: u32,
     ever_paired: bool,
     #[serde(borrow)]
     records: Vec<Entry<'a>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WasOffEntry {
+    since: u64,
+    found: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -648,25 +701,66 @@ struct Entry<'a> {
     grant_id: &'a str,
     token_digest: Hex,
     right: Permission,
-    /// Which outputs it may use. Only `all` until there is a choice.
-    outputs: Outputs,
+    #[serde(borrow)]
+    outputs: OutputsEntry<'a>,
     /// Only a browser has it. The field is always there.
     browser_at: Option<&'a str>,
     claims: Option<Claim>,
     #[serde(borrow)]
     code_from: Cow<'a, str>,
     used: bool,
-    /// When a browser moved to its present address. This version cannot move one, so it
-    /// writes null, and takes anything else for damage.
-    moved_at: (),
+    moved_at: Option<u64>,
+    last_use: u64,
     paired_at: u64,
-    expires_at: u64,
+    last_used_at: Option<u64>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Outputs {
-    All,
+/// `"all"`, or the ids.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum OutputsEntry<'a> {
+    #[serde(borrow)]
+    Word(&'a str),
+    #[serde(borrow)]
+    Ids(Vec<&'a str>),
+}
+
+const ALL: &str = "all";
+
+impl<'a> From<&'a Outputs> for OutputsEntry<'a> {
+    fn from(outputs: &'a Outputs) -> Self {
+        match outputs {
+            Outputs::All => Self::Word(ALL),
+            Outputs::Only(ids) => Self::Ids(ids.iter().map(String::as_str).collect()),
+        }
+    }
+}
+
+impl TryFrom<&OutputsEntry<'_>> for Outputs {
+    type Error = InvalidScope;
+
+    fn try_from(entry: &OutputsEntry<'_>) -> Result<Self, InvalidScope> {
+        match entry {
+            OutputsEntry::Word(ALL) => Ok(Self::All),
+            OutputsEntry::Word(_) => Err(InvalidScope),
+            OutputsEntry::Ids(ids) => Ok(Self::Only(ids.iter().map(|&id| id.to_owned()).collect())),
+        }
+    }
+}
+
+fn valid_outputs(outputs: &Outputs) -> bool {
+    let Outputs::Only(ids) = outputs else {
+        return true;
+    };
+    let plain = |id: &String| {
+        (1..=MAX_OUTPUT_ID).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric())
+    };
+    (1..=MAX_OUTPUTS).contains(&ids.len())
+        && ids.iter().all(plain)
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(index, id)| !ids[..index].contains(id))
 }
 
 fn checksum(body: &[u8]) -> Hash {
@@ -690,14 +784,22 @@ fn valid_name(name: &str) -> bool {
     name.len() <= MAX_NAME && !name.chars().any(is_unsafe_in_name)
 }
 
-fn valid_records(records: &[Record], next_number: u32) -> bool {
+fn is_time(time: u64) -> bool {
+    time <= MAX_WIRE_INTEGER
+}
+
+/// No two may share anything, and none can have been used later than now.
+fn valid_records(records: &[Record], next_number: u32, passed: u64) -> bool {
     records.iter().enumerate().all(|(index, record)| {
         ControllerId::parse(&record.controller_id).is_ok()
             && GrantId::parse(&record.grant_id).is_ok()
-            && (1..=MAX_WIRE_INTEGER).contains(&record.expires_at)
-            && (1..record.expires_at).contains(&record.paired_at)
+            && record.last_use <= passed
+            && is_time(record.paired_at)
+            && record.last_used_at.is_none_or(is_time)
             && (1..next_number).contains(&record.number)
             && valid_name(&record.name)
+            && valid_outputs(&record.outputs)
+            && record.moved_at.is_none_or(is_time)
             && match &record.made_for.kind {
                 Kind::Client => true,
                 Kind::Browser { at } => valid_origin(at) && at.starts_with("https://"),
@@ -712,57 +814,96 @@ fn valid_records(records: &[Record], next_number: u32) -> bool {
     })
 }
 
-fn encode(
-    identity: &Identity,
-    records: &[Record],
-    wall_high_water: u64,
-    next_number: u32,
-    ever_paired: bool,
-) -> Result<Zeroizing<Vec<u8>>, Cause> {
-    if records.len() > MAX_RECORDS {
+fn valid_time(content: &Content) -> bool {
+    is_time(content.kept.passed)
+        && content.kept.clock.is_none_or(is_time)
+        && content
+            .was_off
+            .is_none_or(|off| is_time(off.since) && off.found <= content.kept.passed)
+}
+
+impl<'a> From<&'a Record> for Entry<'a> {
+    fn from(record: &'a Record) -> Self {
+        Self {
+            number: record.number,
+            name: Cow::Borrowed(&record.name),
+            controller_id: &record.controller_id,
+            grant_id: &record.grant_id,
+            token_digest: Hex::new(&record.token_digest),
+            right: record.right,
+            outputs: (&record.outputs).into(),
+            browser_at: match &record.made_for.kind {
+                Kind::Client => None,
+                Kind::Browser { at } => Some(at),
+            },
+            claims: record.claims,
+            code_from: match record.made_for.code_from {
+                CodeFrom::Engine => ENGINE.into(),
+                CodeFrom::HomeAssistant => HOME_ASSISTANT.into(),
+                CodeFrom::Client(id) => id.wire().into(),
+            },
+            used: record.used,
+            moved_at: record.moved_at,
+            last_use: record.last_use,
+            paired_at: record.paired_at,
+            last_used_at: record.last_used_at,
+        }
+    }
+}
+
+impl TryFrom<&Entry<'_>> for Record {
+    type Error = InvalidScope;
+
+    fn try_from(entry: &Entry<'_>) -> Result<Self, InvalidScope> {
+        Ok(Self {
+            number: entry.number,
+            name: entry.name.clone().into_owned(),
+            controller_id: entry.controller_id.to_owned(),
+            grant_id: entry.grant_id.to_owned(),
+            token_digest: *entry.token_digest.0,
+            right: entry.right,
+            made_for: MadeFor {
+                kind: entry
+                    .browser_at
+                    .map_or(Kind::Client, |at| Kind::Browser { at: at.to_owned() }),
+                code_from: code_from(&entry.code_from)?,
+            },
+            claims: entry.claims,
+            outputs: (&entry.outputs).try_into()?,
+            moved_at: entry.moved_at,
+            used: entry.used,
+            last_use: entry.last_use,
+            paired_at: entry.paired_at,
+            last_used_at: entry.last_used_at,
+        })
+    }
+}
+
+fn encode(identity: &Identity, content: &Content) -> Result<Zeroizing<Vec<u8>>, Cause> {
+    if content.records.len() > MAX_RECORDS {
         return Err(Cause::TooLarge);
     }
     if !valid_origin(&identity.origin)
-        || next_number == 0
-        || !(ever_paired || records.is_empty())
-        || (ever_paired && next_number == 1)
-        || !valid_records(records, next_number)
-        || wall_high_water > MAX_WIRE_INTEGER
+        || content.next_number == 0
+        || !(content.ever_paired || content.records.is_empty())
+        || (content.ever_paired && content.next_number == 1)
+        || !valid_time(content)
+        || !valid_records(&content.records, content.next_number, content.kept.passed)
     {
         return Err(Cause::Invalid);
     }
     let body = Body {
         origin: &identity.origin,
         pin: Hex::new(&identity.pin),
-        wall_high_water,
-        next_number,
-        ever_paired,
-        records: records
-            .iter()
-            .map(|record| Entry {
-                number: record.number,
-                name: Cow::Borrowed(&record.name),
-                controller_id: &record.controller_id,
-                grant_id: &record.grant_id,
-                token_digest: Hex::new(&record.token_digest),
-                right: record.right,
-                outputs: Outputs::All,
-                browser_at: match &record.made_for.kind {
-                    Kind::Client => None,
-                    Kind::Browser { at } => Some(at),
-                },
-                claims: record.claims,
-                code_from: match record.made_for.code_from {
-                    CodeFrom::Engine => ENGINE.into(),
-                    CodeFrom::HomeAssistant => HOME_ASSISTANT.into(),
-                    CodeFrom::Client(id) => id.wire().into(),
-                },
-                used: record.used,
-                moved_at: (),
-                paired_at: record.paired_at,
-                expires_at: record.expires_at,
-            })
-            .collect(),
+        passed: content.kept.passed,
+        clock: content.kept.clock,
+        was_off: content.was_off.map(|off| WasOffEntry {
+            since: off.since,
+            found: off.found,
+        }),
+        next_number: content.next_number,
+        ever_paired: content.ever_paired,
+        records: content.records.iter().map(Entry::from).collect(),
     };
     let mut content = Zeroizing::new(Vec::with_capacity(ENCODED_CAPACITY));
     serde_json::to_writer(&mut *content, &body).map_err(|_| Cause::Invalid)?;
@@ -777,6 +918,16 @@ fn seal(body: &[u8]) -> Zeroizing<Vec<u8>> {
     bytes.extend_from_slice(body);
     bytes.extend_from_slice(b"}\n");
     bytes
+}
+
+/// The same content, where each record has this list.
+#[cfg(test)]
+pub(super) fn with_outputs(bytes: &[u8], ids: &[&str]) -> Vec<u8> {
+    let Envelope { mut body, .. }: Envelope<'_> = serde_json::from_slice(bytes).unwrap();
+    for entry in &mut body.records {
+        entry.outputs = OutputsEntry::Ids(ids.to_vec());
+    }
+    seal(&serde_json::to_vec(&body).unwrap()).to_vec()
 }
 
 /// The origin in it, unchecked.
@@ -794,8 +945,11 @@ pub(super) fn grants(bytes: &[u8]) -> Option<Vec<String>> {
 
 pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
     let header: Header = serde_json::from_slice(bytes).map_err(|_| Error::Damaged)?;
-    if header.version != VERSION {
-        return Err(Error::UnsupportedVersion);
+    match header.version {
+        VERSION => {}
+        0 => return Err(Error::Damaged),
+        1..VERSION => return Err(Error::OldVersion),
+        _ => return Err(Error::UnsupportedVersion),
     }
     let Envelope { body, .. }: Envelope<'_> =
         serde_json::from_slice(bytes).map_err(|_| Error::Damaged)?;
@@ -804,46 +958,29 @@ pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error>
         pin: *body.pin.0,
     };
     let loaded = Loaded {
-        records: body
-            .records
-            .iter()
-            .map(|entry| {
-                Ok(Record {
-                    number: entry.number,
-                    name: entry.name.clone().into_owned(),
-                    controller_id: entry.controller_id.to_owned(),
-                    grant_id: entry.grant_id.to_owned(),
-                    token_digest: *entry.token_digest.0,
-                    right: entry.right,
-                    made_for: MadeFor {
-                        kind: entry
-                            .browser_at
-                            .map_or(Kind::Client, |at| Kind::Browser { at: at.to_owned() }),
-                        code_from: code_from(&entry.code_from)?,
-                    },
-                    claims: entry.claims,
-                    used: entry.used,
-                    paired_at: entry.paired_at,
-                    expires_at: entry.expires_at,
-                })
-            })
-            .collect::<Result<_, InvalidScope>>()
-            .map_err(|InvalidScope| Error::Damaged)?,
-        wall_high_water: body.wall_high_water,
-        next_number: body.next_number,
-        ever_paired: body.ever_paired,
+        content: Content {
+            records: body
+                .records
+                .iter()
+                .map(Record::try_from)
+                .collect::<Result<_, InvalidScope>>()
+                .map_err(|InvalidScope| Error::Damaged)?,
+            kept: Kept {
+                passed: body.passed,
+                clock: body.clock,
+            },
+            was_off: body.was_off.map(|off| WasOff {
+                since: off.since,
+                found: off.found,
+            }),
+            next_number: body.next_number,
+            ever_paired: body.ever_paired,
+        },
         moved: found.origin != identity.origin,
     };
     // Content has exactly one encoding. Comparing with it checks the values,
     // the checksum, and every byte that a JSON parser would let pass.
-    let expected = encode(
-        &found,
-        &loaded.records,
-        loaded.wall_high_water,
-        loaded.next_number,
-        loaded.ever_paired,
-    )
-    .map_err(|cause| match cause {
+    let expected = encode(&found, &loaded.content).map_err(|cause| match cause {
         Cause::TooLarge => Error::TooLarge,
         _ => Error::Damaged,
     })?;

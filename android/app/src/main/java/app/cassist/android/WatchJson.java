@@ -10,6 +10,8 @@ import java.util.Map;
 /** Closed envelope parser with strict JSON grammar, duplicate keys and bounded depth/nodes. */
 final class WatchJson {
     record Num(String token) {}
+    /** A home with 200 outputs, sent whole, has about 2,300 values. The size of the message bounds the memory. */
+    private static final int MAX_NODES = 8192;
     private final String text;
     private int at, nodes;
     private WatchJson(String text) { this.text = text; }
@@ -25,7 +27,7 @@ final class WatchJson {
     }
 
     private Object value(int depth) throws IOException {
-        if (depth > 32 || ++nodes > 2048) throw bad();
+        if (depth > 32 || ++nodes > MAX_NODES) throw bad();
         space();
         if (at == text.length()) throw bad();
         char c = text.charAt(at);

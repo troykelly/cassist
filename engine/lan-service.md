@@ -60,12 +60,13 @@ listener IP. DNS origins require their configured name in SNI. IP origins do
 not accept SNI, except for [the owner's own name](acme.md), which has a certificate and
 key of its own. Each HTTP `Host` must match the canonical authority or that name, independent
 of TLS; `Origin` and cookies are rejected. The service verifies leaf DER,
-validity, SAN, and key match at configuration. Neither the key nor the origin
+SAN, and key match at configuration. The dates of the leaf refuse nobody: whoever
+connects judges them, or looks at the key alone. Neither the key nor the origin
 can change on a running instance. The leaf can be renewed for the same key. The handoff includes the SHA-256 fingerprint
 of the exact leaf DER SPKI, never a value learned from discovery or client input.
 The client must independently authenticate the entire envelope, then verify the
-TLS version, key possession, name, validity, and pin before sending either
-secret. A pin in the envelope does not authenticate the envelope itself.
+TLS version, key possession, name, and pin before sending either secret. It ignores the
+dates of the certificate. A pin in the envelope does not authenticate the envelope itself.
 
 ### On every address
 
@@ -169,7 +170,7 @@ stored. A player token can open the app socket and read its own capabilities,
 which name no session, target or library. Every other route answers `404`, and
 [the socket](#player-controllers) otherwise offers only the player. An invalid token gets
 `401`. The [authority notes](lan.md#stored-controller-records) describe the
-store, its clock rules and its failures.
+store, the time that it counts and its failures.
 
 Nothing waits for the disk on the control thread. Each of these uses threads of
 its own, so a disk that hangs delays no other request, no expiry and no
@@ -228,8 +229,8 @@ suspicion, only a new key helps, and every client must drop the old pin: the
 | `saving_for` | More than a few seconds: the disk hangs. Includes saves that the service makes by itself |
 | `restart_needed` | Nothing is saved any more. No retry helps: start the player again, then check the list and revoke again |
 | `waiting` | How many pairings and revocations wait for the disk. If it stays above zero without `saving_for`, opening the directory again after a save hangs: a storage fault too |
-| `clock_behind` | Correct the clock. New pairings are refused until then |
-| `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, `pairing_clock_behind`, or `pairing_no_place` if all 32 places are taken |
+| `was_off_since` | By the clock, the player was off for more than 7 days. If an old copy of the folder was put back, removed devices can be in the list again |
+| `failed_pairing` | Why the last pairing failed: for example `pairing_save_no_space`, or `pairing_no_place` if all 32 places are taken |
 
 Until the first complete save, a full disk shows as `pairing_save_unknown`. Use
 `StoreError::no_space` to recognise it.

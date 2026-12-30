@@ -408,11 +408,28 @@ public final class PlayerRuntimeTest extends PlayerFixture {
             assertEquals(attempts, openings.size());
             access((Access) one[2]);
             nothingLeft();
-            boolean canTry = one[0] != Refusal.UNAUTHORIZED;
             player.retry();
-            assertEquals(attempts + (canTry ? 1 : 0), openings.size());
-            if (canTry) goLive();
+            assertEquals("a person may always ask", attempts + 1, openings.size());
+            goLive(); // Also after a 401: the removal there may not have been saved.
         }
+    }
+
+    @Test public void afterARefusalAPersonAsksAtMostOnceAMinute() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.UNAUTHORIZED, 0);
+        int attempts = openings.size();
+        advance(59_999);
+        player.retry();
+        assertEquals(attempts, openings.size());
+        access(Access.REMOVED);
+        advance(1);
+        player.retry();
+        assertEquals(attempts + 1, openings.size());
+        refuse(Refusal.UNAUTHORIZED, 0);
+        player.retry();
+        assertEquals("the minute begins anew", attempts + 1, openings.size());
     }
 
     @Test public void anUnknownWatchErrorMeansUpdateNeeded() {

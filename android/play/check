@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Check the texts, images and records for Google Play. Needs no Android SDK and no network."""
+
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as xml
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+VALUES = ROOT / "android/app/src/player/res/values"
+
+
+def require(good, message):
+    if not good:
+        sys.exit(f"android/play/check: {message}")
+
+
+def png(path):
+    """Width, height, and whether there is transparency."""
+    head = path.read_bytes()[:26]
+    require(head[:8] == b"\x89PNG\r\n\x1a\n", f"{path.name} is not a PNG file")
+    width, height, depth, colour = struct.unpack(">IIBB", head[16:26])
+    require(depth == 8, f"{path.name} must have 8 bits per colour")
+    return width, height, colour in (4, 6)
+
+
+def words(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# The limits are those of Google Play, seen in December 2026.
+for folder in sorted((HERE / "listing").iterdir()):
+    for name, limit in (("title", 30), ("short", 80), ("full", 4000)):
+        text = (folder / f"{name}.txt").read_text(encoding="utf-8").strip()
+        require(0 < len(text) <= limit, f"{folder.name}/{name}.txt has {len(text)} characters, the limit is {limit}")
+    graphics = json.loads((folder / "graphics.json").read_text(encoding="utf-8"))
+    require(set(graphics) == {"icon.png", "feature.png"} and all(0 < len(text) <= 140 for text in graphics.values()),
+            "The icon and the wide picture need a description of at most 140 characters")
+    pictures = sorted((folder / "phone").glob("*.png"))
+    require(2 <= len(pictures) <= 8, "Google Play wants 2 to 8 screenshots")
+    captions = json.loads((folder / "phone/captions.json").read_text(encoding="utf-8"))
+    require(list(captions) == [p.name for p in pictures], "Each screenshot needs its caption, in the same order")
+    for picture in pictures:
+        require(png(picture) == (1080, 1920, False), f"{picture.name} must be 1080 x 1920 without transparency")
+        require(len(captions[picture.name]) <= 140 and "simulated player" in captions[picture.name].lower(),
+                f"The caption of {picture.name} must name the simulated player, in at most 140 characters")
+require(png(HERE / "icon.png") == (512, 512, True), "icon.png must be 512 x 512 with an alpha channel")
+require(png(HERE / "feature.png") == (1024, 500, False), "feature.png must be 1024 x 500 without transparency")
+
+# The app and the public page say the same.
+policy = (ROOT / "docs/privacy-policy.md").read_text(encoding="utf-8").split("\n\n")
+policy = " ".join(part.removeprefix("## ") for part in policy if not part.startswith(("# ", "**Draft.")))
+strings = {s.get("name"): "".join(s.itertext()) for s in xml.parse(VALUES / "privacy.xml").getroot()}
+require(words(strings["privacy_text"].replace("\\n", " ")) == words(policy),
+        "docs/privacy-policy.md and privacy.xml say different things")
+
+uploads = json.loads((HERE / "uploads.json").read_text(encoding="utf-8"))
+require(set(uploads) == {"schema", "uploads"} and uploads["schema"] == 1, "uploads.json has a wrong form")
+last = 0
+for upload in uploads["uploads"]:
+    require(set(upload) == {"versionCode", "versionName", "commit", "sha256", "track"}, "An upload has wrong fields")
+    require(type(upload["versionCode"]) is int and upload["versionCode"] > last, "Each versionCode must be higher than the last")
+    require(all(re.fullmatch("[0-9a-f]{64}", upload[f]) for f in ("commit", "sha256")), "A commit or SHA-256 is wrong")
+    last = upload["versionCode"]
+
+# People type these two at a computer, and old apps keep them for years. So there is no other one, and no placeholder.
+# 192.0.2.10 is reserved for examples (RFC 5737): it shows what the address of a Cassist at home looks like.
+PUBLIC = {"address_install": "https://cassist.app/install", "address_guide": "https://cassist.app/guide"}
+shown = {s.get("name"): "".join(s.itertext()) for file in sorted(VALUES.glob("*.xml")) for s in xml.parse(file).getroot().iter("string")}
+require({name: shown.get(name) for name in PUBLIC} == PUBLIC, "The two public addresses of the app are wrong")
+for name, text in shown.items():
+    for address in re.findall(r"https?://[^\s<>\"”]+", text):
+        require(PUBLIC.get(name) == address or address.rstrip(".") == "https://192.0.2.10:8443", f"The text {name} has another address: {address}")
+    require(not re.search(r"\.(invalid|example|test)\b|\bexample\.(com|net|org)\b", text), f"The text {name} has a placeholder")
+    # The guide shows the right line for each installation. The first release has no backup of Cassist and no way to restore one.
+    require(not re.search(r"cassist-engine|\bsudo\b|\bdocker\b", text), f"The text {name} shows a command")
+    require(name == "privacy_text" or not re.search(r"\bback(ed)?[ -]?ups?\b|\brestor", text, re.I), f"The text {name} speaks of a backup")
+
+# build-release refuses wrong input before it builds anything.
+with tempfile.TemporaryDirectory() as folder:
+    key = Path(folder, "key")
+    key.touch()
+    env = {"PATH": os.environ["PATH"], "ANDROID_HOME": folder, "CASSIST_UPLOAD_KEYSTORE": str(key), "CASSIST_UPLOAD_PASSWORD": "x"}
+    good = ["2026.12.23.1", "1", f"{folder}/out"]
+    for args, name, answer in (
+            (good[:2], "example.synthetic.release", "usage"),
+            ([*good[:2], str(HERE / "out")], "example.synthetic.release", "outside of every Git|has changes"),
+            (good, "", "Give the package name"),
+            (good, "Not a name", "not a package name"),
+            (["1.0", *good[1:]], "example.synthetic.release", "CalVer|YYYY"),
+            (["2026.12.23.01", *good[1:]], "example.synthetic.release", "YYYY"),
+            ([good[0], "0", good[2]], "example.synthetic.release", "not a versionCode"),
+            ([good[0], "2100000001", good[2]], "example.synthetic.release", "not a versionCode"),
+            ([good[0], str(last), good[2]], "example.synthetic.release", "not a versionCode|has had this")):
+        run = subprocess.run([ROOT / "android/build-release", *args], input=name and name + "\n", env=env, text=True,
+                             capture_output=True, timeout=60)
+        require(run.returncode and re.search(answer, run.stderr), f"build-release did not refuse {args} {name!r}: {run.stderr}")
+        require(not name or name not in run.stdout + run.stderr, "build-release printed the package name")
+        require(not Path(folder, "out").exists() and not (HERE / "out").exists(), "build-release left a folder")
+print("CASSIST_ANDROID_PLAY_OK")
