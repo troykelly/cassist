@@ -665,12 +665,6 @@ class Engine(lines.Setup, listing.Listing):
                         raise answer
                     if answer is not None:
                         return {**answer, 'repeated': True}
-            # Individually quiet changes can together restore a route without
-            # its mute. Inspect the settled batch, not a list of ways to remove it.
-            if (not ask and not unsafe and not body.get('check') and len(changes) > 1
-                    and (keep and asked['ageMs'] is None or age > AGE_MS)):
-                unsafe = self._run(changes, client, name, operation, check=True, compare_routes=True)
-                ask = age > AGE_MS and unsafe
             if keep:
                 if asked['ageMs'] is None and unsafe:
                     raise Refused('invalid_request', 'ageMs')
@@ -680,11 +674,27 @@ class Engine(lines.Setup, listing.Listing):
             elif ask and not body.get('check'):
                 raise Refused('not_received')  # Too old, and nobody can ask what became of it.
             try:
-                if any(there[1] > line[1] if line and there and there[0] == line[0]  # In one connection the order of sending counts, exactly.
-                       else (late or age >= 100) and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
-                       for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
-                    raise Refused('newer_command')
-                answer = getattr(self, f'_{operation}')(body, client, name)
+                def guard(new=None):
+                    # A list of quiet changes can restore a muted line without its mute.
+                    if new is not None and self._raises_route(new):
+                        if keep and asked['ageMs'] is None:
+                            raise Refused('invalid_request', 'ageMs')
+                        if age > AGE_MS:
+                            raise Refused('not_received')
+                        wishes.extend(('loud', things) for kind, things in tuple(wishes) if kind == 'quiet')
+                    if not line and not late and age < 100:
+                        return
+                    if any(there[1] > line[1] if line and there and there[0] == line[0]
+                           else (late or age >= 100) and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
+                           for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
+                        raise Refused('newer_command')
+
+                if (operation == 'apply' and not unsafe and not body.get('check') and len(changes) > 1
+                        and (line or late or age >= 100 or keep and asked['ageMs'] is None)):
+                    answer = self._apply(body, client, name, guard)
+                else:
+                    guard()
+                    answer = getattr(self, f'_{operation}')(body, client, name)
                 if keep and asked['ageMs'] is None:
                     result = answer['results'][0] if operation == 'apply' else answer
                     if not result.get('warning'):
@@ -700,6 +710,11 @@ class Engine(lines.Setup, listing.Listing):
                         if line[1] >= there[1] if line and there and there[0] == line[0] else wished >= when:
                             mine[where] = wished, line
             except Refused as refused:
+                if refused.code == 'invalid_request' and refused.field == 'ageMs':
+                    raise
+                if refused.code == 'not_received' and keep:
+                    self.requests[key] = now, content, None, told
+                    raise
                 answer = refused
             if keep:
                 self.requests[key] = now, content, answer, now + self.slow
@@ -783,17 +798,29 @@ class Engine(lines.Setup, listing.Listing):
         if RIGHTS.index(right) > RIGHTS.index(self.right):
             raise Refused('forbidden')
 
-    def _apply(self, body, client, name):
+    def _raises_route(self, new):
+        for id, route in new['routes'].items():
+            old = self.data['routes'].get(id)
+            if not route['mute'] and (not old or old['mute']):
+                return True
+            if old and self._sounds(new, route) and self._gain(route) > self._gain(old):
+                if old['fade'] and old['_fade']['end'] and not route['fade']:
+                    route['gain'] = self._gain(old)  # Keep the outgoing side where it was.
+                else:
+                    return True
+        return False
+
+    def _apply(self, body, client, name, guard=None):
         for id, revision in body.get('expect', {}).items():
             if id in self.data['routes']:
                 raise Refused('invalid_request', 'expect', id)
             one = next((self.data[where][id] for where in ('inputs', 'outputs', 'buses', 'groups') if id in self.data[where]), None)
             if not one or one['revision'] != revision:
                 raise Refused('stale', 'expect', id, one and self._now_there(self.data, id))
-        return self._run(body['changes'], client, name, 'apply', body.get('check', False))
+        return self._run(body['changes'], client, name, 'apply', body.get('check', False), guard)
 
-    def _run(self, changes, client, name, operation, check=False, compare_routes=False):
-        keep = self.number, self.tracks, dict(self.made_for)
+    def _run(self, changes, client, name, operation, check=False, guard=None):
+        keep = self.number, self.tracks, dict(self.made_for), self.places.copy(), self.refused
         new, refs, results, seen = copy.deepcopy(self.data), {}, [], []
         command_states = set()
         try:
@@ -817,14 +844,16 @@ class Engine(lines.Setup, listing.Listing):
                 results.append({'changed': new != before, 'id': id, 'warning': warning})
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
-        except Refused:
-            self.number, self.tracks, self.made_for = keep
+            if guard:
+                guard(new)
+        except Refused as refusal:
+            reported = self.refused
+            self.number, self.tracks, self.made_for, self.places, self.refused = keep
+            if not check and refusal.code == 'host_not_allowed':
+                self.refused = reported  # Setup shows a real refusal, not a dry run.
             raise
         if check:
-            self.number, self.tracks, self.made_for = keep
-            if compare_routes:
-                return any(not route['mute'] and (id not in self.data['routes'] or self.data['routes'][id]['mute']
-                           or self._gain(route) > self._gain(self.data['routes'][id])) for id, route in new['routes'].items())
+            self.number, self.tracks, self.made_for, self.places, self.refused = keep
         ended = [id for id in self.data['routes'] if id not in new['routes']]
         if check:
             known = {id for name in LISTS for id in self.data[name]}

@@ -230,6 +230,51 @@ class Rules(unittest.TestCase):
         self.assertEqual(quiet['results'][0]['warning']['code'], 'age_missing')
         self.assertEqual(self.heard(ends['to']), [])
 
+    def test_quiet_batch_stops_a_fading_player_even_without_a_timely_age(self):
+        self.engine.real_fades = True
+        for age in ({}, {'ageMs': 12000}):
+            with self.subTest(age=age):
+                self.apply(play())
+                route = next(iter(self.state()['routes']))
+                self.assertNotIn('code', self.apply({'kind': 'fade', 'route': route, 'mute': True, 'ms': 60000}))
+                self.now += 55
+                answer = self.apply({'kind': 'transport', 'output': 'out-kitchen', 'action': 'stop'},
+                                    {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5},
+                                    requestId=f'stop-{len(age)}', engineInstance=self.engine.instance, **age)
+                self.assertNotIn('code', answer)
+                self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
+
+    def test_a_delayed_batch_cannot_undo_another_clients_mute(self):
+        ends = {'from': 'in-studio', 'to': 'out-kitchen'}
+        route = self.apply({'kind': 'route', **ends})['results'][0]['id']
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': True}, client='other')
+        before = self.ask('state', {})
+        changes = ({'kind': 'unroute', 'route': route}, {'kind': 'setRoutes', 'to': ends['to'], 'from': [ends['from']]})
+        self.assertEqual(self.apply(*changes, **self.old('restore'))['code'], 'newer_command')
+        self.assertEqual(self.ask('state', {}), before)
+
+    def test_refused_and_checked_batches_do_not_move_a_bookmark(self):
+        self.apply(play(source='novel'))
+        self.now += 1
+        self.engine.tick()  # Before the first automatic bookmark at three seconds.
+        before = dict(self.engine.places)
+        stop = {'kind': 'transport', 'input': 'in-1', 'action': 'stop'}
+        self.assertNotIn('code', self.apply(stop, check=True))
+        self.assertEqual(self.engine.places, before)
+        self.assertEqual(self.apply(stop, {'kind': 'transport', 'input': 'in-missing', 'action': 'stop'})['code'], 'not_found')
+        self.assertEqual(self.engine.places, before)
+
+    def test_stale_expect_precedes_batch_errors_and_is_remembered(self):
+        revision = self.state()['outputs']['out-kitchen']['revision']
+        self.apply(play())
+        changes = ({'kind': 'transport', 'input': 'in-missing', 'action': 'stop'},
+                   {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5})
+        request = {'requestId': 'stale-list', 'engineInstance': self.engine.instance, 'expect': {'out-kitchen': revision}}
+        answer = self.apply(*changes, **request)
+        self.assertEqual(answer['code'], 'stale')
+        self.assertEqual(self.apply(*changes, **request, ageMs=1), answer)
+        self.assertEqual(self.apply(play(), **request, ageMs=1)['code'], 'request_id_reused')
+
     def test_the_shared_repeats(self):
         for case in EXAMPLES['repeats']['engine']:
             with self.subTest(case['note']):
