@@ -533,19 +533,25 @@ mod tests {
     #[test]
     #[ignore = "needs a private network"]
     fn private_network_follows_a_neighbour_over_a_real_socket() {
-        follows_a_neighbour(None);
+        follows_a_neighbour(None, false);
     }
 
     /// Its frames leave 5 ms after they were given to it, and so do their time stamps.
     #[test]
     #[ignore = "needs a private network"]
     fn private_network_a_card_that_sends_late_is_no_trouble() {
-        follows_a_neighbour(Some("tc qdisc add dev here root netem delay 5ms"));
+        follows_a_neighbour(Some("tc qdisc add dev here root netem delay 5ms"), false);
+    }
+
+    #[test]
+    #[ignore = "needs a private network and a 75-second outage"]
+    fn private_network_recovers_after_sustained_transmit_timestamp_loss() {
+        follows_a_neighbour(None, true);
     }
 
     /// A made-up switch on the other end of a virtual cable. Its clock is that of this computer
     /// plus a constant, and its times are those of the kernel, as ours.
-    fn follows_a_neighbour(before: Option<&str>) {
+    fn follows_a_neighbour(before: Option<&str>, long_outage: bool) {
         const AHEAD: u64 = 1_800_000_000_000_000_000;
         let mut cards = std::process::Command::new("ip");
         let cards = cards.args(["-o", "link", "show", "up"]).output().unwrap();
@@ -581,6 +587,30 @@ mod tests {
             }
             None
         };
+        let mut before_outage = if long_outage {
+            // Observe a real request so that the first request after the outage can
+            // prove how many sequence numbers were spent while the peer was down.
+            let end = Instant::now() + Duration::from_secs(5);
+            let sequence = loop {
+                assert!(Instant::now() < end, "no initial peer-delay request");
+                let mut bytes = [0; FRAME];
+                if let Some(received) = switch.receive(&mut bytes).unwrap() {
+                    if let Some(message) = Message::read(&bytes[..received.length]) {
+                        if message.body == Body::Question {
+                            break message.sequence;
+                        }
+                    }
+                }
+            };
+            // An AF_PACKET send on here can succeed without a TX timestamp while
+            // its veth peer is down. Leave time for more than 64 such requests.
+            system("ip link set there down");
+            thread::sleep(Duration::from_secs(75));
+            system("ip link set there up");
+            Some(sequence)
+        } else {
+            None
+        };
         let started = Instant::now();
         let (mut turn, mut good, mut asked_us, mut worst) = (0_u16, 0, 0, 0);
         let mut next = Instant::now();
@@ -596,6 +626,13 @@ mod tests {
                 let at = received.stamp.and_then(|stamp| local(stamp).unwrap());
                 if let (Some(message), Some(at)) = (message, at) {
                     if message.body == Body::Question {
+                        if let Some(sequence) = before_outage.take() {
+                            assert!(
+                                usize::from(message.sequence.wrapping_sub(sequence))
+                                    > RETIRED_LIMIT + 1,
+                                "too few peer-delay requests during the outage"
+                            );
+                        }
                         asked_us += 1;
                         if let Some(left) = send(&answer(own, &message, at + AHEAD)) {
                             send(&answer_follow_up(own, &message, left + AHEAD));
