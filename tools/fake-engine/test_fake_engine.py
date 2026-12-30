@@ -1066,6 +1066,45 @@ class Rules(unittest.TestCase):
         self.assertNotIn('code', self.apply({'kind': 'setVolume', 'output': group, 'percent': 30, 'onlyDown': True}))
         self.assertEqual([self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-garden')], [0, 0])
 
+    def test_only_down_preserves_group_rounding_and_accepts_late_steps(self):
+        group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
+        for room, percent in [('out-kitchen', 31), ('out-garden', 7)]:
+            self.assertNotIn('code', self.ask('output', {'id': room, 'percent': percent}, client='other'))
+        for age, percent, expected in [({}, 20, [20, 5]), ({'ageMs': 12000}, 10, [10, 2])]:
+            request = {'requestId': f'down-{percent}', 'engineInstance': self.engine.instance, **age}
+            self.assertNotIn('code', self.apply({'kind': 'setVolume', 'output': group, 'percent': percent, 'onlyDown': True}, **request))
+            self.assertEqual([self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-garden')], expected)
+
+    def test_only_down_holds_mute_and_keeps_a_falling_fade_on_time(self):
+        route = self.fading()
+        def lower(gain):
+            self.assertNotIn('code', self.apply({'kind': 'setRoute', 'route': route, 'gain': gain, 'onlyDown': True}))
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': True, 'gain': -50})
+        lower(-10)
+        self.assertEqual(self.route(route), (-50, True, None))
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': False, 'gain': 0})
+        self.apply({'kind': 'fade', 'route': route, 'gain': -600, 'ms': 4000})
+        self.now += 1
+        lower(-200)
+        self.assertEqual(self.route(route), (-200, False, (-600, 3000)))
+        self.now += 3
+        self.assertEqual(self.route(route), (-600, False, None))
+        self.apply({'kind': 'fade', 'route': route, 'gain': 0, 'ms': 4000})
+        self.now += 2
+        gain = self.route(route)[0]
+        lower(0)
+        self.assertEqual(self.route(route), (gain, False, None))
+
+    def test_only_down_on_the_incoming_route_does_not_restore_the_outgoing_one(self):
+        old = self.fading()
+        new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000})['results'][0]['id']
+        self.now += 2
+        self.assertNotIn('code', self.apply({'kind': 'setRoute', 'route': new, 'gain': -90, 'onlyDown': True}, **self.old('down', ageMs=12000)))
+        self.assertEqual(self.route(old), (-30, False, (None, 2000)))
+        self.now += 2
+        self.assertNotIn(old, self.state()['routes'])
+        self.assertEqual(self.route(new), (-90, False, None))
+
     def test_crossfade_wishes_are_specific_to_the_pair(self):
         for related in (False, True, 'group', 'route'):
             self.setUp()

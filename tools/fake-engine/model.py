@@ -381,7 +381,7 @@ class Engine(lines.Setup, listing.Listing):
     def _fades(self, data):
         """Ends what is over, and begins a crossfade whose new sound is there. True, if something happened."""
         for route in list(data['routes'].values()):
-            if route['fade'] and route['_fade']['end'] and self._left(route) and not any(
+            if route['fade'] and route['_fade']['end'] and not route['_fade'].get('alone') and self._left(route) and not any(
                     one is not route and one['fade'] and one['_fade'].get('pair') == route['_fade'].get('pair') for one in data['routes'].values()):
                 route.update(gain=route['_fade']['keep'], fade=None)  # The new sound ended in another way: the old one goes on as before.
                 return True
@@ -761,7 +761,7 @@ class Engine(lines.Setup, listing.Listing):
             elif action in ('setRoute', 'fade', 'route'):
                 mute = change.get('mute', False if action == 'fade' and 'gain' in change else None)  # A fade to a gain is heard.
                 values = {(name, route['id']) for route in ends for name, one in (('gain', change.get('gain')), ('mute', mute)) if one is not None}
-                louder = mute is False or any(
+                louder = mute is False or not change.get('onlyDown') and any(
                     'gain' in change and route['gain'] < change['gain']
                     or (action == 'fade' or 'gain' in change) and route['fade']
                     and (route['fade']['to'] is None or route['fade']['to'] < self._gain(route)) for route in ends)
@@ -1252,6 +1252,22 @@ class Batch(listing.Changes):
         if not routes:
             raise Refused('not_found', 'route', change.get('route'))
         for route in routes:
+            if change.get('onlyDown'):
+                now = self.engine._gain(route)
+                gain = min(change['gain'], now)
+                if route['fade']:
+                    fade = route['_fade']
+                    if fade['to'] is None or fade['to'] <= gain:
+                        if gain < now:
+                            fade.update({'from': gain, 'ms': self.engine._left(route), 'since': self.engine.clock()})
+                            fade['keep'] = min(fade['keep'], gain)
+                        continue
+                    for other in self.data['routes'].values():
+                        if other['fade'] and other['_fade']['end'] and other['_fade']['pair'] == route['id']:
+                            other['_fade']['alone'] = True
+                self.still(route, both=False)
+                route['gain'] = gain
+                continue
             self.still(route, both='gain' not in change)
             route.update({key: change[key] for key in ('gain', 'mute') if key in change})
         return self.only(change, routes)
