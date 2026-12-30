@@ -1057,6 +1057,18 @@ class Rules(unittest.TestCase):
                     self.assertNotIn('code', self.ask('apply', body, line=line))
                     self.assertEqual(self.route(old), (gain, False, None))
 
+    def test_volume_from_rejects_stale_steps_and_rolls_back_the_batch(self):
+        room = 'out-kitchen'
+        self.ask('output', {'id': room, 'percent': 10})
+        request = {'id': room, 'percent': 20, 'expect': {room: self.state()['outputs'][room]['revision']}}
+        answer = self.ask('output', {**request, 'from': {room: 13}})
+        self.assertEqual((answer['code'], answer['id'], answer['current']['volume']), ('stale', room, 10))
+        self.assertEqual(self.ask('output', {**request, 'from': {}})['code'], 'invalid_request')
+        step = {'kind': 'setVolume', 'output': room}
+        self.assertEqual(self.apply({**step, 'percent': 5}, {**step, 'percent': 20, 'from': {room: 10}}, expect=request['expect'])['code'], 'stale')
+        self.assertEqual(self.state()['outputs'][room]['volume'], 10)
+        self.assertEqual(self.ask('output', {**request, 'from': {room: 12}})['volumes'], {room: 20})
+
     def test_volume_answers_capture_each_step_and_replay_the_original_levels(self):
         room = 'out-kitchen'
         step = {'kind': 'setVolume', 'output': room}

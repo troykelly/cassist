@@ -807,7 +807,10 @@ class Engine(lines.Setup, listing.Listing):
         if 'correctionMs' in body:
             self.needs('setup')
             raise Refused('unsupported', 'correctionMs', body['id'])
-        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], 'onlyDown': body.get('onlyDown', False)}], client, name, 'output')
+        step = {'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], 'onlyDown': body.get('onlyDown', False)}
+        if 'from' in body:
+            step['from'] = body['from']
+        answer = self._run([step], client, name, 'output')
         return {**done(answer.get('changed', True)), 'volumes': answer['results'][0]['volumes']}
 
     def needs(self, right):
@@ -1596,6 +1599,16 @@ class Batch(listing.Changes):
         to = self.find(change, 'output', 'outputs', 'groups')
         rooms = [self.data['outputs'][one] for one in self.outputs(to)]
         down = change.get('onlyDown')
+        if not down and 'from' in change:
+            shown = change['from']
+            for one in rooms:
+                if one['volume'] is None:
+                    continue
+                id = one['id']
+                if id not in shown:
+                    raise Refused('invalid_request', 'from', id)
+                if one['volume'] + 2 < shown[id]:
+                    raise Refused('stale', 'from', id, {**self.engine._now_there(self.data, id), 'volume': one['volume']})
         if to['id'] in self.data['outputs']:
             if 'volume' not in to['can']:
                 raise Refused('unsupported', 'output', to['id'])
