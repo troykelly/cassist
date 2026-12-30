@@ -518,6 +518,9 @@ mod tests {
             assert!(!pending.complete(&recent, now + 1));
             assert_eq!(pending.retired.len(), RETIRED_LIMIT - 1);
             assert!(pending.complete(&fresh, now + 2));
+            let evicted = question(port, 0);
+            assert!(pending.sent(&evicted, now + 3, || Ok(())).unwrap());
+            assert!(pending.complete(&evicted, now + 4));
         }
     }
 

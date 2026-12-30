@@ -164,7 +164,7 @@ neighbour over virtual network cards.
   software transmit timestamp per send. The 64-entry list prevents reuse of recent unresolved
   payloads even after a link error. A late completion within the timestamp age limit removes its
   entry without updating the clock. Overflow discards the oldest entry without stopping sends.
-  Request payloads repeat only after at least 65,536 seconds. The one-second software timestamp
+  Request payloads repeat after about 18 hours in normal operation. The one-second software timestamp
   age limit rejects completions from a previous wrap unless the wall clock changed enough to make
   the old timestamp appear recent. Response payloads also contain the request's receive time.
   Each drain reads at most eight records, including records without timestamps.
@@ -182,7 +182,8 @@ neighbour over virtual network cards.
 | Over virtual network cards with the kernel's time stamps, busy ARM64 machine, 11 runs of 15 s | 1.0 to 2.1 us in ten, 84 us in one |
 
 It needs a raw Ethernet socket. Whoever opens that needs a right, and the follower does not. A reviewer
-counted 10 wake-ups a second while it follows. Without a neighbour it is meant to be one or two.
+counted 10 wake-ups a second while it follows. With no transmit completion, polling can wake the
+thread about 50 times for each unanswered timestamp request, in addition to its normal wake-ups.
 
 ## Rate adaptation
 
