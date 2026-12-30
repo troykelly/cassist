@@ -83,13 +83,14 @@ test('one button stands out on each page, and it is the right one',()=>{
 test('an uncertain result replaces stale billing choices with one marked status check',()=>{
   assert.match(text(billingPage(states.unsure,mark,{code:'unsure'})),/please do not pay or change your card/);
   for (const code of ['confirming','two','unavailable','changed','unsure','unknown']) {
-    for (const view of [states.none,states.started,states.month,states.confirming,states.owed]) for (const chosen of [null,'month']) {
+    for (const [state,view] of Object.entries(states)) for (const chosen of [null,'month','year']) {
       const page=billingPage(view,mark,{code},chosen);
-      assert.deepEqual(forms(page),['/billing/refresh']);
-      assert.equal(page.split('role="alert"').length,2);
-      assert.equal(page.split('<h2').length,2);
-      assert.match(page,/class="primary">.*Refresh plan status/);
-      assert.doesNotMatch(page,/US\$|Choose your plan|Continue to Stripe|not seen a payment|\/billing\/end|name="plan"|No new purchase/);
+      const label=`${state}/${code}/${chosen??'no plan'}`;
+      assert.deepEqual(forms(page),['/billing/refresh'],label);
+      assert.equal(page.split('role="alert"').length,2,label);
+      assert.equal(page.split('<h2').length,2,label);
+      assert.match(page,/class="primary">.*Refresh plan status/,label);
+      assert.doesNotMatch(page,/US\$|Choose your plan|Continue to Stripe|not seen a payment|\/billing\/end|name="plan"|No new purchase/,label);
     }
   }
 });
