@@ -481,17 +481,27 @@ impl Socket {
     /// only the beginning, and leave room. If `into` is too short, that time is lost, and it
     /// is an error. Never waits.
     pub fn sent(&self, into: &mut [u8]) -> io::Result<Option<(usize, Stamp)>> {
+        loop {
+            match self.sent_next(into)? {
+                Sent::Stamped(length, stamp) => return Ok(Some((length, stamp))),
+                Sent::Unstamped => (),
+                Sent::Nothing => return Ok(None),
+            }
+        }
+    }
+
+    /// Takes at most one error-queue record, even when it does not carry a timestamp.
+    pub fn sent_next(&self, into: &mut [u8]) -> io::Result<Sent> {
         let flags = libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT;
-        while let Some(message) = self.take(&mut [], into, flags)? {
+        if let Some(message) = self.take(&mut [], into, flags)? {
             if message.cut {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            // Something else than a time: the next one may be there already.
-            if let Some(stamp) = message.stamp {
-                return Ok(Some((message.length, stamp)));
-            }
+            return Ok(message.stamp.map_or(Sent::Unstamped, |stamp| {
+                Sent::Stamped(message.length, stamp)
+            }));
         }
-        Ok(None)
+        Ok(Sent::Nothing)
     }
 
     /// One message, first into `head` and then into `body`.
@@ -533,6 +543,14 @@ impl Socket {
             stamp,
         }))
     }
+}
+
+/// What a single transmit error-queue read found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Stamped(usize, Stamp),
+    Unstamped,
+    Nothing,
 }
 
 /// What `receive_now` found.

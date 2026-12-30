@@ -9,6 +9,7 @@ mod date;
 mod estimate;
 mod filter;
 mod follower;
+mod gptp;
 mod message;
 mod run;
 mod shared;
@@ -21,6 +22,7 @@ use estimate::Mapping;
 use shared::Shared;
 use std::{io, sync::Arc};
 
+pub use gptp::{GptpAnnounce, GptpSettings, GptpStatus, Link, Neighbour};
 pub use run::Settings;
 
 const BILLION: i128 = 1_000_000_000;
@@ -54,6 +56,8 @@ pub enum State {
     Searching,
     /// One was found, but it is not known well enough.
     Settling(Source),
+    /// It is known as well as was asked for. With gPTP, the error is no proved limit, see
+    /// [`Clock::follow_gptp`].
     Locked(Source),
     /// It was locked. Now it is not heard, or not exact enough, or a message contradicts it.
     /// Its time goes on at the last speed for a while. The error is an expectation then and
@@ -64,7 +68,7 @@ pub enum State {
 }
 
 /// A network time. The true one is at most `error_ns` away while the state is `Locked`, if the grandmaster is
-/// right. While it is `Holding`, that is an expectation.
+/// right. While it is `Holding`, that is an expectation, and with gPTP always.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Time {
     pub ns: u64,
@@ -88,12 +92,33 @@ pub struct Clock {
     reach: u64,
     /// `None` for a clock without a thread.
     end: Option<Arc<run::End>>,
+    /// Only for gPTP.
+    gptp: Option<gptp::Shown>,
 }
 
 impl Clock {
     /// Starts to follow. Needs the right to use ports 319 and 320.
     pub fn follow(settings: Settings) -> io::Result<Self> {
         run::follow(settings)
+    }
+
+    /// Starts to follow the clock of AVB and Milan. `socket` is a raw one for the protocol
+    /// 0x88F7, on the network card of the sound. Only one follower for each card.
+    /// Give it a fresh socket that has never sent frames and has no other users.
+    ///
+    /// **Here `Locked` is no promise about the error.** It is an expectation, because nobody knows by
+    /// how much the time stamps of the kernel are off.
+    pub fn follow_gptp(
+        socket: cassist_raw_ethernet::Socket,
+        settings: GptpSettings,
+    ) -> io::Result<Self> {
+        gptp::follow(socket, settings)
+    }
+
+    /// What is known about the network of the clock, also without a lock. `None` for another
+    /// kind of clock. Takes a lock, so it is not for the renderer.
+    pub fn gptp_status(&self) -> Option<GptpStatus> {
+        self.gptp.as_ref().map(gptp::shown)
     }
 
     /// One for tests, without a network: network time is local time plus `offset_ns`.
@@ -121,6 +146,7 @@ impl Clock {
             shared: Arc::new(Shared::new()),
             reach,
             end: None,
+            gptp: None,
         }
     }
 

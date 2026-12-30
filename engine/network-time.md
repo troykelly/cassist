@@ -115,7 +115,7 @@ before this one with 230,400, other stalls and lost messages, found no wrong cla
   a virtual interface, both when it was gone for 12 s and when it was replaced at once.
 - With another grandmaster, the old time ends at once, and there is none until the new one is
   known. It is not held.
-- Not built: gPTP (802.1AS), peer delay, IPv6, being a master, and unicast.
+- Not built: IPv6, being a master, and unicast. gPTP is [apart from it](#gptp-for-avb-and-milan).
 
 `Clock::made_up` gives a clock for tests. `media` has the count of frames since 1970 and the RTP
 timestamps. Use only these functions, so that nobody rounds in another way. `tai_now` always
@@ -133,6 +133,62 @@ in a second. Time and memory of the processor were not measured.
 | Calls to the kernel for each message | 2: wait and read |
 | Memory that is taken while it runs | none, except at most 16 entries to learn the speed |
 | Reading the clock | copies 72 bytes, without a call to the kernel or a lock |
+
+## gPTP, for AVB and Milan
+
+`Clock::follow_gptp` follows a clock of IEEE 802.1AS over plain Ethernet. It gives the same `Clock` as
+above. **It was never tried with a real switch, a real device or another program,** only with a made-up
+neighbour over virtual network cards.
+
+- **It follows only the device at the other end of the cable.** It asks once a second how far that
+  one is. Only a neighbour that is near enough takes part, and only its time
+  counts. `GptpStatus::link` says `Capable`, or why not: `NoAnswer`, `Proving`, `TooFar`, `Several` or `NoCard`.
+  It can be `Capable` without a grandmaster. **Without it, nothing may be reserved.** One impossible time
+  stamp does not end it. A distance that comes near the limit may go beyond it by an eighth.
+- **If the network card is removed,** the follower needs a new socket, also if another card gets the same name.
+  If only the cable was out, it goes on by itself.
+- **A real AVB switch is not possible yet.** It normally takes a neighbour only up to 800 ns away. That needs
+  time stamps made by the network card, and nothing switches those on yet. With the time stamps of the
+  kernel used here, this computer seems to be several microseconds away. That follows from the way it is
+  measured; no switch was at hand to try it.
+- **The grandmaster** is the one that the neighbour names. This is never a grandmaster itself. So with
+  two computers with Cassist on one cable and nothing else, there is no time, and so no sound over AVB.
+  `GptpStatus` has the identity and the way to it also before the lock, and counts locks and their ends.
+- **The time** is a straight line through the last four seconds of measurements. Three in a row that agree
+  with each other and not with the line are a jump, and so is a new count of jumps from the grandmaster.
+  Then `time_base` is new. Without accepted Sync samples or Announce messages for three of their
+  respective intervals it leaves `Locked`. A socket error immediately removes link qualification;
+  the previous time can still be `Holding`, for 30 s at most. If the follower thread ends,
+  the time is `Lost` and its published link is no longer `Capable`.
+  If the same grandmaster comes back in that time, all goes on as before.
+- **Transmit timestamps** are matched by payload on a fresh, dedicated socket configured for one
+  software transmit timestamp per send. The 64-entry list prevents reuse of recent unresolved
+  payloads even after a link error. The next question skips any retired sequence numbers without
+  delaying the exchange. A late completion within the timestamp age limit removes its
+  entry without updating the clock. Overflow discards the oldest entry without stopping sends.
+  Request payloads repeat after about 18 hours in normal operation. The one-second software timestamp
+  age limit rejects completions from a previous wrap unless the wall clock changed enough to make
+  the old timestamp appear recent. Response payloads also contain the request's receive time.
+  Each drain reads at most eight records, including records without timestamps.
+- **The error** is made of the way to the neighbour, of what a time stamp can be off, and of the
+  measurements that lie furthest from the line. How far the kernel's time stamps are off is set to 5 us.
+  **That is a guess.** So `error_ns` is no proved limit here, unlike above. In a reviewer's simulation it was
+  never wrong with time stamps that were 1 us off. If one in four came 80 us late, 1 of 700 looks was wrong,
+  by up to 76 us.
+- **Anybody on the cable can send wrong messages,** and nothing in this protocol protects from that.
+  Questions from strangers share the same answer allowance as those from the neighbour (a burst
+  of eight, replenished at ten per second).
+  If more than one responder answers each of three consecutive questions, the follower marks the link
+  `Several` and stops asking for five minutes, as the standard requires.
+
+| At most off, with a made-up neighbour | |
+| --- | --- |
+| Simulated, time stamps up to 40 ns off, 2 minutes | 33 ns |
+| Over virtual network cards with the kernel's time stamps, busy ARM64 machine, 11 runs of 15 s | 1.0 to 2.1 us in ten, 84 us in one |
+
+It needs a raw Ethernet socket. Whoever opens that needs a right, and the follower does not. A reviewer
+counted 10 wake-ups a second while it follows. With no transmit completion, polling can wake the
+thread about 50 times for each unanswered timestamp request, in addition to its normal wake-ups.
 
 ## Rate adaptation
 
