@@ -122,6 +122,51 @@ async fn answers_and_news_go_to_the_feedback_port() {
     assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 
+/// An independent OSC 1.0 implementation can control the real UDP endpoint and read its reply.
+#[tokio::test]
+async fn rosc_peer_controls_volume_and_decodes_feedback() {
+    use rosc::{decoder, encoder, OscMessage, OscPacket, OscType};
+
+    let feedback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let feedback_port = feedback.local_addr().unwrap().port();
+    let (house, port) = serve_house(Access::Control, "127.0.0.1", feedback_port).await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.connect(("127.0.0.1", port)).await.unwrap();
+
+    let subscribe = encoder::encode(&OscPacket::Message(OscMessage {
+        addr: "/cassist/subscribe".into(),
+        args: vec![OscType::Int(1)],
+    }))
+    .unwrap();
+    peer.send(&subscribe).await.unwrap();
+
+    let mut bytes = [0; 512];
+    let receive_volume = |bytes: &[u8], volume| {
+        let (_, packet) = decoder::decode_udp(bytes).unwrap();
+        matches!(packet, OscPacket::Message(OscMessage { addr, args })
+            if addr == VOLUME && args == [OscType::Float(volume)])
+    };
+    let mut found_initial = false;
+    while !found_initial {
+        let (length, _) = soon(feedback.recv_from(&mut bytes)).await.unwrap();
+        found_initial = receive_volume(&bytes[..length], 0.0);
+    }
+
+    let set_volume = encoder::encode(&OscPacket::Message(OscMessage {
+        addr: VOLUME.into(),
+        args: vec![OscType::Float(0.5)],
+    }))
+    .unwrap();
+    peer.send(&set_volume).await.unwrap();
+    let mut found_changed = false;
+    while !found_changed {
+        let (length, _) = soon(feedback.recv_from(&mut bytes)).await.unwrap();
+        found_changed = receive_volume(&bytes[..length], 0.5);
+    }
+    assert_eq!(*house.volume.lock().unwrap(), 0.5);
+    assert_eq!(*house.told.lock().unwrap(), [0.5]);
+}
+
 /// In the name of a controller, somebody asks for the whole state a thousand times a second.
 #[test]
 fn a_forged_address_makes_no_flood() {

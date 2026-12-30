@@ -75,6 +75,8 @@ tokio = { version = "=1.54.2", features = ["signal"] }
 [dev-dependencies]
 domain = { version = "=0.13.1", default-features = false }
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring"] }
+# Independent OSC 1.0 wire encoder and decoder for interoperability fixtures.
+rosc = "=0.11.4"
 
 [[bench]]
 name = "timeline"
