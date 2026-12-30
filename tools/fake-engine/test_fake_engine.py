@@ -87,6 +87,55 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.apply(play(), check=True)['wouldEnd'], [])
         self.assertEqual(self.ask('state', {}), before)
 
+    def test_input_expect_tracks_rooms_through_a_bus(self):
+        source = 'in-studio'
+        revision = lambda: self.state()['inputs'][source]['revision']
+        bus = self.apply({'kind': 'createBus', 'name': 'Test bus'})['results'][0]['id']
+        before = revision()
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': source, 'to': bus}, expect={source: before}))
+        self.assertEqual(revision(), before)  # An unwired bus adds no room.
+        route = {'kind': 'route', 'from': bus, 'to': 'out-kitchen'}
+        snapshot = self.ask('state', {})
+        self.assertNotIn('code', self.apply(route, expect={source: before}, check=True))
+        self.assertEqual(self.ask('state', {}), snapshot)
+        self.assertNotIn('code', self.apply(route, expect={source: before}))
+        after = revision()
+        self.assertNotEqual(after, before)
+        snapshot = self.ask('state', {})
+        refused = self.apply({'kind': 'createBus', 'name': 'Must not be created'}, expect={source: before})
+        self.assertEqual((refused['code'], refused['id'], refused['current']['revision']), ('stale', source, after))
+        self.assertEqual(self.ask('state', {}), snapshot)
+
+    def test_input_revision_ignores_next_but_changes_on_pause(self):
+        source = self.apply(play())['results'][0]['id']
+        before = self.state()['inputs'][source]
+        self.assertNotIn('code', self.ask('transport', {'input': source, 'action': 'next'}))
+        after = self.state()['inputs'][source]
+        self.assertNotEqual(after['player']['track']['title'], before['player']['track']['title'])
+        self.assertEqual(after['revision'], before['revision'])
+        self.assertNotIn('code', self.ask('transport', {'input': source, 'action': 'pause'}))
+        paused = self.state()['inputs'][source]
+        self.assertEqual(paused['state'], 'paused')
+        self.assertNotEqual(paused['revision'], after['revision'])
+
+    def test_input_revision_changes_at_fade_boundaries_not_during_fade(self):
+        self.engine.real_fades = True
+        source, room = 'in-studio', 'out-kitchen'
+        def revision():
+            return self.state()['inputs'][source]['revision']
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': source, 'to': room}))
+        before = revision()
+        self.assertNotIn('code', self.apply({'kind': 'fade', 'from': source, 'to': room, 'gain': -120, 'ms': 2000}))
+        started = revision()
+        self.assertNotEqual(started, before)
+        self.now += 1
+        self.assertEqual(revision(), started)
+        self.now += 2
+        self.assertNotEqual(revision(), started)
+        ended = revision()
+        self.engine.pretend(room, available=False)
+        self.assertEqual(revision(), ended)
+
     def test_a_circle_is_refused(self):
         a, b = (one['id'] for one in self.apply({'kind': 'createBus', 'name': 'A'}, {'kind': 'createBus', 'name': 'B'})['results'])
         self.assertEqual(self.apply({'kind': 'route', 'from': a, 'to': b}, {'kind': 'route', 'from': b, 'to': a})['code'], 'loop')

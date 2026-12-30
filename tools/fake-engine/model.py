@@ -189,7 +189,7 @@ class Engine(lines.Setup, listing.Listing):
     def _input(self, id, name, kind, **more):
         return {'id': id, 'name': name, 'kind': kind, 'media': ['audio'], 'channels': 2, 'created': False, 'createdBy': None, 'removable': False,
                 'temporary': False, 'state': 'stopped', 'reason': None, 'forMs': None, 'waitsFor': None, 'startsInMs': None, 'can': [], 'whenUnheard': None, 'pausedByStop': None, 'lead': None, 'health': UNKNOWN,
-                'duck': None, 'player': None, **more}
+                'duck': None, 'player': None, 'revision': 'r0', **more}
 
     def _new(self, prefix):
         self.number += 1
@@ -765,9 +765,9 @@ class Engine(lines.Setup, listing.Listing):
 
     def _apply(self, body, client, name):
         for id, revision in body.get('expect', {}).items():
-            if id in self.data['inputs'] or id in self.data['routes']:
+            if id in self.data['routes']:
                 raise Refused('invalid_request', 'expect', id)
-            one = next((self.data[where][id] for where in ('outputs', 'buses', 'groups') if id in self.data[where]), None)
+            one = next((self.data[where][id] for where in ('inputs', 'outputs', 'buses', 'groups') if id in self.data[where]), None)
             if not one or one['revision'] != revision:
                 raise Refused('stale', 'expect', id, one and self._now_there(self.data, id))
         return self._run(body['changes'], client, name, 'apply', body.get('check', False))
@@ -797,7 +797,7 @@ class Engine(lines.Setup, listing.Listing):
             known = {id for name in LISTS for id in self.data[name]}
             return {'changed': False, 'results': [short({**one, 'id': one['id'] if one['id'] in known else None}) for one in results],
                     'wouldEnd': ended, 'wouldInterrupt': [id for id, one in self.data['inputs'].items() if self._ends(one, new['inputs'].get(id))]}
-        self._revise(new)
+        self._revise(new, command=True)
         for id, one in new['groups'].items():
             old = self.data['groups'].get(id)
             if not old or (old['name'], old['outputs']) != (one['name'], one['outputs']):
@@ -807,15 +807,53 @@ class Engine(lines.Setup, listing.Listing):
             self.history.append({'at': self.at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
         return {**done(changed), 'results': [short(one) for one in results]}
 
-    def _revise(self, new):
+    def _revise(self, new, command=False):
+        old = self.data
+        routes_changed = old['routes'] != new['routes']
+        if routes_changed:
+            before, after = self._input_paths(old), self._input_paths(new)
+        for id, one in new['inputs'].items():
+            previous = old['inputs'].get(id)
+            if (previous is None
+                    or command and (previous['state'], previous.get('_source')) != (one['state'], one.get('_source'))
+                    or routes_changed and before(id) != after(id)):
+                one['revision'] = f'r{self.count + 1}'
         for where in ('outputs', 'buses'):
             for id, one in new[where].items():
                 if self._heard(new, id) != self._heard(self.data, id):
                     one['revision'] = f'r{self.count + 1}'
 
     @staticmethod
+    def _input_paths(data):
+        """Return configured rooms and active fades on their paths, independent of output health."""
+        outgoing, known = {}, {}
+        for route in data['routes'].values():
+            if not route['mute']:
+                outgoing.setdefault(route['from'], []).append(route)
+
+        def paths(id):
+            if id not in known:
+                rooms, fades = set(), set()
+                for route in outgoing.get(id, ()):
+                    to = route['to']
+                    if to in data['outputs']:
+                        rooms.add(to)
+                    else:
+                        downstream, active = paths(to)
+                        if not downstream:
+                            continue
+                        rooms.update(downstream)
+                        fades.update(active)
+                    if route['fade']:
+                        fades.add(route['id'])
+                known[id] = rooms, fades
+            return known[id]
+
+        return paths
+
+    @staticmethod
     def _now_there(data, id):
-        one = next(data[name][id] for name in ('outputs', 'buses', 'groups') if id in data[name])
+        one = next(data[name][id] for name in ('inputs', 'outputs', 'buses', 'groups') if id in data[name])
         return {'routes': sorted(route['id'] for route in data['routes'].values() if route['to'] == id), 'revision': one['revision']}
 
     @staticmethod
@@ -869,6 +907,7 @@ class Engine(lines.Setup, listing.Listing):
                     if begins:
                         self.by_itself(new, one)
             self._settle(new)
+            self._revise(new)
             self._commit(new, self.data)
 
     def by_itself(self, new, one):
@@ -908,6 +947,7 @@ class Engine(lines.Setup, listing.Listing):
                 if route['fade']:
                     route['_fade']['ms'] = 0  # A fade that ran is at its end.
             self._settle(new)
+            self._revise(new)
             self._commit(new, self.data)
             for one in self.data['inputs'].values():
                 if one.get('_away') is not None:
