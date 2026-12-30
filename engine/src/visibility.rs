@@ -335,10 +335,18 @@ mod tests {
     fn cassist_says_little_and_nothing_about_the_computer() {
         let service = cassist(None, &id(), 8443);
         assert_eq!((service.name.as_str(), service.port), ("Cassist", 8443));
+        assert_eq!(service.kind, "_cassist._tcp");
+        assert!(service.subtypes.is_empty());
         let bytes: usize = service.txt.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
         assert_eq!(bytes, 69);
-        let keys: Vec<_> = service.txt.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["txtvers", "id", "protovers"]);
+        assert_eq!(
+            service.txt,
+            vec![
+                ("txtvers".to_owned(), "1".to_owned()),
+                ("id".to_owned(), id()),
+                ("protovers".to_owned(), "1".to_owned()),
+            ]
+        );
         assert_eq!(cassist(Some("Küche"), &id(), 1).name, "Küche");
         let mut key = [0; 32];
         key[..4].copy_from_slice(&[0, 0xab, 0x10, 0xff]);
