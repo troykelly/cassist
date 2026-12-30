@@ -1610,7 +1610,10 @@ class Batch(listing.Changes):
                 if one['volume'] + 2 < shown[id]:
                     # A refusal rolls back this batch, so report the committed level.
                     committed = self.engine.data
-                    raise Refused('stale', 'from', id, {**self.engine._now_there(committed, id), 'volume': committed['outputs'][id]['volume']})
+                    current = self.engine._now_there(committed, id)
+                    if (volume := committed['outputs'][id]['volume']) is not None:
+                        current['volume'] = volume
+                    raise Refused('stale', 'from', id, current)
         if to['id'] in self.data['outputs']:
             if 'volume' not in to['can']:
                 raise Refused('unsupported', 'output', to['id'])

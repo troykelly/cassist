@@ -1069,6 +1069,11 @@ class Rules(unittest.TestCase):
         self.assertEqual((rolled_back['code'], rolled_back['current']['volume']), ('stale', 10))
         self.assertEqual(self.state()['outputs'][room]['volume'], 10)
         self.assertEqual(self.ask('output', {**request, 'from': {room: 12}})['volumes'], {room: 20})
+        self.engine.pretend(room, volume=None)
+        unknown = self.apply({**step, 'percent': 5}, {**step, 'percent': 20, 'from': {room: 10}}, expect=request['expect'])
+        self.assertEqual(unknown['code'], 'stale')
+        self.assertNotIn('volume', unknown['current'])
+        self.assertIsNone(self.state()['outputs'][room]['volume'])
 
     def test_volume_answers_capture_each_step_and_replay_the_original_levels(self):
         room = 'out-kitchen'
