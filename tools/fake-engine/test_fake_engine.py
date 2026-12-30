@@ -174,7 +174,7 @@ class Rules(unittest.TestCase):
 
     def test_the_same_request_acts_once(self):
         self.apply(play())
-        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 0}
         self.assertNotIn('repeated', self.ask('transport', body))
         title = self.state()['inputs']['in-1']['player']['track']['title']
         self.assertTrue(self.ask('transport', body)['repeated'])
@@ -187,6 +187,19 @@ class Rules(unittest.TestCase):
         self.assertNotIn('repeated', self.ask('transport', body))
         self.engine.restart()
         self.assertEqual(self.ask('transport', body)['code'], 'outcome_unknown')
+
+    def test_missing_age_does_not_reserve_a_request_or_hide_a_repeat(self):
+        request = {'requestId': 'req-age', 'engineInstance': self.engine.instance}
+        self.assertEqual(self.apply(play(), **request, ask=True)['code'], 'invalid_request')
+        refused = self.apply(play(), **request)
+        self.assertEqual((refused['code'], refused['field']), ('invalid_request', 'ageMs'))
+        self.assertEqual(self.heard('out-kitchen'), [])
+        self.assertEqual(self.apply(play(), **request, ageMs=0)['results'][0]['id'], 'in-1')
+        self.assertTrue(self.apply(play(), **request)['repeated'])
+        stop = {'kind': 'transport', 'input': 'in-1', 'action': 'stop'}
+        answer = self.apply(stop, **{**request, 'requestId': 'req-stop'})
+        self.assertEqual(answer['results'][0]['warning']['code'], 'age_missing')
+        self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
 
     def test_the_shared_repeats(self):
         for case in EXAMPLES['repeats']['engine']:
@@ -2322,7 +2335,7 @@ class Wire(unittest.TestCase):
 
     def test_a_lost_answer_and_a_lost_request(self):
         self.begin_page()
-        wish = {'op': 'router.apply', 'body': {'changes': [play()], 'requestId': 'req-1', 'engineInstance': self.server.engine.instance}}
+        wish = {'op': 'router.apply', 'body': {'changes': [play()], 'requestId': 'req-1', 'engineInstance': self.server.engine.instance, 'ageMs': 0}}
         for what, done in (('request', False), ('answer', True)):
             self.http('POST', '/fake/lose', {'what': what})
             with self.assertRaises((http.client.HTTPException, ConnectionError)):
@@ -2429,9 +2442,9 @@ class Wire(unittest.TestCase):
         self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
         self.assertEqual(len(self.server.streams()), 1)
         engine = {'engineInstance': self.server.engine.instance}
-        for more in ({'requestId': 'r2', **engine, 'ask': True}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
+        for more in ({'requestId': 'r2', **engine, 'ask': True, 'ageMs': 1000}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
             self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', **more}})
-            self.assertEqual(len(self.server.streams()), 0 if 'ageMs' in more else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
+            self.assertEqual(len(self.server.streams()), 0 if more.get('ageMs') == 2000 else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
         self.line(self.stream('a'))
         self.assertTrue(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', 'requestId': 'r2', **engine}})[1]['body']['repeated'])
         self.assertEqual(len(self.server.streams()), 1)  # Nor does a repeated one.
@@ -2606,7 +2619,7 @@ class Wire(unittest.TestCase):
     def test_a_command_that_was_stuck(self):
         self.begin()
         client = self.connect()
-        ids = {'engineInstance': self.server.engine.instance}
+        ids = {'engineInstance': self.server.engine.instance, 'ageMs': 0}
         time.sleep(0.1)
         for number, (percent, sent, code) in enumerate(((5, 60_000, None), (90, 55_000, 'newer_command'), (80, 60_000, None)), 1):
             client.send({'type': 'request', 'id': number, 'op': 'router.output', 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent, 'requestId': f'r{number}', **ids}})

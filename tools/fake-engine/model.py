@@ -643,13 +643,16 @@ class Engine(lines.Setup, listing.Listing):
             age = told + late
             changes = body.get('changes', [{'kind': operation, **body}])
             wishes = self._wishes(changes)
-            ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
+            unsafe = any(kind != 'quiet' for kind, _ in wishes)
+            ask, keep = asked['ask'] or age > AGE_MS and unsafe, asked['requestId'] and not body.get('check')
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
             wished, self.wish_age = now - age / 1000, age
             line = line and (line[0], line[1] - told)
             if keep:
                 if asked['engineInstance'] != self.instance:
                     raise Refused('outcome_unknown')
+                if asked['ask'] and asked['ageMs'] is None:
+                    raise Refused('invalid_request', 'ageMs')
                 if key in self.requests:
                     _, before, answer, ready = self.requests[key]
                     if before != content:
@@ -662,6 +665,8 @@ class Engine(lines.Setup, listing.Listing):
                         raise answer
                     if answer is not None:
                         return {**answer, 'repeated': True}
+                if asked['ageMs'] is None and unsafe:
+                    raise Refused('invalid_request', 'ageMs')
                 if ask:
                     self.requests[key] = now, content, None, max(told, self.requests[key][3] if key in self.requests else 0)
                     raise Refused('not_received')
@@ -669,10 +674,13 @@ class Engine(lines.Setup, listing.Listing):
                 raise Refused('not_received')  # Too old, and nobody can ask what became of it.
             try:
                 if any(there[1] > line[1] if line and there and there[0] == line[0]  # In one connection the order of sending counts, exactly.
-                       else age and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
+                       else (late or age >= 100) and when > wished - (WAY_SECONDS if kind == 'loud' and who[0] != client else 0)
                        for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
                     raise Refused('newer_command')
                 answer = getattr(self, f'_{operation}')(body, client, name)
+                if keep and asked['ageMs'] is None:
+                    result = answer['results'][0] if operation == 'apply' else answer
+                    result['warning'] = {'code': 'age_missing', 'message': API['warnings']['age_missing']}
                 if not body.get('check'):
                     for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
