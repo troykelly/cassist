@@ -45,9 +45,13 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
         if (body.containsKey("check") || body.containsKey("ask")) return null;
         if (operation.equals("transport") && body.get("action") instanceof String action) {
             boolean input = body.containsKey("input"), output = body.containsKey("output");
-            if (input == output || !(body.get(input ? "input" : "output") instanceof String target)) return null;
+            if (input == output) return null;
+            Object selectedTarget = body.get(input ? "input" : "output");
+            if (!(selectedTarget instanceof String target)) return null;
             if (!id(target)) return null;
-            if (!(input ? scope.players : scope.rooms).contains(target)) throw new IllegalArgumentException("Target outside scope");
+            Set<String> allowedTargets = input ? scope.players : scope.rooms;
+            boolean targetInScope = allowedTargets.contains(target);
+            if (!targetInScope) throw new IllegalArgumentException("Target outside scope");
             return switch (action) {
                 case "stop", "pause", "cancel_preparing" -> new RouterIntent(scope, true, Scope.NONE);
                 case "play", "resume", "next", "previous", "seek", "start_now" -> new RouterIntent(scope, false, scope);
@@ -73,8 +77,12 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
     }
 
     private static boolean stepUp(Map<String, Object> body, String target, Scope scope, int level) {
-        if (!(body.get("from") instanceof Map<?, ?> from) || from.isEmpty()) return false;
-        if (!(body.get("expect") instanceof Map<?, ?> expect)) return false;
+        Object fromValue = body.get("from");
+        if (!(fromValue instanceof Map<?, ?> from)) return false;
+        boolean fromEmpty = from.isEmpty();
+        if (fromEmpty) return false;
+        Object expectValue = body.get("expect");
+        if (!(expectValue instanceof Map<?, ?> expect)) return false;
         if (!expect.containsKey(target)) return false;
         for (var entry : expect.entrySet()) {
             if (!(entry.getKey() instanceof String key)) return false;
