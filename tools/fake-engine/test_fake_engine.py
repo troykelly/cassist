@@ -1198,6 +1198,23 @@ class Rules(unittest.TestCase):
         self.assertEqual((self.heard('out-kitchen'), self.route(new)), (['in-studio'], (0, False, None)))
         self.assertEqual(self.state()['inputs']['in-1']['reason'], 'no_output')
 
+    def test_only_down_limits_a_separate_fade_while_waiting_for_sound(self):
+        for target in (-600, 60):
+            with self.subTest(target=target):
+                self.setUp()
+                old = self.fading()
+                self.engine.pretend('in-studio', sending=False)
+                new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 1000})['results'][0]['id']
+                self.assertNotIn('code', self.apply({'kind': 'fade', 'route': new, 'gain': target, 'ms': 4000}))
+                self.now += 1
+                self.assertNotIn('code', self.apply({'kind': 'setRoute', 'route': new, 'gain': -300, 'onlyDown': True}))
+                self.assertEqual(self.route(new), (-300, False, (-600, 3000) if target < 0 else None))
+                self.engine.pretend('in-studio', sending=True)
+                self.assertEqual(self.route(new), (-900, False, (-300, 1000)))
+                self.now += 1
+                self.assertNotIn(old, self.state()['routes'])
+                self.assertEqual(self.route(new), (-300, False, None))
+
     def test_only_down_preserves_a_waiting_crossfade(self):
         old = self.fading()
         self.engine.pretend('in-studio', sending=False)

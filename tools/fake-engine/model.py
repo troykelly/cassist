@@ -1258,8 +1258,6 @@ class Batch(listing.Changes):
                 if waiting := route.get('_cross'):
                     target, *rest = waiting['in']
                     waiting['in'] = (min(target, gain), *rest)
-                    route['gain'] = gain
-                    continue
                 if route['fade']:
                     fade = route['_fade']
                     if fade['to'] is None or fade['to'] <= gain:
@@ -1273,8 +1271,8 @@ class Batch(listing.Changes):
                     for other in self.data['routes'].values():
                         if other['fade'] and other['_fade']['end'] and other['_fade']['pair'] == route['id']:
                             other['_fade']['alone'] = True
-                self.still(route, both=False)
-                route['gain'] = gain
+                # Stop only the running fade, not a crossfade still waiting for sound.
+                route.update(gain=gain, fade=None)
                 continue
             self.still(route, both='gain' not in change)
             route.update({key: change[key] for key in ('gain', 'mute') if key in change})
