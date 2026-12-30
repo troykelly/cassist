@@ -28,8 +28,11 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
     }
 
     RouterIntent {
-        if (scope == null || makesSound == null || !scope.covers(makesSound)
-                || silences && !makesSound.equals(Scope.NONE)) throw new IllegalArgumentException("Invalid router intent");
+        if (scope == null || makesSound == null) throw new IllegalArgumentException("Invalid router intent");
+        if (!scope.covers(makesSound)) throw new IllegalArgumentException("Invalid router intent");
+        if (silences) {
+            if (!makesSound.equals(Scope.NONE)) throw new IllegalArgumentException("Invalid router intent");
+        }
     }
 
     boolean overtakenBy(RouterIntent newer) {
@@ -42,7 +45,8 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
         if (body.containsKey("check") || body.containsKey("ask")) return null;
         if (operation.equals("transport") && body.get("action") instanceof String action) {
             boolean input = body.containsKey("input"), output = body.containsKey("output");
-            if (input == output || !(body.get(input ? "input" : "output") instanceof String target) || !id(target)) return null;
+            if (input == output || !(body.get(input ? "input" : "output") instanceof String target)) return null;
+            if (!id(target)) return null;
             if (!(input ? scope.players : scope.rooms).contains(target)) throw new IllegalArgumentException("Target outside scope");
             return switch (action) {
                 case "stop", "pause", "cancel_preparing" -> new RouterIntent(scope, true, Scope.NONE);
@@ -61,27 +65,38 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
             }
             int level = percent(body.get("percent"));
             if (level < 0) throw new IllegalArgumentException("Invalid volume");
-            boolean up = !body.containsKey("onlyDown") && stepUp(body, target, scope, level);
+            boolean onlyDown = body.containsKey("onlyDown");
+            boolean up = !onlyDown && stepUp(body, target, scope, level);
             return new RouterIntent(scope, false, up ? scope : Scope.NONE);
         }
         return null;
     }
 
     private static boolean stepUp(Map<String, Object> body, String target, Scope scope, int level) {
-        if (!(body.get("from") instanceof Map<?, ?> from) || from.isEmpty()
-                || !(body.get("expect") instanceof Map<?, ?> expect) || !expect.containsKey(target)) return false;
-        for (var entry : expect.entrySet()) if (!(entry.getKey() instanceof String key) || !id(key)
-                || !(entry.getValue() instanceof String revision) || !id(revision)) return false;
+        if (!(body.get("from") instanceof Map<?, ?> from) || from.isEmpty()) return false;
+        if (!(body.get("expect") instanceof Map<?, ?> expect)) return false;
+        if (!expect.containsKey(target)) return false;
+        for (var entry : expect.entrySet()) {
+            if (!(entry.getKey() instanceof String key)) return false;
+            if (!id(key)) return false;
+            if (!(entry.getValue() instanceof String revision)) return false;
+            if (!id(revision)) return false;
+        }
         int loudest = -1;
         for (var entry : from.entrySet()) {
             int was = percent(entry.getValue());
-            if (was < 0 || !scope.rooms.contains(entry.getKey()) || !expect.containsKey(entry.getKey())) return false;
+            if (was < 0) return false;
+            if (!scope.rooms.contains(entry.getKey())) return false;
+            if (!expect.containsKey(entry.getKey())) return false;
             loudest = Math.max(loudest, was);
         }
         return level > loudest;
     }
 
-    private static boolean id(String id) { return !id.isBlank() && !id.startsWith("ref:"); }
+    private static boolean id(String id) {
+        if (id.isBlank()) return false;
+        return !id.startsWith("ref:");
+    }
 
     private static int percent(Object value) {
         int number = integer(value);
