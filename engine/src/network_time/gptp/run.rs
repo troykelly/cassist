@@ -565,29 +565,15 @@ mod tests {
             most_delay_ns: 1_000_000,
         };
         let clock = Clock::follow_gptp(Socket::open("here", PROTOCOL).unwrap(), settings).unwrap();
-        let switch = Socket::open("there", PROTOCOL).unwrap();
-        switch.join(GROUP).unwrap();
-        switch.set_stamps(false).unwrap();
-        switch.set_timeout(Duration::from_millis(1)).unwrap();
-        let own = Port {
-            clock: [2; 8],
-            number: 4,
-        };
-        let send = |message: &[u8]| {
-            let mac = switch.mac();
-            let head = [&GROUP[..], &mac, &PROTOCOL.to_be_bytes()].concat();
-            switch.send(&[&head, message].concat()).unwrap();
-            // When it left.
-            let end = Instant::now() + Duration::from_millis(50);
-            let mut frame = [0; FRAME];
-            while Instant::now() < end {
-                if let Some((_, stamp)) = switch.sent(&mut frame).unwrap() {
-                    return local(stamp).unwrap();
-                }
-            }
-            None
+        let open_peer = || {
+            let switch = Socket::open("there", PROTOCOL).unwrap();
+            switch.join(GROUP).unwrap();
+            switch.set_stamps(false).unwrap();
+            switch.set_timeout(Duration::from_millis(1)).unwrap();
+            switch
         };
         let mut before_outage = if long_outage {
+            let switch = open_peer();
             // Observe a real request so that the first request after the outage can
             // prove how many sequence numbers were spent while the peer was down.
             let end = Instant::now() + Duration::from_secs(5);
@@ -604,11 +590,32 @@ mod tests {
             };
             // An AF_PACKET send on here can succeed without a TX timestamp while
             // its veth peer is down. Leave time for more than 64 such requests.
+            // Do not carry a queued ENETDOWN into the recovery exchange.
+            drop(switch);
             system("ip link set there down");
             thread::sleep(Duration::from_secs(75));
             system("ip link set there up");
             Some(sequence)
         } else {
+            None
+        };
+        let switch = open_peer();
+        let own = Port {
+            clock: [2; 8],
+            number: 4,
+        };
+        let send = |message: &[u8]| {
+            let mac = switch.mac();
+            let head = [&GROUP[..], &mac, &PROTOCOL.to_be_bytes()].concat();
+            switch.send(&[&head, message].concat()).unwrap();
+            // When it left.
+            let end = Instant::now() + Duration::from_millis(50);
+            let mut frame = [0; FRAME];
+            while Instant::now() < end {
+                if let Some((_, stamp)) = switch.sent(&mut frame).unwrap() {
+                    return local(stamp).unwrap();
+                }
+            }
             None
         };
         let started = Instant::now();

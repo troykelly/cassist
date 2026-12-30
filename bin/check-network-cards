@@ -16,8 +16,11 @@ gptp=(
   network_time::gptp::run::tests::private_network_recovers_after_sustained_transmit_timestamp_loss
 )
 run_one() {
-  local output
-  output=$(timeout --kill-after=2 130 "$1" --exact "$2" --include-ignored 2>&1) || { echo "$output"; exit 1; }
+  local output seconds=90
+  if [[ $2 == *::private_network_recovers_after_sustained_transmit_timestamp_loss ]]; then
+    seconds=170
+  fi
+  output=$(timeout --kill-after=2 "$seconds" "$1" --exact "$2" --include-ignored 2>&1) || { echo "$output"; exit 1; }
   echo "$output"
   [[ $output == *'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]] || { echo "$2 did not run" >&2; exit 1; }
 }
