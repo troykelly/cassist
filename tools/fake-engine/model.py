@@ -692,6 +692,8 @@ class Engine(lines.Setup, listing.Listing):
                 if (operation in ('apply', 'transport') and not body.get('check')
                         and (line or late or age >= 100 or keep and asked['ageMs'] is None)
                         and (not unsafe and len(changes) > 1 or any(r['fade'] and r['_fade']['end'] for r in self.data['routes'].values()))):
+                    if unsafe:
+                        guard()  # Superseded requests must not reach execution.
                     answer = getattr(self, f'_{operation}')(body, client, name, guard)
                 else:
                     guard()
@@ -701,13 +703,19 @@ class Engine(lines.Setup, listing.Listing):
                     if not result.get('warning'):
                         result['warning'] = {'code': 'age_missing', 'message': API['warnings']['age_missing']}
                 if not body.get('check'):
+                    refs = {f"ref:{change['ref']}": result['id'] for change, result in zip(changes, answer.get('results', ()))
+                            if 'ref' in change and 'id' in result}
                     for change in changes:
-                        if change['kind'] not in ('crossfade', 'setRoutes'):
+                        kind = change['kind']
+                        if kind not in ('crossfade', 'setRoutes', 'route', 'setRoute', 'fade', 'unroute'):
                             continue
-                        sources = change['from'] if change['kind'] == 'setRoutes' else [change['out']]
+                        sources = change['from'] if kind == 'setRoutes' else [change['out'], change['in']] if kind == 'crossfade' else [change.get('from')]
+                        sources = {refs.get(source, source) for source in sources}
+                        to = refs.get(change.get('to'), change.get('to'))
+                        rooms = self.data['groups'].get(to, {}).get('outputs', [to])
                         for route in self.data['routes'].values():
-                            if route['fade'] and route['_fade']['end'] and route['to'] == change['to'] and route['from'] in sources:
-                                wishes.append(('quiet', {('pair', route['_fade']['pair'])}))
+                            if route['id'] == change.get('route') or route['to'] in rooms and route['from'] in sources:
+                                wishes.append(('quiet', {('route', route['id'])}))
                     for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
                         for old in [old for old, (when, _) in mine.items() if now - when > KEEP_SECONDS]:
@@ -814,7 +822,7 @@ class Engine(lines.Setup, listing.Listing):
             if old and self._sounds(new, route) and self._gain(route) > self._gain(old):
                 if old['fade'] and old['_fade']['end'] and not route['fade']:
                     if expired or any(there[1] > line[1] if line and there and there[0] == line[0] else delayed and when > wished
-                                      for thing in (('pair', old['_fade']['pair']), ('gain', id), ('gain', old['_fade']['pair']))
+                                      for thing in (('route', id), ('route', old['_fade']['pair']))
                                       for when, there in self.last.get(thing, {}).values()):
                         route['gain'] = self._gain(old)
                 elif compare:

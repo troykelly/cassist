@@ -1058,7 +1058,7 @@ class Rules(unittest.TestCase):
                     self.assertEqual(self.route(old), (gain, False, None))
 
     def test_crossfade_wishes_are_specific_to_the_pair(self):
-        for related in (False, True):
+        for related in (False, True, 'group', 'route'):
             self.setUp()
             old = self.fading()
             incoming = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 20000})['results'][0]['id']
@@ -1066,10 +1066,24 @@ class Rules(unittest.TestCase):
             wishes = [{'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-1', 'in-studio']}] if related else [
                 {'kind': 'createInput', 'inputKind': 'player', 'name': 'Third', 'ref': 'p'},
                 {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
+            if related == 'group':
+                group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
+                wishes[0]['to'] = group
+            elif related == 'route':
+                wishes = [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
             self.assertNotIn('code', self.apply(*wishes, client='other'))
             self.now += 1
             self.assertNotIn('code', self.apply({'kind': 'unroute', 'route': incoming}, **self.old('remove')))
             self.assertEqual(self.route(old), (-70 if related else 0, False, None))
+
+    def test_unrelated_crossfade_does_not_execute_superseded_play(self):
+        self.fading()
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 20000})
+        self.room('stop', 'out-garden', requestId='stop', engineInstance=self.engine.instance, ageMs=0)
+        self.now += 1
+        radio = {**play('out-garden'), 'source': {'url': 'http://nas:8000/live'}}
+        self.assertEqual(self.apply(radio, client='other', **self.old('late'))['code'], 'newer_command')
+        self.assertEqual(self.ask('addresses', {})['refused'], [])
 
     def test_late_stop_and_mixed_list_hold_the_outgoing_gain(self):
         for age in (None, 12000, 8000):
