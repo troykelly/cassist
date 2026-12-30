@@ -525,7 +525,9 @@ public final class RouterSessionTest {
                 Map.of("id", "o1", "percent", 45, "from", Map.of("o1", "40"), "expect", Map.of("o1", "k-1")),
                 Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o2", "k-1")),
                 Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", "")),
-                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", "k-1"), "onlyDown", true))) {
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", 5)),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", "k-1"), "onlyDown", true),
+                Map.of("id", "o1", "percent", 45, "from", Map.of("o1", 40), "expect", Map.of("o1", "k-1"), "onlyDown", "false"))) {
             openings.clear();
             timers.clear();
             live();
@@ -538,6 +540,21 @@ public final class RouterSessionTest {
             assertFalse(body.toString(), link.last().body().containsKey("ask"));
             session.stop();
         }
+    }
+
+    @Test public void routerIntentRejectsWrongTypesAndLongOverflowWithoutPatternBindings() {
+        assertNull(RouterIntent.direct("transport", Map.of("action", 1, "input", "i1"), PLAYER));
+        assertNull(RouterIntent.direct("transport", Map.of("action", "resume", "input", 1), PLAYER));
+        assertNull(RouterIntent.direct("output", Map.of("id", 1, "percent", 45), ROOM));
+
+        var wrongRevision = RouterIntent.direct("output", Map.of("id", "o1", "percent", 45,
+                "from", Map.of("o1", 40), "expect", Map.of("o1", 7)), ROOM);
+        assertEquals(RouterIntent.Scope.NONE, wrongRevision.makesSound());
+
+        try {
+            RouterIntent.direct("output", Map.of("id", "o1", "percent", Long.MAX_VALUE), ROOM);
+            throw new AssertionError("An overflowing long must not become a valid volume");
+        } catch (IllegalArgumentException expected) { /* Out-of-range numeric input is refused. */ }
     }
 
     @Test public void aComplexWriteOnlyOvertakesSilenceInItsSoundMakingScope() {

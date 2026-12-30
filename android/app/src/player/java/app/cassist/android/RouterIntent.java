@@ -43,11 +43,15 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
     static RouterIntent direct(String operation, Map<String, Object> body, Scope scope) {
         if (scope == null) throw new IllegalArgumentException("Missing router scope");
         if (body.containsKey("check") || body.containsKey("ask")) return null;
-        if (operation.equals("transport") && body.get("action") instanceof String action) {
+        if (operation.equals("transport")) {
+            Object actionValue = body.get("action");
+            if (!(actionValue instanceof String)) return null;
+            String action = (String) actionValue;
             boolean input = body.containsKey("input"), output = body.containsKey("output");
             if (input == output) return null;
             Object selectedTarget = body.get(input ? "input" : "output");
-            if (!(selectedTarget instanceof String target)) return null;
+            if (!(selectedTarget instanceof String)) return null;
+            String target = (String) selectedTarget;
             if (!id(target)) return null;
             Set<String> allowedTargets = input ? scope.players : scope.rooms;
             boolean targetInScope = allowedTargets.contains(target);
@@ -59,7 +63,11 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
                 default -> null;
             };
         }
-        if (operation.equals("output") && body.get("id") instanceof String target && id(target)) {
+        if (operation.equals("output")) {
+            Object targetValue = body.get("id");
+            if (!(targetValue instanceof String)) return null;
+            String target = (String) targetValue;
+            if (!id(target)) return null;
             if (!scope.rooms.contains(target)) throw new IllegalArgumentException("Output outside scope");
             if (body.containsKey("correctionMs")) {
                 int correction = integer(body.get("correctionMs"));
@@ -78,16 +86,20 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
 
     private static boolean stepUp(Map<String, Object> body, String target, Scope scope, int level) {
         Object fromValue = body.get("from");
-        if (!(fromValue instanceof Map<?, ?> from)) return false;
+        if (!(fromValue instanceof Map<?, ?>)) return false;
+        Map<?, ?> from = (Map<?, ?>) fromValue;
         boolean fromEmpty = from.isEmpty();
         if (fromEmpty) return false;
         Object expectValue = body.get("expect");
-        if (!(expectValue instanceof Map<?, ?> expect)) return false;
+        if (!(expectValue instanceof Map<?, ?>)) return false;
+        Map<?, ?> expect = (Map<?, ?>) expectValue;
         if (!expect.containsKey(target)) return false;
         for (var entry : expect.entrySet()) {
-            if (!(entry.getKey() instanceof String key)) return false;
+            if (!(entry.getKey() instanceof String)) return false;
+            String key = (String) entry.getKey();
             if (!id(key)) return false;
-            if (!(entry.getValue() instanceof String revision)) return false;
+            if (!(entry.getValue() instanceof String)) return false;
+            String revision = (String) entry.getValue();
             if (!id(revision)) return false;
         }
         int loudest = -1;
@@ -112,9 +124,14 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
     }
 
     private static int integer(Object value) {
-        if (value instanceof Integer i) return i;
-        if (value instanceof Long n && n >= Integer.MIN_VALUE && n <= Integer.MAX_VALUE) return n.intValue();
-        if (value instanceof WatchJson.Num number) {
+        if (value instanceof Integer) return ((Integer) value).intValue();
+        if (value instanceof Long) {
+            Long number = (Long) value;
+            if (number >= Integer.MIN_VALUE && number <= Integer.MAX_VALUE) return number.intValue();
+            return Integer.MIN_VALUE;
+        }
+        if (value instanceof WatchJson.Num) {
+            WatchJson.Num number = (WatchJson.Num) value;
             try { return Integer.parseInt(number.token()); }
             catch (NumberFormatException bad) { throw new IllegalArgumentException("Expected a router integer", bad); }
         }
