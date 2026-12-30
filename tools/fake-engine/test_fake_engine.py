@@ -103,7 +103,11 @@ class Rules(unittest.TestCase):
         self.assertNotEqual(after, before)
         snapshot = self.ask('state', {})
         refused = self.apply({'kind': 'createBus', 'name': 'Must not be created'}, expect={source: before})
-        self.assertEqual((refused['code'], refused['id'], refused['current']['revision']), ('stale', source, after))
+        self.assertEqual((refused['code'], refused['id']), ('stale', source))
+        self.assertEqual(refused['current'], {
+            'state': next(one['state'] for one in snapshot['inputs'] if one['id'] == source),
+            'outputs': ['out-kitchen'], 'revision': after,
+        })
         self.assertEqual(self.ask('state', {}), snapshot)
 
     def test_input_revision_ignores_next_but_changes_on_pause(self):
@@ -118,6 +122,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(paused['state'], 'paused')
         self.assertNotEqual(paused['revision'], after['revision'])
 
+    def test_input_revision_does_not_change_when_next_ends_the_list(self):
+        source = self.apply(play())['results'][0]['id']
+        before = self.state()['inputs'][source]['revision']
+        for _ in range(3):
+            self.assertNotIn('code', self.ask('transport', {'input': source, 'action': 'next'}))
+        ended = self.state()['inputs'][source]
+        self.assertEqual((ended['state'], ended['revision']), ('stopped', before))
+
     def test_input_revision_changes_at_fade_boundaries_not_during_fade(self):
         self.engine.real_fades = True
         source, room = 'in-studio', 'out-kitchen'
@@ -130,8 +142,11 @@ class Rules(unittest.TestCase):
         self.assertNotEqual(started, before)
         self.now += 1
         self.assertEqual(revision(), started)
-        self.now += 2
-        self.assertNotEqual(revision(), started)
+        self.assertNotIn('code', self.apply({'kind': 'fade', 'from': source, 'to': room, 'gain': -240, 'ms': 2000}))
+        replaced = revision()
+        self.assertNotEqual(replaced, started)
+        self.now += 3
+        self.assertNotEqual(revision(), replaced)
         ended = revision()
         self.engine.pretend(room, available=False)
         self.assertEqual(revision(), ended)
@@ -978,9 +993,11 @@ class Rules(unittest.TestCase):
         self.assertNotEqual(self.ask('state', {})['setupAt'], setup)
         self.assertEqual(self.ask('allow_address', {'host': 'nas', 'port': 8000}), {'changed': False, 'id': id})
         player = self.apply(radio)['results'][0]['id']
+        before = self.state()['inputs'][player]['revision']
         self.assertEqual(self.ask('remove_address', {'id': id, 'check': True}), {'changed': False, 'interrupted': [player]})
         self.ask('remove_address', {'id': id})
         self.assertEqual(self.state()['inputs'][player]['reason'], 'host_not_allowed')
+        self.assertNotEqual(self.state()['inputs'][player]['revision'], before)
         self.engine.right = 'control'
         self.assertEqual(self.ask('addresses', {})['code'], 'forbidden')
 
@@ -1343,6 +1360,16 @@ class Lines(Rules):
             self.ask('transport', {'input': 'in-1', 'action': action})
             id = self.begins(name=action, settings={'sender': '192.0.2.10' if begins else '192.0.2.11'})
             self.assertEqual(id in self.heard('out-kitchen'), begins, action)
+
+    def test_input_revision_changes_when_line_is_disabled(self):
+        id = self.begins()
+        before = self.state()['inputs'][id]['revision']
+        self.assertNotIn('code', self.ask('change_line', {
+            'id': id, 'revision': self.lines()[id]['revision'], 'enabled': False, 'ifBusy': 'replace',
+        }))
+        after = self.state()['inputs'][id]
+        self.assertEqual(after['reason'], 'switched_off')
+        self.assertNotEqual(after['revision'], before)
 
     def test_switched_off_counts_as_away(self):
         id = self.begins()

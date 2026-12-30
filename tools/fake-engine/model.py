@@ -615,6 +615,7 @@ class Engine(lines.Setup, listing.Listing):
                 self._stop(new['inputs'][id])
                 new['inputs'][id].update(state='failed', reason='host_not_allowed')
             self._settle(new)
+            self._revise(new, command=True)
             self._commit(new, self.data)
             self._new_setup()
             self._note(client, name, 'remove_address', one['id'])
@@ -775,6 +776,7 @@ class Engine(lines.Setup, listing.Listing):
     def _run(self, changes, client, name, operation, check=False):
         keep = self.number, self.tracks, dict(self.made_for)
         new, refs, results, seen = copy.deepcopy(self.data), {}, [], []
+        command_states = set()
         try:
             for place, change in enumerate(changes):
                 before = copy.deepcopy(new)
@@ -785,6 +787,9 @@ class Engine(lines.Setup, listing.Listing):
                     refused.change = place
                     raise
                 self._settle(new, place == len(changes) - 1)
+                if not check and not (change['kind'] == 'transport' and change['action'] in ('next', 'previous')):
+                    command_states.update(id for id, one in new['inputs'].items()
+                                          if id in before['inputs'] and one['state'] != before['inputs'][id]['state'])
                 results.append({'changed': new != before, 'id': id, 'warning': warning})
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
@@ -797,7 +802,7 @@ class Engine(lines.Setup, listing.Listing):
             known = {id for name in LISTS for id in self.data[name]}
             return {'changed': False, 'results': [short({**one, 'id': one['id'] if one['id'] in known else None}) for one in results],
                     'wouldEnd': ended, 'wouldInterrupt': [id for id, one in self.data['inputs'].items() if self._ends(one, new['inputs'].get(id))]}
-        self._revise(new, command=True)
+        self._revise(new, command=True, command_states=command_states)
         for id, one in new['groups'].items():
             old = self.data['groups'].get(id)
             if not old or (old['name'], old['outputs']) != (one['name'], one['outputs']):
@@ -807,7 +812,7 @@ class Engine(lines.Setup, listing.Listing):
             self.history.append({'at': self.at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
         return {**done(changed), 'results': [short(one) for one in results]}
 
-    def _revise(self, new, command=False):
+    def _revise(self, new, command=False, command_states=None):
         old = self.data
         routes_changed = old['routes'] != new['routes']
         if routes_changed:
@@ -815,7 +820,8 @@ class Engine(lines.Setup, listing.Listing):
         for id, one in new['inputs'].items():
             previous = old['inputs'].get(id)
             if (previous is None
-                    or command and (previous['state'], previous.get('_source')) != (one['state'], one.get('_source'))
+                    or command and previous.get('_source') != one.get('_source')
+                    or command and previous['state'] != one['state'] and (command_states is None or id in command_states)
                     or routes_changed and before(id) != after(id)):
                 one['revision'] = f'r{self.count + 1}'
         for where in ('outputs', 'buses'):
@@ -845,7 +851,9 @@ class Engine(lines.Setup, listing.Listing):
                         rooms.update(downstream)
                         fades.update(active)
                     if route['fade']:
-                        fades.add(route['id'])
+                        fade = route['_fade']
+                        fades.add((route['id'], fade['since'], fade['ms'], fade['from'], fade['to'],
+                                   fade['mute'], fade['end'], route['fade']['curve']))
                 known[id] = rooms, fades
             return known[id]
 
@@ -853,7 +861,11 @@ class Engine(lines.Setup, listing.Listing):
 
     @staticmethod
     def _now_there(data, id):
-        one = next(data[name][id] for name in ('inputs', 'outputs', 'buses', 'groups') if id in data[name])
+        if id in data['inputs']:
+            one = data['inputs'][id]
+            rooms, _ = Engine._input_paths(data)(id)
+            return {'state': one['state'], 'outputs': sorted(rooms), 'revision': one['revision']}
+        one = next(data[name][id] for name in ('outputs', 'buses', 'groups') if id in data[name])
         return {'routes': sorted(route['id'] for route in data['routes'].values() if route['to'] == id), 'revision': one['revision']}
 
     @staticmethod
