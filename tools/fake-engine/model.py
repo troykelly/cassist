@@ -755,7 +755,7 @@ class Engine(lines.Setup, listing.Listing):
             values, louder = set(), False
             if action in ('output', 'setVolume') and 'percent' in change:
                 values = {('volume', id) for id in rooms(change.get('id') or change.get('output'))}
-                louder = change['percent'] > max((outputs[id]['volume'] or 0 for _, id in values if id in outputs), default=0)
+                louder = not change.get('onlyDown') and change['percent'] > max((outputs[id]['volume'] or 0 for _, id in values if id in outputs), default=0)
             elif action in ('repeat', 'shuffle', 'sleep'):
                 values, louder = {(action, change.get('input'))}, True
             elif action in ('setRoute', 'fade', 'route'):
@@ -807,7 +807,7 @@ class Engine(lines.Setup, listing.Listing):
         if 'correctionMs' in body:
             self.needs('setup')
             raise Refused('unsupported', 'correctionMs', body['id'])
-        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent']}], client, name, 'output')
+        answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent'], 'onlyDown': body.get('onlyDown', False)}], client, name, 'output')
         return done(answer.get('changed', True))
 
     def needs(self, right):
@@ -1569,9 +1569,12 @@ class Batch(listing.Changes):
     def setVolume(self, change):
         to = self.find(change, 'output', 'outputs', 'groups')
         rooms = [self.data['outputs'][one] for one in self.outputs(to)]
+        down = change.get('onlyDown')
         if to['id'] in self.data['outputs']:
             if 'volume' not in to['can']:
                 raise Refused('unsupported', 'output', to['id'])
+            if down and (to['volume'] is None or to['volume'] < change['percent']):
+                return to['id']
             to['volume'], to['_keep'], to['volumeUnread'] = change['percent'], change['percent'], False
             return to['id']
         known = [one for one in rooms if one['volume'] is not None and 'volume' in one['can']]
@@ -1580,6 +1583,8 @@ class Batch(listing.Changes):
         loudest = max(one.get('_keep', one['volume']) for one in known)
         for one in known:  # Each has one remembered value, without rounding. 0 does not replace it, so the proportion comes back.
             wanted = change['percent'] * (one.get('_keep', one['volume']) / loudest if loudest else 1)
+            if down and (round(wanted) > one['volume'] or wanted > one.get('_keep', one['volume'])):
+                continue
             one['_keep'] = wanted if change['percent'] else one.get('_keep', one['volume'])
             one['volume'], one['volumeUnread'] = round(wanted), False
         return to['id']

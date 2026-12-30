@@ -1057,6 +1057,15 @@ class Rules(unittest.TestCase):
                     self.assertNotIn('code', self.ask('apply', body, line=line))
                     self.assertEqual(self.route(old), (gain, False, None))
 
+    def test_only_down_cannot_raise_a_room_or_restore_a_silent_group(self):
+        group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
+        self.ask('output', {'id': 'out-kitchen', 'percent': 5}, client='other')
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 30, 'onlyDown': True, **self.old('lower')}))
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 5)
+        self.ask('output', {'id': group, 'percent': 0})
+        self.assertNotIn('code', self.apply({'kind': 'setVolume', 'output': group, 'percent': 30, 'onlyDown': True}))
+        self.assertEqual([self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-garden')], [0, 0])
+
     def test_crossfade_wishes_are_specific_to_the_pair(self):
         for related in (False, True, 'group', 'route'):
             self.setUp()
