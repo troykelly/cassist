@@ -39,7 +39,10 @@ mod tests {
         assert_eq!(local_at(DAY - 70, DAY, 5_000), Some(4_930));
         // The time of day was set forward or back since then.
         assert_eq!(local_at(DAY - OLDEST_NS, DAY, 5 * OLDEST_NS), None);
-        assert_eq!(local_at(DAY - 65_536 * OLDEST_NS, DAY, 5 * OLDEST_NS), None);
+        assert_eq!(
+            local_at(DAY - 65_536 * OLDEST_NS, DAY, 70_000 * OLDEST_NS),
+            None
+        );
         assert_eq!(local_at(DAY + 1, DAY, 5_000), None);
         let now = RawTime::now().ns();
         let local = local_of(utc_now().unwrap()).unwrap();
