@@ -209,12 +209,26 @@ class Rules(unittest.TestCase):
         self.assertNotIn('code', self.apply({'kind': 'fade', **ends, 'gain': -600, 'ms': 2000}))
         before = self.ask('state', {})
         self.assertEqual(self.apply({'kind': 'setRoute', **ends, 'gain': -300}, **request)['code'], 'invalid_request')
+        self.assertEqual(self.apply({'kind': 'fade', **ends, 'mute': True, 'ms': 60000}, **request)['code'], 'invalid_request')
         self.assertEqual(self.ask('state', {}), before)
         self.assertNotIn('code', self.apply({'kind': 'setRoute', **ends, 'mute': True}))
+        group = self.apply({'kind': 'createGroup', 'name': 'Down', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': ends['from'], 'to': 'out-living'}))
         before = self.ask('state', {})
-        self.assertEqual(self.apply({'kind': 'unroute', 'route': route},
-                                    {'kind': 'setRoutes', 'to': ends['to'], 'from': [ends['from']]}, **request)['code'], 'invalid_request')
-        self.assertEqual(self.ask('state', {}), before)
+        restore = {'kind': 'setRoutes', 'to': ends['to'], 'from': [ends['from']]}
+        for remove in ({'kind': 'unroute', 'route': route}, {'kind': 'transport', 'output': ends['to'], 'action': 'stop'},
+                       {'kind': 'setGroup', 'group': group, 'take': [ends['to']]},
+                       {'kind': 'setRoutes', 'to': ends['to'], 'from': []}):
+            with self.subTest(remove=remove['kind']):
+                request['requestId'] = 'req-' + remove['kind']
+                self.assertEqual(self.apply(remove, restore, **request)['code'], 'invalid_request')
+                self.assertEqual(self.ask('state', {}), before)
+                self.assertEqual(self.apply(remove, restore, **request, ageMs=12000)['code'], 'not_received')
+                self.assertEqual(self.ask('state', {}), before)
+        quiet = self.apply({'kind': 'setRoute', **ends, 'mute': True}, {'kind': 'unroute', 'route': route},
+                           **{**request, 'requestId': 'req-quiet'})
+        self.assertEqual(quiet['results'][0]['warning']['code'], 'age_missing')
+        self.assertEqual(self.heard(ends['to']), [])
 
     def test_the_shared_repeats(self):
         for case in EXAMPLES['repeats']['engine']:

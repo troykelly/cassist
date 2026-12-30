@@ -665,6 +665,13 @@ class Engine(lines.Setup, listing.Listing):
                         raise answer
                     if answer is not None:
                         return {**answer, 'repeated': True}
+            # Individually quiet changes can together restore a route without
+            # its mute. Inspect the settled batch, not a list of ways to remove it.
+            if (not ask and not unsafe and not body.get('check') and len(changes) > 1
+                    and (keep and asked['ageMs'] is None or age > AGE_MS)):
+                unsafe = self._run(changes, client, name, operation, check=True, compare_routes=True)
+                ask = age > AGE_MS and unsafe
+            if keep:
                 if asked['ageMs'] is None and unsafe:
                     raise Refused('invalid_request', 'ageMs')
                 if ask:
@@ -709,16 +716,11 @@ class Engine(lines.Setup, listing.Listing):
 
         def rooms(id):
             return made.get(id) or (groups[id]['outputs'] if id in groups else [id])
-        removed = set()
         for change in changes:
             action = change.get('action', change['kind'])
             if action == 'dequeue' and change.get('all'):
                 wishes.append(('quiet', {('list', change['input'])}))
             ends = [route for route in routes.values() if route['id'] == change.get('route') or route['from'] == change.get('from') and route['to'] in rooms(change.get('to'))]
-            if action == 'unroute':
-                removed.update(route['id'] for route in ends)
-            elif action == 'setRoutes':
-                removed.update(route['id'] for route in routes.values() if route['to'] in rooms(change['to']) and route['from'] not in change['from'])
             values, louder = set(), False
             if action in ('output', 'setVolume') and 'percent' in change:
                 values = {('volume', id) for id in rooms(change.get('id') or change.get('output'))}
@@ -728,9 +730,10 @@ class Engine(lines.Setup, listing.Listing):
             elif action in ('setRoute', 'fade', 'route'):
                 mute = change.get('mute', False if action == 'fade' and 'gain' in change else None)  # A fade to a gain is heard.
                 values = {(name, route['id']) for route in ends for name, one in (('gain', change.get('gain')), ('mute', mute)) if one is not None}
-                louder = mute is False or 'gain' in change and any(
-                    route['gain'] < change['gain'] or route['fade'] and (route['fade']['to'] is None or route['fade']['to'] < self._gain(route))
-                    for route in ends)
+                louder = mute is False or any(
+                    'gain' in change and route['gain'] < change['gain']
+                    or (action == 'fade' or 'gain' in change) and route['fade']
+                    and (route['fade']['to'] is None or route['fade']['to'] < self._gain(route)) for route in ends)
             if action == 'sleep' and change['afterMs'] is not None:
                 wishes.append(('add', {change['input']}))  # Whoever did something with this player since is awake.
             if values:
@@ -752,7 +755,7 @@ class Engine(lines.Setup, listing.Listing):
                 found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
             if action in ('play', 'playHere') and change.get('source'):
                 wishes.append(('quiet', {('list', id) for id in found & set(self.data['inputs'])}))
-            begins = action != 'setRoutes' or any(not any(route['id'] not in removed and route['from'] == source and route['to'] == to for route in routes.values()) for source in change['from'] for to in rooms(change['to']))
+            begins = action != 'setRoutes' or any(not any(route['from'] == source and route['to'] == to for route in routes.values()) for source in change['from'] for to in rooms(change['to']))
             wishes.append(('quiet' if action in QUIET or not begins else 'loud', found))
         return wishes
 
@@ -789,7 +792,7 @@ class Engine(lines.Setup, listing.Listing):
                 raise Refused('stale', 'expect', id, one and self._now_there(self.data, id))
         return self._run(body['changes'], client, name, 'apply', body.get('check', False))
 
-    def _run(self, changes, client, name, operation, check=False):
+    def _run(self, changes, client, name, operation, check=False, compare_routes=False):
         keep = self.number, self.tracks, dict(self.made_for)
         new, refs, results, seen = copy.deepcopy(self.data), {}, [], []
         command_states = set()
@@ -817,9 +820,13 @@ class Engine(lines.Setup, listing.Listing):
         except Refused:
             self.number, self.tracks, self.made_for = keep
             raise
-        ended = [id for id in self.data['routes'] if id not in new['routes']]
         if check:
             self.number, self.tracks, self.made_for = keep
+            if compare_routes:
+                return any(not route['mute'] and (id not in self.data['routes'] or self.data['routes'][id]['mute']
+                           or self._gain(route) > self._gain(self.data['routes'][id])) for id, route in new['routes'].items())
+        ended = [id for id in self.data['routes'] if id not in new['routes']]
+        if check:
             known = {id for name in LISTS for id in self.data[name]}
             return {'changed': False, 'results': [short({**one, 'id': one['id'] if one['id'] in known else None}) for one in results],
                     'wouldEnd': ended, 'wouldInterrupt': [id for id, one in self.data['inputs'].items() if self._ends(one, new['inputs'].get(id))]}
