@@ -65,6 +65,10 @@ fn it_agrees_with_an_independent_filter() {
             max_error,
             at
         }));
+        // Check both sides of the first transition, not just the settled clock.
+        if matches!(count, 6 | 7) {
+            assert_eq!(filter.use_drift, count == 7, "exchange {count}");
+        }
         if let Some((_, p_dd, use_drift)) = of_drift.iter().find(|one| one.0 == count) {
             let off = (filter.p_dd - p_dd).abs();
             assert!(off <= p_dd * 1e-12, "{count}: {}", filter.p_dd);
