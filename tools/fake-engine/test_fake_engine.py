@@ -201,6 +201,21 @@ class Rules(unittest.TestCase):
         self.assertEqual(answer['results'][0]['warning']['code'], 'age_missing')
         self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
 
+    def test_missing_age_cannot_interrupt_a_falling_fade_or_restore_a_muted_route(self):
+        self.engine.real_fades = True
+        request = {'requestId': 'req-age', 'engineInstance': self.engine.instance}
+        ends = {'from': 'in-studio', 'to': 'out-kitchen'}
+        route = self.apply({'kind': 'route', **ends})['results'][0]['id']
+        self.assertNotIn('code', self.apply({'kind': 'fade', **ends, 'gain': -600, 'ms': 2000}))
+        before = self.ask('state', {})
+        self.assertEqual(self.apply({'kind': 'setRoute', **ends, 'gain': -300}, **request)['code'], 'invalid_request')
+        self.assertEqual(self.ask('state', {}), before)
+        self.assertNotIn('code', self.apply({'kind': 'setRoute', **ends, 'mute': True}))
+        before = self.ask('state', {})
+        self.assertEqual(self.apply({'kind': 'unroute', 'route': route},
+                                    {'kind': 'setRoutes', 'to': ends['to'], 'from': [ends['from']]}, **request)['code'], 'invalid_request')
+        self.assertEqual(self.ask('state', {}), before)
+
     def test_the_shared_repeats(self):
         for case in EXAMPLES['repeats']['engine']:
             with self.subTest(case['note']):
@@ -875,6 +890,11 @@ class Rules(unittest.TestCase):
             self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
             self.assertEqual(self.room('stop', 'out-living')['warning']['code'], warning)
             self.assertEqual(self.heard('out-kitchen'), [] if warning == 'whole_group' else [line])
+            self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
+            body = {'output': 'out-living', 'action': 'stop', 'requestId': warning, 'engineInstance': self.engine.instance}
+            answer = self.ask('transport', body)
+            self.assertEqual(answer['warning']['code'], warning)
+            self.assertEqual(self.ask('transport', body), {**answer, 'repeated': True})
 
     def test_somebody_else_uses_the_speaker(self):
         self.engine.pretend('out-kitchen', other_app=True)
