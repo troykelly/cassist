@@ -49,39 +49,15 @@ rough. "Before" looked for sound every 5 ms. The test `costs` measures this agai
 
 ## Lost packets
 
-20 seconds for each line, loopback, a monotonic clock. In bursts, another loss follows with a probability of 4/5, so a run
-of 20 seconds can lose more or less than its name says. In both directions, a loss costs only what was lost.
+**To the engine:** `hears_all_that_was_not_lost` uses simulated time and tests random and burst loss.
+It checks that all frames from delivered packets pass through in one epoch and that missing frames are reported as `Lost`.
+It does not use sockets or measure wall-clock delay. `cargo test loss_table -- --ignored --nocapture` measures that delay
+on loopback, for about 20 seconds per case, from the sender's write to the engine's read. Each run measures that host and
+build, not a latency bound. In burst cases, another loss follows with a probability of 4/5.
 
-**To the engine** (test `loss_table`): in every case 100 % of what arrived was passed on, in one epoch.
-
-| Lost | Delay when packets are lost one by one: p50, p99, worst | In bursts |
-| --- | --- | --- |
-| 0 % | 8, 9, 10 ms | 8, 10, 17 ms |
-| 1 % | 8, 67, 73 ms | 8, 48, 69 ms |
-| 3 % | 8, 69, 72 ms | 8, 66, 70 ms |
-| 5 % | 8, 70, 72 ms | 8, 68, 72 ms |
-| 10 % | 8, 70, 72 ms | 8, 68, 71 ms |
-| 25 % | 28, 71, 73 ms | 8, 71, 74 ms |
-
-A hole is waited for once, 60 ms, and the waits do not add up. The engine passes on `Lost`, never sound that the decoder
-made up.
-
-**From the engine to Chromium** (`run.py chromium-loss`), as Chromium counts it:
-
-| Lost | Really lost | Concealed | Mean buffer |
-| --- | --- | --- | --- |
-| 0 % | 0 % | 0.0 % | 30 ms |
-| 1 % | 1.0 % | 1.0 % | 26 ms |
-| 3 % | 3.4 % | 4.8 % | 102 ms |
-| 5 % | 5.4 % | 6.1 % | 123 ms |
-| 10 % | 9.5 % | 8.7 % | 42 ms |
-| 25 % | 22.7 % | 21.9 % | 55 ms |
-| 3 % in bursts | 3.3 % | 5.3 % | 218 ms |
-| 10 % in bursts | 11.1 % | 16.1 % | 167 ms |
-| 25 % in bursts | 23.9 % | 23.9 % | 47 ms |
-
-One run each. "Concealed" is sound that Chromium made up. Its buffer changes by itself with loss, so **two browsers do not
-play at the same time without more work.**
+**From the engine to Chromium:** `run.py chromium-loss` records browser receiver stats and aggregate relay packet counts.
+The counts do not identify individual dropped packets. Browser concealment and jitter-buffer stats do not establish
+when sound was heard or whether two browsers played in sync.
 
 **Error correction inside Opus is off and not offered.** Measured with ropus: at 5 % loss the encoder does not use it. At
 25 % it recovers speech (12 to 33 dB instead of about 0) but not music (no gain), and it forces music into a mode for speech.
@@ -97,6 +73,9 @@ play at the same time without more work.**
 - **WebRTC is off for users until its security review has passed.** `listen` takes only a loopback address and says
   `tls_needed` for others, as the endpoints speak plain HTTP, and a token must not travel over that. The way out is to
   answer WHIP and WHEP on the TLS listener of the engine.
+- **When an output is closed,** the engine discards its unsent audio. The sender schedules packets ahead of their due time
+  by `delay` (200 ms by default, at most 2 s) plus encoder lookahead. This is sender timing only. How much audio, if any,
+  a browser plays after closure is unverified.
 - Keys are not wiped from memory after use.
 - **Only sound:** the endpoint uses the audio section of an offer and refuses all others. It has no data channels.
 - **It sends only to a peer that has shown where it is,** by a packet signed with its ICE password. Addresses that a peer
