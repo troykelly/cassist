@@ -1255,12 +1255,20 @@ class Batch(listing.Changes):
             if change.get('onlyDown'):
                 now = self.engine._gain(route)
                 gain = min(change['gain'], now)
+                if waiting := route.get('_cross'):
+                    target, *rest = waiting['in']
+                    waiting['in'] = (min(target, gain), *rest)
+                    route['gain'] = gain
+                    continue
                 if route['fade']:
                     fade = route['_fade']
                     if fade['to'] is None or fade['to'] <= gain:
                         if gain < now:
                             fade.update({'from': gain, 'ms': self.engine._left(route), 'since': self.engine.clock()})
                             fade['keep'] = min(fade['keep'], gain)
+                            # Publish the new starting point and duration together, not each tick.
+                            route['gain'] = gain
+                            route['fade']['leftMs'] = fade['ms']
                         continue
                     for other in self.data['routes'].values():
                         if other['fade'] and other['_fade']['end'] and other['_fade']['pair'] == route['id']:

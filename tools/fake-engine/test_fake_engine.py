@@ -1075,6 +1075,25 @@ class Rules(unittest.TestCase):
             self.assertNotIn('code', self.apply({'kind': 'setVolume', 'output': group, 'percent': percent, 'onlyDown': True}, **request))
             self.assertEqual([self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-garden')], expected)
 
+    def test_lowering_a_falling_fade_reports_the_new_curve_and_invalidates_expect(self):
+        room = self.fading()
+        bus, line = self.apply({'kind': 'createBus', 'name': 'Mix', 'ref': 'b'},
+                               {'kind': 'route', 'from': 'in-studio', 'to': 'ref:b'})['results']
+        for where, target, route in [('buses', bus['id'], line['id']), ('outputs', 'out-kitchen', room)]:
+            with self.subTest(target=target):
+                self.assertNotIn('code', self.apply({'kind': 'fade', 'route': route, 'gain': -600, 'ms': 4000}))
+                self.now += 1
+                revision = self.state()[where][target]['revision']
+                at = self.ask('state', {})['at']
+                step = {'kind': 'setRoute', 'route': route, 'gain': -200, 'onlyDown': True}
+                self.assertTrue(self.apply(step).get('changed', True))
+                news = self.ask('changes', {'at': at, 'timeoutMs': 0})['changed']
+                update, = news['routes']
+                self.assertEqual((update['id'], update['gain'], update['fade']['leftMs']), (route, -200, 3000))
+                self.assertNotEqual(self.state()[where][target]['revision'], revision)
+                self.assertEqual(self.apply({'kind': 'setRoute', 'route': route, 'gain': 0}, expect={target: revision})['code'], 'stale')
+                self.assertFalse(self.apply(step)['changed'])
+
     def test_only_down_holds_mute_and_keeps_a_falling_fade_on_time(self):
         route = self.fading()
         def lower(gain):
@@ -1178,6 +1197,19 @@ class Rules(unittest.TestCase):
         self.now += 2
         self.assertEqual((self.heard('out-kitchen'), self.route(new)), (['in-studio'], (0, False, None)))
         self.assertEqual(self.state()['inputs']['in-1']['reason'], 'no_output')
+
+    def test_only_down_preserves_a_waiting_crossfade(self):
+        old = self.fading()
+        self.engine.pretend('in-studio', sending=False)
+        new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 1000})['results'][0]['id']
+        step = {'kind': 'setRoute', 'route': new, 'onlyDown': True}
+        self.assertFalse(self.apply({**step, 'gain': 50})['changed'])
+        self.assertNotIn('code', self.apply({**step, 'gain': -90}))
+        self.engine.pretend('in-studio', sending=True)
+        self.assertEqual(self.route(new)[2], (-90, 1000))
+        self.now += 1
+        self.assertNotIn(old, self.state()['routes'])
+        self.assertEqual(self.route(new), (-90, False, None))
 
     def test_a_crossfade_begins_when_the_new_sound_is_there(self):
         self.fading()
