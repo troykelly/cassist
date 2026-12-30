@@ -1099,6 +1099,25 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.ask('output', request)['volumes'], {room: 5})
         self.assertEqual(self.state()['outputs'][room]['volume'], 2)
 
+    def test_group_step_checks_the_silent_room_even_when_the_loudest_room_gets_quieter(self):
+        quiet, loud = 'out-kitchen', 'out-garden'
+        group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': [quiet, loud]})['results'][0]['id']
+        self.assertEqual(self.ask('output', {'id': group, 'percent': 0})['volumes'], {quiet: 0, loud: 0})
+        self.assertEqual(self.ask('output', {'id': loud, 'percent': 60})['volumes'], {loud: 60})
+        state = self.state()
+        revisions = {room: state['outputs'][room]['revision'] for room in (quiet, loud)}
+        revisions[group] = state['groups'][group]['revision']
+        request = {'id': group, 'percent': 30, 'from': {quiet: 0, loud: 60}, 'expect': revisions}
+        at = self.ask('state', {})['at']
+        for field, values, code in [('expect', {**revisions, quiet: 'wrong'}, 'stale'),
+                                    ('from', {quiet: 3, loud: 60}, 'stale'), ('from', {loud: 60}, 'invalid_request')]:
+            with self.subTest(field=field, values=values):
+                answer = self.ask('output', {**request, field: values})
+                self.assertEqual((answer['code'], answer['field'], answer['id']), (code, field, quiet))
+                self.assertEqual(self.ask('state', {})['at'], at)
+                self.assertEqual([self.state()['outputs'][room]['volume'] for room in (quiet, loud)], [0, 60])
+        self.assertEqual(self.ask('output', request)['volumes'], {quiet: 20, loud: 30})
+
     def test_group_volume_replies_omit_unknown_and_unavailable_rooms(self):
         self.engine.pretend('out-living', available=False)
         rooms = ['out-kitchen', 'out-living', 'out-studio']
