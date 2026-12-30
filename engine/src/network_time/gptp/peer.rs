@@ -177,7 +177,18 @@ impl Peer {
     }
 
     /// The next question, if it is time for it. Say when it went out with [`sent`](Self::sent).
+    #[cfg(test)]
     pub(super) fn ask(&mut self, now: u64) -> Option<[u8; PEER_BYTES]> {
+        self.ask_avoiding(now, |_| false)
+    }
+
+    /// Skip the bounded set of payloads whose transmit timestamps are still ambiguous, without
+    /// counting those sequence numbers as unanswered exchanges.
+    pub(super) fn ask_avoiding(
+        &mut self,
+        now: u64,
+        mut ambiguous: impl FnMut(&[u8; PEER_BYTES]) -> bool,
+    ) -> Option<[u8; PEER_BYTES]> {
         if now < self.ask_at {
             return None;
         }
@@ -204,12 +215,18 @@ impl Peer {
             return None;
         }
         self.ask_at = now + ASK_EVERY;
-        self.sequence = self.sequence.wrapping_add(1);
+        let frame = loop {
+            self.sequence = self.sequence.wrapping_add(1);
+            let frame = question(self.own, self.sequence);
+            if !ambiguous(&frame) {
+                break frame;
+            }
+        };
         self.open = Some(Open {
             sequence: self.sequence,
             ..Open::default()
         });
-        Some(question(self.own, self.sequence))
+        Some(frame)
     }
 
     /// Can come after the answer: the time of a sent frame is fetched later.

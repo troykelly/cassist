@@ -140,8 +140,8 @@ in a second. Time and memory of the processor were not measured.
 above. **It was never tried with a real switch, a real device or another program,** only with a made-up
 neighbour over virtual network cards.
 
-- **It speaks only with the device at the other end of the cable.** It asks once a second how far that
-  one is, and answers the same question. Only a neighbour that is near enough takes part, and only its time
+- **It follows only the device at the other end of the cable.** It asks once a second how far that
+  one is. Only a neighbour that is near enough takes part, and only its time
   counts. `GptpStatus::link` says `Capable`, or why not: `NoAnswer`, `Proving`, `TooFar`, `Several` or `NoCard`.
   It can be `Capable` without a grandmaster. **Without it, nothing may be reserved.** One impossible time
   stamp does not end it. A distance that comes near the limit may go beyond it by an eighth.
@@ -158,11 +158,13 @@ neighbour over virtual network cards.
   with each other and not with the line are a jump, and so is a new count of jumps from the grandmaster.
   Then `time_base` is new. Without accepted Sync samples or Announce messages for three of their
   respective intervals it leaves `Locked`. A socket error immediately removes link qualification;
-  the previous time can still be `Holding`, for 30 s at most.
+  the previous time can still be `Holding`, for 30 s at most. If the follower thread ends,
+  the time is `Lost` and its published link is no longer `Capable`.
   If the same grandmaster comes back in that time, all goes on as before.
 - **Transmit timestamps** are matched by payload on a fresh, dedicated socket configured for one
   software transmit timestamp per send. The 64-entry list prevents reuse of recent unresolved
-  payloads even after a link error. A late completion within the timestamp age limit removes its
+  payloads even after a link error. The next question skips any retired sequence numbers without
+  delaying the exchange. A late completion within the timestamp age limit removes its
   entry without updating the clock. Overflow discards the oldest entry without stopping sends.
   Request payloads repeat after about 18 hours in normal operation. The one-second software timestamp
   age limit rejects completions from a previous wrap unless the wall clock changed enough to make
@@ -173,8 +175,11 @@ neighbour over virtual network cards.
   **That is a guess.** So `error_ns` is no proved limit here, unlike above. In a reviewer's simulation it was
   never wrong with time stamps that were 1 us off. If one in four came 80 us late, 1 of 700 looks was wrong,
   by up to 76 us.
-- **Anybody on the cable can send wrong messages,** and nothing in this protocol protects from that. Those of
-  others than the neighbour change nothing. Questions are answered at most ten times a second.
+- **Anybody on the cable can send wrong messages,** and nothing in this protocol protects from that.
+  Questions from strangers share the same answer allowance as those from the neighbour (a burst
+  of eight, replenished at ten per second).
+  If more than one responder answers each of three consecutive questions, the follower marks the link
+  `Several` and stops asking for five minutes, as the standard requires.
 
 | At most off, with a made-up neighbour | |
 | --- | --- |

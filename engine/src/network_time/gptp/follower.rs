@@ -121,8 +121,12 @@ impl Follower {
     }
 
     /// The next question to the neighbour, if it is time for it.
-    pub(super) fn ask(&mut self, now: u64) -> Option<[u8; PEER_BYTES]> {
-        self.peer.ask(now)
+    pub(super) fn ask(
+        &mut self,
+        now: u64,
+        ambiguous: impl FnMut(&[u8; PEER_BYTES]) -> bool,
+    ) -> Option<[u8; PEER_BYTES]> {
+        self.peer.ask_avoiding(now, ambiguous)
     }
 
     pub(super) fn ask_at(&self) -> u64 {

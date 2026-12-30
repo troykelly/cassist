@@ -128,7 +128,7 @@ impl Net {
     fn turn(&mut self) {
         self.now += 125 * MS;
         let now = self.now;
-        if let Some(asked) = self.follower.ask(now) {
+        if let Some(asked) = self.follower.ask(now, |_| false) {
             let sent = now + 3_000;
             let stamp = self.stamped(sent);
             assert_eq!(self.follower.sent(&asked, Self::card(stamp)), None);

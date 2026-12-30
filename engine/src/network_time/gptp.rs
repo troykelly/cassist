@@ -16,4 +16,4 @@ pub use follower::Status as GptpStatus;
 pub use message::Announce as GptpAnnounce;
 pub use peer::{Link, Neighbour};
 pub use run::GptpSettings;
-pub(super) use run::{follow, shown, Shown};
+pub(super) use run::{clear_shown, follow, shown, Shown};

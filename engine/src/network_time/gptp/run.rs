@@ -60,6 +60,16 @@ pub(in super::super) fn shown(shown: &Shown) -> Status {
     *shown.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(in super::super) fn clear_shown(shown: &Shown) {
+    let mut status = shown.lock().unwrap_or_else(PoisonError::into_inner);
+    *status = Status {
+        link: Link::NoCard,
+        locks: status.locks,
+        unlocks: status.unlocks,
+        ..Status::default()
+    };
+}
+
 /// `socket` is a fresh socket for the protocol of clocks, 0x88F7, used only by this follower.
 /// Whoever opened it needed a right, and this does not.
 pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Result<Clock> {
@@ -96,7 +106,7 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
     thread::Builder::new()
         .name("network-time".into())
         .spawn(move || {
-            let shared = Followed(shared);
+            let shared = Followed(shared, Some(Arc::clone(&status)));
             let publish = |runner: &mut Runner, now| {
                 let (state, mapping) = runner.follower.state(now);
                 shared.0.publish(state, mapping);
@@ -145,6 +155,14 @@ struct Pending {
 }
 
 impl Pending {
+    fn ask(&mut self, follower: &mut Follower, now: u64) -> Option<[u8; PEER_BYTES]> {
+        if now < follower.ask_at() {
+            return None;
+        }
+        self.expire(now);
+        follower.ask(now, |question| self.retired.contains(question))
+    }
+
     fn slot(bytes: &[u8]) -> Option<usize> {
         match bytes.first()? & 0x0f {
             2 => Some(0),
@@ -331,7 +349,7 @@ impl Runner {
         if now >= self.deadline {
             publish(self, now);
         }
-        if let Some(question) = self.follower.ask(now) {
+        if let Some(question) = self.pending.ask(&mut self.follower, now) {
             self.send(&question)?;
             self.fetch()?;
         }
@@ -522,6 +540,89 @@ mod tests {
             assert!(pending.sent(&evicted, now + 3, || Ok(())).unwrap());
             assert!(pending.complete(&evicted, now + 4));
         }
+    }
+
+    #[test]
+    fn retired_questions_do_not_break_capability_at_sequence_wrap() {
+        const SECOND: u64 = 1_000_000_000;
+        let own = Port {
+            clock: [1; 8],
+            number: 1,
+        };
+        let neighbour = Port {
+            clock: [2; 8],
+            number: 1,
+        };
+        let mut follower = Follower::new(
+            own,
+            Settings {
+                max_error_ns: 1_000,
+                stamp_error_ns: 10,
+                most_delay_ns: 800,
+            },
+            u16::MAX,
+        );
+        let mut pending = Pending::default();
+        let mut first = None;
+        for second in 0..=u64::from(u16::MAX) + 5 {
+            let now = second * SECOND;
+            let frame = pending.ask(&mut follower, now).unwrap();
+            let message = Message::read(&frame).unwrap();
+            let sent = pending.sent(&frame, now, || Ok(())).unwrap();
+            if second == 0 {
+                first = Some(frame);
+            }
+            if second < RETIRED_LIMIT as u64 {
+                assert!(sent);
+                continue;
+            }
+            if second == u64::from(u16::MAX) + 1 && sent {
+                assert_eq!(usize::from(message.sequence), RETIRED_LIMIT);
+                assert!(!pending.complete(&first.unwrap(), now + 1));
+            }
+            if sent {
+                assert!(pending.complete(&frame, now + 2));
+                follower.sent(&frame, now);
+                for (bytes, stamp) in [
+                    (answer(neighbour, &message, now + 100), now + 300),
+                    (answer_follow_up(neighbour, &message, now + 200), now + 400),
+                ] {
+                    follower.receive(
+                        &bytes,
+                        Arrival {
+                            stamp,
+                            local: stamp,
+                        },
+                        stamp,
+                    );
+                }
+            }
+            if second >= RETIRED_LIMIT as u64 + 8 {
+                assert_eq!(follower.status().link, Link::Capable, "second {second}");
+            }
+        }
+    }
+
+    #[test]
+    fn unwinding_a_follower_clears_published_capability() {
+        let clock = Clock::new(REACH_NS);
+        let status = Shown::default();
+        assert!(std::panic::catch_unwind(|| {
+            let _follower = Followed(Arc::clone(&clock.shared), Some(Arc::clone(&status)));
+            let mut published = status.lock().unwrap();
+            published.link = Link::Capable;
+            published.locks = 1;
+            panic!("synthetic follower failure");
+        })
+        .is_err());
+        assert_eq!(
+            shown(&status),
+            Status {
+                link: Link::NoCard,
+                locks: 1,
+                ..Status::default()
+            }
+        );
     }
 
     fn system(words: &str) {
