@@ -122,47 +122,122 @@ async fn answers_and_news_go_to_the_feedback_port() {
     assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 
-/// An independent OSC 1.0 implementation can control the real UDP endpoint and read its reply.
+/// Fixed OSC 1.0 bytes, generated with rosc 0.11.4, interoperate with the real UDP endpoint.
 #[tokio::test]
-async fn rosc_peer_controls_volume_and_decodes_feedback() {
-    use rosc::{decoder, encoder, OscMessage, OscPacket, OscType};
-
+async fn independent_osc_bytes_control_volume_and_receive_complete_feedback() {
     let feedback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let feedback_port = feedback.local_addr().unwrap().port();
     let (house, port) = serve_house(Access::Control, "127.0.0.1", feedback_port).await;
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     peer.connect(("127.0.0.1", port)).await.unwrap();
 
-    let subscribe = encoder::encode(&OscPacket::Message(OscMessage {
-        addr: "/cassist/subscribe".into(),
-        args: vec![OscType::Int(1)],
-    }))
-    .unwrap();
-    peer.send(&subscribe).await.unwrap();
+    // rosc 0.11.4 encoder output for /cassist/subscribe [Int(1)].
+    const SUBSCRIBE: &[u8] = &[
+        0x2f, 0x63, 0x61, 0x73, 0x73, 0x69, 0x73, 0x74, 0x2f, 0x73, 0x75, 0x62, 0x73, 0x63, 0x72,
+        0x69, 0x62, 0x65, 0x00, 0x00, 0x2c, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    // rosc 0.11.4 encoder output for /cassist/output/kitchen/volume [Float(0.5)].
+    const SET_HALF: &[u8] = &[
+        0x2f, 0x63, 0x61, 0x73, 0x73, 0x69, 0x73, 0x74, 0x2f, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74,
+        0x2f, 0x6b, 0x69, 0x74, 0x63, 0x68, 0x65, 0x6e, 0x2f, 0x76, 0x6f, 0x6c, 0x75, 0x6d, 0x65,
+        0x00, 0x00, 0x2c, 0x66, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00,
+    ];
+    // Complete initial feedback for this one output. The exact packet bytes also pin type tags.
+    const INITIAL: [(&str, &[u8]); 4] = [
+        (
+            "/cassist/output/kitchen/available",
+            &[
+                0x2f, 0x63, 0x61, 0x73, 0x73, 0x69, 0x73, 0x74, 0x2f, 0x6f, 0x75, 0x74, 0x70, 0x75,
+                0x74, 0x2f, 0x6b, 0x69, 0x74, 0x63, 0x68, 0x65, 0x6e, 0x2f, 0x61, 0x76, 0x61, 0x69,
+                0x6c, 0x61, 0x62, 0x6c, 0x65, 0x00, 0x00, 0x00, 0x2c, 0x69, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01,
+            ],
+        ),
+        (
+            "/cassist/output/kitchen/name",
+            &[
+                0x2f, 0x63, 0x61, 0x73, 0x73, 0x69, 0x73, 0x74, 0x2f, 0x6f, 0x75, 0x74, 0x70, 0x75,
+                0x74, 0x2f, 0x6b, 0x69, 0x74, 0x63, 0x68, 0x65, 0x6e, 0x2f, 0x6e, 0x61, 0x6d, 0x65,
+                0x00, 0x00, 0x00, 0x00, 0x2c, 0x73, 0x00, 0x00, 0x4b, 0x69, 0x74, 0x63, 0x68, 0x65,
+                0x6e, 0x00,
+            ],
+        ),
+        (
+            "/cassist/output/kitchen/source",
+            &[
+                0x2f, 0x63, 0x61, 0x73, 0x73, 0x69, 0x73, 0x74, 0x2f, 0x6f, 0x75, 0x74, 0x70, 0x75,
+                0x74, 0x2f, 0x6b, 0x69, 0x74, 0x63, 0x68, 0x65, 0x6e, 0x2f, 0x73, 0x6f, 0x75, 0x72,
+                0x63, 0x65, 0x00, 0x00, 0x2c, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ),
+        (
+            VOLUME,
+            &[
+                0x2f, 0x63, 0x61, 0x73, 0x73, 0x69, 0x73, 0x74, 0x2f, 0x6f, 0x75, 0x74, 0x70, 0x75,
+                0x74, 0x2f, 0x6b, 0x69, 0x74, 0x63, 0x68, 0x65, 0x6e, 0x2f, 0x76, 0x6f, 0x6c, 0x75,
+                0x6d, 0x65, 0x00, 0x00, 0x2c, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ),
+    ];
 
+    peer.send(SUBSCRIBE).await.unwrap();
     let mut bytes = [0; 512];
-    let receive_volume = |bytes: &[u8], volume| {
-        let (_, packet) = decoder::decode_udp(bytes).unwrap();
-        matches!(packet, OscPacket::Message(OscMessage { addr, args })
-            if addr == VOLUME && args == [OscType::Float(volume)])
+    let mut received = [false; INITIAL.len()];
+    let initial_feedback = async {
+        for _ in 0..INITIAL.len() {
+            let (length, _) = feedback.recv_from(&mut bytes).await.unwrap();
+            let packet = &bytes[..length];
+            let parsed = parse(packet).expect("feedback must be a decodable OSC message");
+            assert_eq!(parsed.len(), 1, "one OSC bundle per datagram");
+            assert_eq!(parsed[0].messages.len(), 1, "one OSC message per datagram");
+            let message = &parsed[0].messages[0];
+            let index = INITIAL
+                .iter()
+                .position(|(address, _)| *address == message.address)
+                .expect("only declared initial state messages are supported");
+            assert!(!received[index], "initial state message is unique");
+            assert_eq!(packet, INITIAL[index].1, "exact OSC wire bytes and type");
+            match index {
+                0 => assert!(matches!(message.args.as_slice(), [Arg::Int(1)])),
+                1 => {
+                    assert!(
+                        matches!(message.args.as_slice(), [Arg::Text(value)] if value == "Kitchen")
+                    )
+                }
+                2 => assert!(
+                    matches!(message.args.as_slice(), [Arg::Text(value)] if value.is_empty())
+                ),
+                3 => {
+                    assert!(matches!(message.args.as_slice(), [Arg::Float(value)] if *value == 0.0))
+                }
+                _ => unreachable!(),
+            }
+            received[index] = true;
+        }
     };
-    let mut found_initial = false;
-    while !found_initial {
-        let (length, _) = soon(feedback.recv_from(&mut bytes)).await.unwrap();
-        found_initial = receive_volume(&bytes[..length], 0.0);
-    }
+    soon(initial_feedback).await;
+    assert!(
+        received.into_iter().all(|seen| seen),
+        "complete initial state"
+    );
+    assert_eq!(
+        feedback.try_recv(&mut bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "no extra initial-state feedback packet"
+    );
 
-    let set_volume = encoder::encode(&OscPacket::Message(OscMessage {
-        addr: VOLUME.into(),
-        args: vec![OscType::Float(0.5)],
-    }))
-    .unwrap();
-    peer.send(&set_volume).await.unwrap();
-    let mut found_changed = false;
-    while !found_changed {
-        let (length, _) = soon(feedback.recv_from(&mut bytes)).await.unwrap();
-        found_changed = receive_volume(&bytes[..length], 0.5);
-    }
+    peer.send(SET_HALF).await.unwrap();
+    let (length, _) = soon(feedback.recv_from(&mut bytes)).await.unwrap();
+    let changed = &bytes[..length];
+    assert_eq!(
+        changed, SET_HALF,
+        "one exact changed-volume feedback packet"
+    );
+    let parsed = parse(changed).expect("changed feedback must be a decodable OSC message");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].messages.len(), 1);
+    assert_eq!(parsed[0].messages[0].address, VOLUME);
+    assert!(matches!(parsed[0].messages[0].args.as_slice(), [Arg::Float(value)] if *value == 0.5));
     assert_eq!(*house.volume.lock().unwrap(), 0.5);
     assert_eq!(*house.told.lock().unwrap(), [0.5]);
 }
