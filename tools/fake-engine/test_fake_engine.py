@@ -130,6 +130,22 @@ class Rules(unittest.TestCase):
         ended = self.state()['inputs'][source]
         self.assertEqual((ended['state'], ended['revision']), ('stopped', before))
 
+    def test_input_revision_counts_deferred_pause_after_next(self):
+        source = self.apply(play())['results'][0]['id']
+        self.assertNotIn('code', self.apply(
+            {'kind': 'setInput', 'input': source, 'whenUnheard': 'continue'},
+            {'kind': 'unroute', 'from': source, 'to': 'out-kitchen'},
+        ))
+        before = self.state()['inputs'][source]
+        self.assertEqual(before['state'], 'playing')
+        self.assertNotIn('code', self.apply(
+            {'kind': 'setInput', 'input': source, 'whenUnheard': 'pause'},
+            {'kind': 'transport', 'input': source, 'action': 'next'},
+        ))
+        after = self.state()['inputs'][source]
+        self.assertEqual((after['state'], after['reason']), ('paused', 'no_output'))
+        self.assertNotEqual(after['revision'], before['revision'])
+
     def test_input_revision_changes_at_fade_boundaries_not_during_fade(self):
         self.engine.real_fades = True
         source, room = 'in-studio', 'out-kitchen'

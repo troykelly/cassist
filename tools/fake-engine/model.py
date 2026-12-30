@@ -786,10 +786,15 @@ class Engine(lines.Setup, listing.Listing):
                 except Refused as refused:
                     refused.change = place
                     raise
+                # A skip can end the list without changing the revision. A pause
+                # deferred until the batch settles is not part of that skip.
+                skip = change['kind'] == 'transport' and change['action'] in ('next', 'previous')
+                if skip and not check:
+                    skipped = {id: one['state'] for id, one in new['inputs'].items()}
                 self._settle(new, place == len(changes) - 1)
-                if not check and not (change['kind'] == 'transport' and change['action'] in ('next', 'previous')):
+                if not check:
                     command_states.update(id for id, one in new['inputs'].items()
-                                          if id in before['inputs'] and one['state'] != before['inputs'][id]['state'])
+                                          if id in before['inputs'] and one['state'] != (skipped[id] if skip else before['inputs'][id]['state']))
                 results.append({'changed': new != before, 'id': id, 'warning': warning})
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
