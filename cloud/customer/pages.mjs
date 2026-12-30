@@ -24,7 +24,7 @@ const post=(action,label,mark,kind='primary')=>html`<form method="post" action="
 const link=(href,label,kind='primary')=>html`<a class="button ${kind}" href="${href}"><span>${label}</span></a>`;
 const refresh=(mark,kind,label='Refresh plan status')=>post('/billing/refresh',label,mark,kind);
 const manage=(mark,label='Manage or cancel in Stripe')=>post('/billing/manage',label,mark);
-const endLink=(count,kind)=>count?link('/billing/end',count>1?'End both plans':'End the unpaid plan',kind):'';
+const endLink=(count,kind)=>count?link('/billing/end',count>2?`Review ${count} unpaid plans`:count===2?'End both plans':'End the unpaid plan',kind):'';
 const local=html`<p class="local">Local use is free without an account.</p>`;
 
 function page({title,body,signedIn=true,section='Customer portal',notice='',sheet=false,tone='bad'}) {
@@ -62,13 +62,15 @@ function ledger(view,mark,notice) {
   const entry=(title,body,category='Payment',tone='bad')=>page({title,section:`Billing / ${category}`,notice,tone,body:html`${body}${local}`});
   const retry=refresh(mark,'outline');
   if (state==='unsure') return entry('We are not certain yet',html`<p><b>You asked us to end a plan, and Stripe has not confirmed it yet. Until then, please do not pay or change your card. Look again in a few minutes.</b></p>${refresh(mark,'primary','Look again')}`,'Cancellation');
-  // A new card could pay both bills. Never offer Stripe or buying here.
+  // A new card could pay open bills across subscriptions. Never offer Stripe or buying here.
   if (twice==='owed') {
-    const paid=state==='active' || state==='ending', both=count===2;
+    const paid=state==='active' || state==='ending';
     const access=paid?html`Remote access stays on until ${date(until)}.`:state==='renewing'?
       'Your last paid time has ended. Remote access will be switched off within two hours.':'Remote access is off.';
-    return entry(both?'Two unpaid plans':'Plans need attention',html`<p><b>${access}</b></p>
-${count?html`<p>Review ${both?'both unpaid plans':'the unpaid plan eligible to end'} before ending ${both?'them':'it'}. Ending ${both?'both plans':'this plan'} is immediate and cannot be undone.</p>`:''}
+    const heading=count>2?`${count} unpaid plans`:count===2?'Two unpaid plans':'Plans need attention';
+    const scope=count>2?`these ${count} plans`:count===2?'both plans':'this plan';
+    return entry(heading,html`<p><b>${access}</b></p>
+${count?html`<p>${count>2?'Review each eligible unpaid plan.':count===2?'Review both unpaid plans before ending them.':'Review the unpaid plan eligible to end before ending it.'} Ending ${scope} is immediate and cannot be undone.</p>`:''}
 ${endLink(count,'primary')}`,'Plan overlap');
   }
   if (twice) return entry('You have two plans',html`<p>Both renew. Stripe shows both prices and dates. Cancel the one that you do not want there. It runs to the end of its paid time and won’t charge again. Nothing is paid back.</p><p>Remote access stays on as long as one plan is paid.</p>${manage(mark,'See both plans in Stripe')}`,'Plan overlap','pending');
@@ -104,11 +106,12 @@ export function billingPage(view,mark,error=null,chosen=null) {
 
 export function endPage(names,mark) {
   const list=names.split(','), many=list.length>1;
-  return page({section:'Billing / Review',tone:'review',title:many?'End these plans?':'End this plan?',body:html`<p class="flag danger">Unpaid · ends immediately</p>
+  const action=list.length>2?`End these ${list.length} plans`:many?'End these plans':'End this plan';
+  return page({section:'Billing / Review',tone:'review',title:`${action}?`,body:html`<p class="flag danger">Unpaid · ends immediately</p>
 ${list.map(name=>html`<p><b>${plans[name].name}, ${plans[name].price} ${plans[name].per}</b></p>`)}
 <p>The open bill for ${many?'each named plan':'this plan'} is cancelled before ${many?'the plans end':'the plan ends'}. A new card will not be charged for ${many?'the ended plans':'the ended plan'}.</p>
 <p class="danger"><b>This cannot be undone.</b></p>${link('/billing','Go back')}
-<form method="post" action="/billing/end">${field(mark)}<input type="hidden" name="plans" value="${names}">${submit(many?'End these plans':'End this plan','outline')}</form>`});
+<form method="post" action="/billing/end">${field(mark)}<input type="hidden" name="plans" value="${names}">${submit(action,'outline')}</form>`});
 }
 
 const entry=(title,warning,actions)=>page({title,signedIn:false,body:html`<p><b>${warning}</b></p>${actions}`});

@@ -360,6 +360,27 @@ test('overlapping open bills never turn renewal grace into paid access',async t=
   }
 });
 
+test('duplicate intervals retain every eligible subscription in the ledger and confirmation',async t=>{
+  const s=setup(t);await s.billing.buy(account,'month');
+  const debts=['month','year','month'].map(plan=>s.subscribe(account,plan,{status:'past_due',latest_invoice:unpaidInvoice()}));
+  for (const debt of debts) debt.latest_invoice.id=`in_unpaid_${debt.id}`;
+  await s.event();
+  const view=s.billing.view(account), mark='M'.repeat(43);
+  assert.equal(view.twice,'owed');assert.equal(view.end,'month,month,year');
+  const ledger=billingPage(view,mark), confirmation=endPage(view.end,mark);
+  assert.match(ledger,/<h1>3 unpaid plans<\/h1>/);
+  assert.match(ledger,/Ending these 3 plans is immediate and cannot be undone/);
+  assert.match(ledger,/href="\/billing\/end"><span>Review 3 unpaid plans/);
+  assert.doesNotMatch(ledger,/Stripe|\/billing\/(buy|manage)/);
+  assert.match(confirmation,/<h1>End these 3 plans\?<\/h1>/);
+  assert.match(confirmation,/<button class="outline"><span>End these 3 plans<\/span>/);
+  assert.equal(confirmation.split('Monthly, US$4 per month').length-1,2);
+  assert.equal(confirmation.split('Annual, US$40 per year').length-1,1);
+  assert.match(confirmation,/name="plans" value="month,month,year"/);
+  await s.billing.end(account,view.end);
+  assert.ok(debts.every(debt=>debt.status==='canceled'));
+});
+
 test('foreign prices, amounts and unreadable answers give no access and change nothing',async t=>{
   const s=setup(t), item=await s.buyPaid(), good=structuredClone(item);
   for (const change of [x=>{x.items.data[0].price.id='price_other';},x=>{x.items.data[0].quantity=2;},x=>{x.items.has_more=true;},
