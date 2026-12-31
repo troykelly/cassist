@@ -1088,7 +1088,8 @@ except BaseException:
         let fd: OwnedFd = input.into();
         let process = spawn_fixture(
             cmd.env_clear()
-                .args(["-I", "-S", "-B", "-c", EXEC, exe])
+                .args(["-I", "-S", "-B", "-c", EXEC])
+                .arg(exe)
                 .arg(profile)
                 .arg(if stray { "stray" } else { "clean" })
                 .stdin(Stdio::from(fd))

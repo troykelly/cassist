@@ -95,8 +95,10 @@ def run(args, scratch):
                                for option in settings.get("SecurityOpt", []))):
                 raise ValueError("created container does not match the isolation contract")
             docker("cp", "-", f"{cid}:/", timeout=30, stdin=archive)
-            result = docker("start", "--attach", cid, timeout=60)
+            docker("start", "--attach", cid, timeout=60)
             state = owned(cid)["State"]
+            # An attached client can return no stdout even on a clean exit.
+            result = docker("logs", "--tail", "20", cid)
             if state["Status"] != "exited" or state["ExitCode"] != 0 or not passed(result.stdout.decode()):
                 raise ValueError("expected exactly one passing OCI lifecycle test")
         finally:
