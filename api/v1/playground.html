@@ -1,0 +1,111 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Offline playground · Cassist local API v1</title>
+<style>
+body{margin:0;background:#f6f8f5;color:#173b36;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+header{background:#173b36;color:#b9f4cc;padding-block:1rem;letter-spacing:.06em}
+main,header div{width:min(90%,44rem);margin:auto}
+h1{margin:0;color:white;font-size:1.75rem;letter-spacing:normal;font-weight:500}
+@media(max-width:25em){h1{font-size:1.4rem}}
+h2{font-size:1.25rem;margin:1.25rem 0 .5rem}
+select,button{font:inherit;background:white;border:2px solid #46766b;color:inherit;padding:.55rem;border-radius:.3rem;max-width:100%;min-height:44px}
+select{display:block;width:100%;margin-top:.25rem}
+button{margin:0 .5rem .5rem 0;padding-inline:.85rem}
+#confirm{background:#155e51;color:white}
+:focus-visible{outline:3px solid #703995;outline-offset:3px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#e1ede7;padding:.8rem;font:1rem/1.5 monospace}
+summary{cursor:pointer;min-height:44px;line-height:1.5;padding-block:.6rem;box-sizing:border-box}
+#document{margin-inline-start:1rem}
+#status[data-error]{color:#822525;font-weight:650}
+main{padding-bottom:2rem}
+</style>
+<header><div>CASSIST / LOCAL API · V1<h1>Offline playground</h1></div></header>
+<main>
+<p>Synthetic data only. No network requests.</p>
+<noscript>Enable JavaScript to view these local examples.</noscript>
+<label for="example">Example</label>
+<select id="example" disabled></select>
+<h2>Request</h2>
+<p><code id="operation"></code></p>
+<details id="request-details"><summary>Request details</summary><pre id="request"></pre></details>
+<details id="reference">
+<summary>API reference · v<span id="version"></span></summary>
+<p id="description"></p>
+<details id="document"><summary>Full OpenAPI document (JSON)</summary><pre id="schema"></pre></details>
+</details>
+<section id="actions" hidden>
+<h2>Show the sample result?</h2>
+<p>No change will reach an engine.</p>
+<button id="cancel" type="button">Cancel</button>
+<button id="confirm" type="button">Confirm preview</button>
+</section>
+<h2>Response</h2>
+<p role="status" id="status">No example loaded.</p>
+<pre id="response" hidden></pre>
+</main>
+<script type="application/json" id="examples">EXCHANGES_JSON</script>
+<script type="application/json" id="contract">OPENAPI_JSON</script>
+<script>
+'use strict';
+const examples = JSON.parse(document.getElementById('examples').textContent);
+const contract = JSON.parse(document.getElementById('contract').textContent);
+document.getElementById('version').textContent = contract.info.version;
+const reference = document.getElementById('reference');
+const full = document.getElementById('document');
+const schema = document.getElementById('schema');
+const select = document.getElementById('example');
+const actions = document.getElementById('actions');
+const statusLine = document.getElementById('status');
+const response = document.getElementById('response');
+const request = document.getElementById('request');
+const operation = document.getElementById('operation');
+const details = document.getElementById('request-details');
+const pretty = value => JSON.stringify(value, null, 2);
+full.addEventListener('toggle', () => {
+  if (full.open && !schema.textContent) schema.textContent = pretty(contract);
+});
+for (const item of examples) select.add(new Option(item.name, item.name));
+select.selectedIndex = examples.findIndex(item => item.name === 'discover capabilities');
+select.disabled = false;
+function show(result) {
+  actions.hidden = true;
+  response.textContent = pretty(result);
+  response.hidden = false;
+  statusLine.toggleAttribute('data-error', result.status >= 400);
+  statusLine.textContent = `Sample ${result.status >= 400 ? 'error' : 'response'} · HTTP ${result.status}`;
+}
+function choose() {
+  const item = examples[select.selectedIndex];
+  operation.textContent = `${item.method.toUpperCase()} ${item.path}`;
+  document.getElementById('description').textContent = contract.paths[item.path][item.method].summary;
+  reference.open = false;
+  full.open = false;
+  request.textContent = pretty(item.request);
+  details.open = false;
+  statusLine.removeAttribute('data-error');
+  response.hidden = true;
+  response.textContent = '';
+  if (item.method === 'get') {
+    show(item.response);
+  } else {
+    actions.hidden = false;
+    statusLine.textContent = 'Confirm to see the sample result.';
+  }
+}
+select.addEventListener('change', choose);
+document.getElementById('cancel').addEventListener('click', () => {
+  select.focus();
+  actions.hidden = true;
+  statusLine.textContent = 'Preview cancelled. Choose another example.';
+});
+document.getElementById('confirm').addEventListener('click', () => {
+  select.focus({preventScroll:true});
+  show(examples[select.selectedIndex].response);
+});
+choose();
+</script>
+</html>
