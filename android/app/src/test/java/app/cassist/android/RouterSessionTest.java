@@ -551,10 +551,15 @@ public final class RouterSessionTest {
                 "from", Map.of("o1", 40), "expect", Map.of("o1", 7)), ROOM);
         assertEquals(RouterIntent.Scope.NONE, wrongRevision.makesSound());
 
-        try {
-            RouterIntent.direct("output", Map.of("id", "o1", "percent", Long.MAX_VALUE), ROOM);
-            throw new AssertionError("An overflowing long must not become a valid volume");
-        } catch (IllegalArgumentException expected) { /* Out-of-range numeric input is refused. */ }
+        var inRange = RouterIntent.direct("output", Map.of("id", "o1", "percent", 45L), ROOM);
+        assertEquals(new RouterIntent.Scope(Set.of(), Set.of("o1")), inRange.makesSound());
+
+        for (long overflow : new long[] {4_294_967_341L, -4_294_967_251L}) {
+            try {
+                RouterIntent.direct("output", Map.of("id", "o1", "percent", overflow), ROOM);
+                throw new AssertionError("An overflowing long must not become the valid volume 45: " + overflow);
+            } catch (IllegalArgumentException expected) { /* Out-of-range numeric input is refused. */ }
+        }
     }
 
     @Test public void aComplexWriteOnlyOvertakesSilenceInItsSoundMakingScope() {
