@@ -1940,6 +1940,11 @@ fn packaged_unconfigured_server_starts_and_restarts_without_playback() {
             fixture.client(&["status"]).2 == "not_configured\n"
         });
         fixture.refuse(&["play", "anything"], "not_configured");
+        fixture.refuse(
+            &["paired"],
+            "Cassist is running in local diagnostics mode. No player is configured.\n\
+Pairing and network control are unavailable in this mode.",
+        );
         assert!(
             fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
                 .unwrap()

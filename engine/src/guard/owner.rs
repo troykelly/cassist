@@ -736,6 +736,11 @@ Otherwise start the player with the options --state FOLDER and
 Its --device must begin with plughw:. With --speakers, it needs no --device."
                 .into()
         }
+        "not_configured" => {
+            return "Cassist is running in local diagnostics mode. No player is configured.\n\
+Pairing and network control are unavailable in this mode."
+                .into()
+        }
         "player_starting" => {
             return "\
 The player is starting. On a very busy computer that can take about a minute.
