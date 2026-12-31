@@ -57,6 +57,9 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 - The next item of a list counts as `begun` 10 seconds before the end of the present one. The sleep timer stops the sound without a fade, except with `--real-fades`, where it stops 20 seconds later.
 - Two made-up books, in `books`, with chapters of 20 minutes. Their places live only in memory, also over `/fake/restart`; the way back after a jump ends with a stop, unlike at the engine.
 - A request for a room does not wait 2 seconds or 10 seconds anywhere, so `still_working` never comes over the network.
+- `forUndo` is accepted but does not return `began`, `ended` or `revisions`. `stop` does not return `silenced`.
+- `playHere` and `setGroup` do not count as newer wishes for the two routes of a crossfade.
+- `setRoute` with both `mute: true` and `gain` during a falling fade can require an age. Lowering a group without `onlyDown` can raise a silent member; the direct `output` revision check treats that as a rise even when the age check treats the group step as quiet.
 - Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.
 - `setupMissing` never comes.
 - The page gets the same `Content-Security-Policy` as from the engine, so inline scripts and styles do not work here either.
@@ -66,6 +69,8 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 A wrong request with a good `id` gets `invalid_request` or `unknown_field`, as at the engine. A wrong `id`, `type`, `watchAck` or `watchClose` ends the connection, and a message of more than 8 KiB does it with 1009. A client that reads nothing holds up the others for up to about 20 seconds. It serves no file or folder whose name begins with a dot.
 
 ## Tests
+
+`bin/check` runs this suite. To run it by itself:
 
 ```sh
 cd tools/fake-engine && python3 -m unittest test_fake_engine
