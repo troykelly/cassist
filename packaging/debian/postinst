@@ -31,22 +31,18 @@ else
 fi
 # If it cannot start, the package is installed all the same, and systemd tries again.
 if [ -d /run/systemd/system ]; then
+    if [ -n "$2" ]; then
+        # Earlier packages started this socket. Closing the engine's copy alone
+        # does not stop systemd from listening. Respect local service policy.
+        deb-systemd-invoke stop cassist-lan.socket >/dev/null || :
+        if systemctl --quiet is-active cassist-lan.socket; then
+            echo 'Cassist LAN socket is still listening; the unconfigured engine does not serve it.' >&2
+        fi
+    fi
     if [ -z "$2" ] || [ ! -e "$installed" ]; then
         deb-systemd-invoke start cassist.target >/dev/null || :
-        if systemctl --quiet is-active cassist.target && ! systemctl --quiet is-active cassist-lan.socket; then
-            cat <<'TEXT'
-
-Cassist is installed, but no browser or app can reach it: another program uses port 8443.
-Cassist does not take it away.
-  1. See which program it is:  sudo ss -ltnp 'sport = :8443'
-  2. Stop that program, or give it another port.
-  3. Then type:                sudo systemctl restart cassist.target
-
-TEXT
-        fi
     else
-        # Only if it runs. The port stays open meanwhile, and new connections wait. A version that
-        # changes cassist-lan.socket must restart that too, here.
+        # Only if it runs.
         deb-systemd-invoke try-restart cassist.service >/dev/null || :
     fi
 fi
