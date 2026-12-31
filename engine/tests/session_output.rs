@@ -143,8 +143,10 @@ fn cancelling_an_active_fade_restores_both_shared_outputs_past_the_deadline() {
                 panic!("missing block at {start}")
             };
             assert_eq!(block.frames, start..start + 3);
-            assert_eq!(block.bytes.len(), 12);
-            for (stereo, word) in block.bytes.chunks_exact(4).zip(words) {
+            let (frames, remainder) = block.bytes.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert_eq!(frames.len(), words.len());
+            for (&stereo, word) in frames.iter().zip(words) {
                 let [hi, lo] = word.to_be_bytes();
                 assert_eq!(stereo, [hi, lo, hi, lo]);
             }
