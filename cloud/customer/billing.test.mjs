@@ -861,6 +861,17 @@ test('two plans that renew are named until one is cancelled; then the one that g
   assert.equal(await s.billing.buy(account,'month'),customerPage+s.row().customer,'no third one');
 });
 
+test('three renewing plans show count-neutral guidance and only the Stripe review action',async t=>{
+  const s=setup(t);await s.buyPaid('month');s.subscribe(account,'year');s.subscribe(account,'month');await s.event();
+  assert.equal(JSON.parse(s.row().plans).length,3);
+  const view=s.billing.view(account);assert.equal(view.twice,'renew');
+  const page=billingPage(view,'M'.repeat(43));
+  assert.match(page,/<h1>More than one plan renews<\/h1>/);
+  assert.match(page,/Review plans in Stripe/);
+  assert.doesNotMatch(page,/\b(?:two|both)\b/i);
+  assert.deepEqual([...page.matchAll(/<form[^>]*action="(\/billing\/[^"]+)"/g)].map(match=>match[1]),['/billing/manage']);
+});
+
 test('limits for one account: ten minutes, a day, and fewer questions the longer nothing changes',async t=>{
   const s=setup(t);let refused=0;
   const buy=i=>s.billing.buy(account,i%2?'month':'year');
