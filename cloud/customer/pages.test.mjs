@@ -41,7 +41,7 @@ test('each state says what is true and offers the right button',()=>{
   expect('year',['Active · paid annually','US$40 per year'],['/billing/manage']);
   expect('ending',['Active · will not renew','Access stays on until 18 December 2027','was cancelled'],['/billing/manage']);
   expect('renewing',['renewing now','There is nothing to do'],['/billing/manage']);
-  expect('twice',['You have two plans','Cancel the one that you do not want there'],['/billing/manage']);
+  expect('twice',['More than one plan renews','In Stripe, cancel each plan you do not want'],['/billing/manage']);
 });
 
 test('explain the remote plan and its limits before choosing or paying',()=>{
@@ -71,7 +71,7 @@ test('only show the off heading when paid time and the renewal grace period have
 test('one button stands out on each page, and it is the right one',()=>{
   const main=page=>[...page.matchAll(/class="(?:button )?primary"[^>]*>.*?<span>([^<]+)/g)].map(match=>match[1]);
   const expected={none:'Continue to Stripe',started:'Refresh plan status',confirming:'Refresh plan status',unpaid:'Update payment in Stripe',month:'Manage or cancel in Stripe',
-    year:'Manage or cancel in Stripe',ending:'Keep my plan in Stripe',renewing:'Manage or cancel in Stripe',failed:'Manage or cancel in Stripe',failedRenewal:'Update payment in Stripe',twice:'See both plans in Stripe',owed:'End both plans',owedBeside:'End the unpaid plan',stuck:undefined,unsure:'Look again',endable:'Update payment in Stripe',lastChance:'Update payment in Stripe',other:'Manage or cancel in Stripe'};
+    year:'Manage or cancel in Stripe',ending:'Keep my plan in Stripe',renewing:'Manage or cancel in Stripe',failed:'Manage or cancel in Stripe',failedRenewal:'Update payment in Stripe',twice:'Review plans in Stripe',owed:'End both plans',owedBeside:'End the unpaid plan',stuck:undefined,unsure:'Look again',endable:'Update payment in Stripe',lastChance:'Update payment in Stripe',other:'Manage or cancel in Stripe'};
   for (const [name,view] of Object.entries(states)) assert.deepEqual(main(billingPage(view,mark)),expected[name]?[expected[name]]:[],name);
   // After a failed look-up nobody knows whether something was paid. Buying does not stand
   // out then, and "Try again" never stands on it.
@@ -107,9 +107,11 @@ test('an uncertain result replaces stale billing choices with one marked status 
   }
 });
 
-test('two plans: Stripe’s page only if both are paid; with an open bill he ends the unpaid ones here',()=>{
+test('plan overlap: review renewals in Stripe; with an open bill end unpaid plans here',()=>{
   const see=name=>{const page=billingPage(states[name],mark);return {page:text(page),forms:forms(page),ends:page.split('href="/billing/end"').length-1};};
-  let x=see('twice');assert.deepEqual([x.forms,x.ends],[['/billing/manage'],0]);assert.match(x.page,/Cancel the one that you do not want there/);
+  let x=see('twice');assert.deepEqual([x.forms,x.ends],[['/billing/manage'],0]);
+  assert.match(x.page,/cancel each plan you do not want.*Nothing is paid back\. Remote access stays on as long as one plan is paid\./);
+  assert.doesNotMatch(x.page,/\b(?:two|both)\b/i);
   for (const name of ['owed','owedBeside','stuck']) {x=see(name);assert.deepEqual([x.forms,x.ends],[[],name==='stuck'?0:1],name);assert.doesNotMatch(x.page,/Stripe|US\$|payment method/,name);}
   assert.match(see('owed').page,/Two unpaid plans Remote access is off\. Review both unpaid plans.*cannot be undone\. End both plans/);
   assert.match(see('owedBeside').page,/Plans need attention Remote access stays on until 18 December 2027.*End the unpaid plan/);
