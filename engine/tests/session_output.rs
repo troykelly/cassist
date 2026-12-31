@@ -82,8 +82,15 @@ fn exact_timer_prefix_is_shared_and_queue_drain_is_not_presentation() {
             panic!("missing timer tail")
         };
         assert_eq!(block.frames, 10..13);
-        assert_eq!(block.bytes.len(), if i < 2 { 12 } else { 6 });
-        assert_eq!(block.bytes[..2], [0x40, 0]);
+        // Gains 1, 2/3 and 1/3 applied to 0.5 yield L16 words 16384, 10923 and 5461.
+        let expected: &[u8] = if i < 2 {
+            &[
+                0x40, 0, 0x40, 0, 0x2a, 0xab, 0x2a, 0xab, 0x15, 0x55, 0x15, 0x55,
+            ]
+        } else {
+            &[0x40, 0, 0x2a, 0xab, 0x15, 0x55]
+        };
+        assert_eq!(block.bytes, expected, "receiver {i}");
         assert!(matches!(sink.next(owner, endpoint), Ok(Read::Drained)));
     }
     assert_eq!(sink.subscribers(), 0);
@@ -95,6 +102,58 @@ fn exact_timer_prefix_is_shared_and_queue_drain_is_not_presentation() {
     sink.presented(owner, endpoints[2], 10..13).unwrap();
     assert_eq!(sink.checkpoint().unwrap().next_source_frame, 23);
     assert_eq!(sink.state(), State::Ended(End::TimerPresented));
+}
+
+#[test]
+fn cancelling_an_active_fade_restores_both_shared_outputs_past_the_deadline() {
+    let mut sink = output(4, &[&[0, 1], &[0, 1]]);
+    let owner = sink.id();
+    let endpoints = [sink.endpoint(0).unwrap(), sink.endpoint(1).unwrap()];
+    let epoch = sink.select(owner, 20).unwrap();
+    let timer = sink.schedule(owner, 14, u(4), None).unwrap();
+    for start in [10, 13] {
+        if start == 13 {
+            sink.cancel_timer(owner, timer).unwrap();
+        }
+        let block = sink
+            .render(
+                owner,
+                start,
+                Some(Input {
+                    epoch,
+                    start_frame: start + 10,
+                    samples: &[0.5; 6],
+                }),
+                [None, None],
+                &mut [0.; 6],
+            )
+            .unwrap();
+        assert_eq!(block.rendered.frames, start..start + 3);
+        assert_eq!(block.published.encodes, 1);
+        assert_eq!(sink.state(), State::Live);
+    }
+    // Leave the first block queued across cancellation. At frame 13 the gain
+    // is 1/4; two recovery frames bring it through 5/8 to unity at frame 15.
+    for endpoint in endpoints {
+        for (start, words) in [
+            (10, [0x4000_u16, 0x3000, 0x2000]),
+            (13, [0x1000, 0x2800, 0x4000]),
+        ] {
+            let Read::Block(block) = sink.next(owner, endpoint).unwrap() else {
+                panic!("missing block at {start}")
+            };
+            assert_eq!(block.frames, start..start + 3);
+            let (frames, remainder) = block.bytes.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert_eq!(frames.len(), words.len());
+            for (&stereo, word) in frames.iter().zip(words) {
+                let [hi, lo] = word.to_be_bytes();
+                assert_eq!(stereo, [hi, lo, hi, lo]);
+            }
+        }
+    }
+    assert_eq!(sink.subscribers(), 2);
+    assert_eq!(sink.state(), State::Live);
 }
 
 #[test]
