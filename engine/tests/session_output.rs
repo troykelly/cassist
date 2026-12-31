@@ -82,8 +82,15 @@ fn exact_timer_prefix_is_shared_and_queue_drain_is_not_presentation() {
             panic!("missing timer tail")
         };
         assert_eq!(block.frames, 10..13);
-        assert_eq!(block.bytes.len(), if i < 2 { 12 } else { 6 });
-        assert_eq!(block.bytes[..2], [0x40, 0]);
+        // Gains 1, 2/3 and 1/3 applied to 0.5 yield L16 words 16384, 10923 and 5461.
+        let expected: &[u8] = if i < 2 {
+            &[
+                0x40, 0, 0x40, 0, 0x2a, 0xab, 0x2a, 0xab, 0x15, 0x55, 0x15, 0x55,
+            ]
+        } else {
+            &[0x40, 0, 0x2a, 0xab, 0x15, 0x55]
+        };
+        assert_eq!(block.bytes, expected, "receiver {i}");
         assert!(matches!(sink.next(owner, endpoint), Ok(Read::Drained)));
     }
     assert_eq!(sink.subscribers(), 0);
