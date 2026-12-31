@@ -1886,6 +1886,87 @@ fn keeps_its_memory_out_of_core_dumps_and_debuggers() {
 
 /// The state directory does not exist, so network control fails in each case.
 #[test]
+fn packaged_unconfigured_server_starts_and_restarts_without_playback() {
+    let unit = include_str!("../../packaging/debian/root/usr/lib/systemd/system/cassist.service");
+    let args: Vec<_> = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecStart="))
+        .unwrap()
+        .split_whitespace()
+        .skip(2) // Package wrapper and installed executable.
+        .collect();
+    assert_eq!(args, ["player", "serve", "--unconfigured"]);
+    let mut fixture = Fixture::idle();
+    fixture.refuse(
+        &["serve", "--ffmpeg", "/usr/bin/ffmpeg"],
+        "invalid_arguments",
+    );
+    fixture.refuse(
+        &["serve", "--unconfigured", "--library", "/srv/music"],
+        "invalid_arguments",
+    );
+
+    for inherited in [false, true] {
+        let (input, address) = if inherited {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            (Stdio::from(OwnedFd::from(listener)), Some(address))
+        } else {
+            (Stdio::null(), None)
+        };
+        let activation = if inherited {
+            ["cassist-lan", "1"]
+        } else {
+            ["", ""]
+        };
+        let child = Command::new("/usr/bin/python3")
+            .args(["-ISB", "-c", LAUNCH])
+            .arg(std::process::id().to_string())
+            .arg("default-children")
+            .args(activation)
+            .arg(env!("CARGO_BIN_EXE_cassist-engine"))
+            .args(&args)
+            .env("XDG_RUNTIME_DIR", &fixture.runtime)
+            .env_remove("LISTEN_PID")
+            .env_remove("LISTEN_FDS")
+            .env_remove("LISTEN_FDNAMES")
+            .stdin(input)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        fixture.server = Some(child);
+        fixture.wait("unconfigured status", |fixture| {
+            fixture.client(&["status"]).2 == "not_configured\n"
+        });
+        fixture.refuse(&["play", "anything"], "not_configured");
+        fixture.refuse(
+            &["paired"],
+            "Cassist is running in local diagnostics mode. No player is configured.\n\
+Pairing and network control are unavailable in this mode.",
+        );
+        assert!(
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap()
+                .is_empty()
+        );
+        if let Some(address) = address {
+            assert!(
+                TcpListener::bind(address).is_ok(),
+                "inherited listener was retained"
+            );
+        }
+        // An idle client must not hold up shutdown.
+        let _idle = fixture.connect();
+        let (status, stderr) = fixture.signal_server(Signal::SIGTERM);
+        assert!(status.success(), "{status}: {stderr}");
+        assert_eq!(stderr, "not_configured\n");
+        assert!(!fixture.socket().exists());
+        assert!(!fixture.path("state/identity").exists());
+    }
+}
+
+#[test]
 fn takes_the_listener_of_systemd_from_every_child_and_plays() {
     const LAN: &[&str] = &["--lan-listener", "systemd", "--state", "/nonexistent"];
     const OFF: &[&str] = &["--lan-listener", "none", "--state", "/nonexistent"];
