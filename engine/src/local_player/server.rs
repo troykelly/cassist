@@ -298,11 +298,7 @@ impl Shared {
     }
 }
 
-/// `passed` is the listener that systemd passed, if any.
-pub(super) fn run(
-    options: ServeOptions,
-    passed: Result<Option<TcpListener>, &'static str>,
-) -> Result<(), &'static str> {
+fn open_library(options: &ServeOptions) -> Result<Library, &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
         if let Some(problem) = place::problem() {
@@ -315,6 +311,17 @@ pub(super) fn run(
             let _ = writeln!(io::stderr(), "source_cache_unavailable");
         }
     }
+    Ok(library)
+}
+
+/// `passed` is the listener that systemd passed, if any.
+pub(super) fn run(
+    options: Option<ServeOptions>,
+    passed: Result<Option<TcpListener>, &'static str>,
+) -> Result<(), &'static str> {
+    let configured = options
+        .map(|options| open_library(&options).map(|library| (options, library)))
+        .transpose()?;
     let user = current_user()?;
     let directory = socket_directory(true)?;
     let mut lock = File::open(&directory).map_err(|_| "socket_unavailable")?;
@@ -333,20 +340,41 @@ pub(super) fn run(
             Err(_) => return Err("socket_unavailable"),
         }
     };
-    confirm::remove_old(&directory);
+    if configured.is_some() {
+        confirm::remove_old(&directory);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "server_io")?;
-    let result = runtime.block_on(serve(
-        options,
-        passed,
-        library,
-        user,
-        directory.join(SOCKET),
-    ));
+    let path = directory.join(SOCKET);
+    let result = runtime.block_on(async {
+        match configured {
+            Some((options, library)) => serve(options, passed, library, user, path).await,
+            None => serve_unconfigured(user, path).await,
+        }
+    });
     runtime.shutdown_background();
     result
+}
+
+const UNCONFIGURED: &str = "not_configured";
+
+async fn serve_unconfigured(user: u32, path: PathBuf) -> Result<(), &'static str> {
+    let handler = |kind| signal(kind).map_err(|_| "server_io");
+    let mut terminate = handler(SignalKind::terminate())?;
+    let mut interrupt = handler(SignalKind::interrupt())?;
+    let mut hangup = handler(SignalKind::hangup())?;
+    let socket = Socket::bind(path)?;
+    let _ = writeln!(io::stderr(), "{UNCONFIGURED}");
+    let (_sender, stop) = oneshot::channel();
+    tokio::select! {
+        () = say_unavailable(&socket.listener, user, stop, UNCONFIGURED) => {}
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+        _ = hangup.recv() => {}
+    }
+    Ok(())
 }
 
 async fn serve(
@@ -619,7 +647,16 @@ impl Drop for Socket {
 
 /// Runs until `ready` is dropped, and then finishes what it has begun with. Nothing of a
 /// request is carried out, or kept for later.
-async fn say_starting(listener: &UnixListener, user: u32, mut ready: oneshot::Receiver<()>) {
+async fn say_starting(listener: &UnixListener, user: u32, ready: oneshot::Receiver<()>) {
+    say_unavailable(listener, user, ready, STARTING).await;
+}
+
+async fn say_unavailable(
+    listener: &UnixListener,
+    user: u32,
+    mut ready: oneshot::Receiver<()>,
+    category: &'static str,
+) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
@@ -641,7 +678,7 @@ async fn say_starting(listener: &UnixListener, user: u32, mut ready: oneshot::Re
         match accepted {
             Ok((stream, _)) => {
                 connections.spawn(async move {
-                    answer_starting(stream, user).await;
+                    answer_unavailable(stream, user, category).await;
                     drop(permit);
                 });
             }
@@ -653,14 +690,14 @@ async fn say_starting(listener: &UnixListener, user: u32, mut ready: oneshot::Re
     let _ = timeout(FINISH_LIMIT, finish).await;
 }
 
-async fn answer_starting(mut stream: UnixStream, user: u32) {
+async fn answer_unavailable(mut stream: UnixStream, user: u32, category: &'static str) {
     if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
         return;
     }
     // Read all the same, or the answer could be lost with the connection.
     let _ = timeout(IO_LIMIT, read_request(&mut stream)).await;
     let response = Response {
-        error: Some(STARTING.to_owned()),
+        error: Some(category.to_owned()),
         ..Response::default()
     };
     if let Ok(mut line) = serde_json::to_vec(&response) {

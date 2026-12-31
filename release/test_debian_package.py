@@ -131,6 +131,52 @@ class FileTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(words, said)
 
+    def test_postinst_keeps_lan_off_and_respects_service_policy(self):
+        for previous, enabled, stop_allowed in (("", True, True), ("1", True, True), ("1", False, False)):
+            with self.subTest(previous=previous, enabled=enabled, stop_allowed=stop_allowed), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                state = root / "var/lib/cassist/state"
+                state.mkdir(parents=True)
+                (root / "run/systemd/system").mkdir(parents=True)
+                if previous:
+                    (state.parent / "installed").touch()
+                    (root / "socket-active").touch()
+                programs = {
+                    "setpriv": 'while [ "$1" != sh ]; do shift; done; exec "$@"',
+                    "systemd-tmpfiles": ":",
+                    "systemd-sysusers": ":",
+                    "systemctl": 'if [ "$1" = daemon-reload ]; then exit 0; fi; '
+                                 '[ "$*" = "--quiet is-active cassist-lan.socket" ] && [ -e "$MOCK/socket-active" ]',
+                    "deb-systemd-helper": 'echo "helper $*" >>"$MOCK/actions"; '
+                                          '[ "$1" != --quiet ] || [ "$ENABLED" = yes ]',
+                    "deb-systemd-invoke": 'echo "invoke $*" >>"$MOCK/actions"; '
+                                          'if [ "$*" = "stop cassist-lan.socket" ]; then '
+                                          '[ "$STOP_ALLOWED" = yes ] && rm "$MOCK/socket-active"; fi',
+                }
+                for name, body in programs.items():
+                    program = root / name
+                    program.write_text(f"#!/bin/sh\n{body}\n")
+                    program.chmod(0o755)
+                script = (SOURCE / "postinst").read_text()
+                script = re.sub(r"/(var|run)/", rf"{scratch}/\1/", script)
+                done = subprocess.run(["sh", "-c", script, "postinst", "configure", previous],
+                                      capture_output=True, text=True,
+                                      env={"PATH": f"{scratch}:/usr/bin:/bin", "MOCK": scratch,
+                                           "ENABLED": "yes" if enabled else "no",
+                                           "STOP_ALLOWED": "yes" if stop_allowed else "no"})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout, "")
+                self.assertEqual("still listening" in done.stderr, not stop_allowed)
+                actions = (root / "actions").read_text().splitlines()
+                self.assertEqual(actions, [
+                    "helper --quiet was-enabled cassist.target",
+                    f"helper {'enable' if enabled else 'update-state'} cassist.target",
+                    *(["invoke stop cassist-lan.socket", "invoke try-restart cassist.service"] if previous
+                      else ["invoke start cassist.target"]),
+                ])
+                self.assertEqual((state / "may-make-key").exists(), not previous)
+                self.assertEqual((state / "engine").exists(), not previous)
+
     def test_the_scripts_are_well_formed(self):
         programs = [f"root/{name}" for name in debian_package.PROGRAMS]
         for path in [SOURCE / name for name in (*debian_package.SCRIPTS, *programs)]:
@@ -352,11 +398,13 @@ class FileTests(unittest.TestCase):
         self.assertEqual(may, [f"/var/lib/{service['StateDirectory'][0]}", f"/var/cache/{service['CacheDirectory'][0]}",
                                service["BindPaths"][0], "/tmp", "/var/tmp"])
         self.assertEqual("/" + BUILT["cassist-engine"][0], words[0])
-        state = words[words.index("--state") + 1]
+        self.assertEqual(words[1:], ["player", "serve", "--unconfigured"])
+        self.assertEqual(unit("cassist.target")["Wants"], ["cassist.service"])
+        self.assertNotIn("Wants", service)
         # systemd changes the mode of its StateDirectory at each start, and makes it if it is missing.
         # The engine goes by the mode of its folder, and must not begin anew. So that one lies inside.
         folder = f"/var/lib/{service['StateDirectory'][0]}"
-        self.assertEqual((service["StateDirectory"], state), (["cassist/state"], f"{folder}/engine"))
+        self.assertEqual(service["StateDirectory"], ["cassist/state"])
         self.assertIn("ExecStartPre=/usr/lib/cassist/check-state", self.text("cassist.service"))
         for name in ("postinst", "root/usr/lib/cassist/check-state"):
             self.assertIn(f"\nstate={folder}\n", (SOURCE / name).read_text(), name)

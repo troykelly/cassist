@@ -1,6 +1,6 @@
 [Unit]
 Description=Cassist
-Wants=cassist.service cassist-lan.socket
+Wants=cassist.service
 
 [Install]
 WantedBy=multi-user.target
