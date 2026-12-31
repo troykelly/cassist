@@ -43,6 +43,12 @@ pub(crate) fn take() -> Result<Option<TcpListener>, &'static str> {
     taken
 }
 
+/// Local-only startup has no children. Reject invalid activation rather than
+/// sweeping unrelated descriptors on the error path.
+pub(crate) fn discard() -> Result<(), &'static str> {
+    passed().map(drop)
+}
+
 fn passed() -> Result<Option<TcpListener>, &'static str> {
     let variable = |name| match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
