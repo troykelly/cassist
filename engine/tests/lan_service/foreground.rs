@@ -848,7 +848,21 @@ fn production_supervisor_lifecycle() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the build-free OCI lifecycle runner"]
+fn oci_supervisor_lifecycle() {
+    let executable = std::env::var_os("CASSIST_OCI_TEST_ENGINE").expect("staged engine path");
+    assert!(std::path::Path::new(&executable).is_absolute());
+    exercise_production_supervisor_at(false, &executable);
+}
+
+#[cfg(target_os = "linux")]
 fn exercise_production_supervisor(isolated: bool) {
+    exercise_production_supervisor_at(isolated, env!("CARGO_BIN_EXE_cassist-engine").as_ref());
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_production_supervisor_at(isolated: bool, exe: &std::ffi::OsStr) {
     use nix::{
         sys::signal::{kill, Signal},
         unistd::Pid,
@@ -934,7 +948,9 @@ fn exercise_production_supervisor(isolated: bool) {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
         let mut process = Process(
             spawn_fixture(
-                command()
+                Command::new(exe)
+                    .env_clear()
+                    .stderr(Stdio::piped())
                     .arg("--prepare-activation")
                     .args(args)
                     .stdin(Stdio::null())
@@ -1056,7 +1072,6 @@ try:
 except BaseException:
     os._exit(125)
 "#;
-    let exe = env!("CARGO_BIN_EXE_cassist-engine");
     let image = fs::metadata(exe).unwrap();
     let start = |profile: &std::path::Path, stray: bool| {
         let (mut provider, input) = UnixStream::pair().unwrap();
