@@ -87,6 +87,86 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.apply(play(), check=True)['wouldEnd'], [])
         self.assertEqual(self.ask('state', {}), before)
 
+    def test_input_expect_tracks_rooms_through_a_bus(self):
+        source = 'in-studio'
+        revision = lambda: self.state()['inputs'][source]['revision']
+        bus = self.apply({'kind': 'createBus', 'name': 'Test bus'})['results'][0]['id']
+        before = revision()
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': source, 'to': bus}, expect={source: before}))
+        self.assertEqual(revision(), before)  # An unwired bus adds no room.
+        route = {'kind': 'route', 'from': bus, 'to': 'out-kitchen'}
+        snapshot = self.ask('state', {})
+        self.assertNotIn('code', self.apply(route, expect={source: before}, check=True))
+        self.assertEqual(self.ask('state', {}), snapshot)
+        self.assertNotIn('code', self.apply(route, expect={source: before}))
+        after = revision()
+        self.assertNotEqual(after, before)
+        snapshot = self.ask('state', {})
+        refused = self.apply({'kind': 'createBus', 'name': 'Must not be created'}, expect={source: before})
+        self.assertEqual((refused['code'], refused['id']), ('stale', source))
+        self.assertEqual(refused['current'], {
+            'state': next(one['state'] for one in snapshot['inputs'] if one['id'] == source),
+            'outputs': ['out-kitchen'], 'revision': after,
+        })
+        self.assertEqual(self.ask('state', {}), snapshot)
+
+    def test_input_revision_ignores_next_but_changes_on_pause(self):
+        source = self.apply(play())['results'][0]['id']
+        before = self.state()['inputs'][source]
+        self.assertNotIn('code', self.ask('transport', {'input': source, 'action': 'next'}))
+        after = self.state()['inputs'][source]
+        self.assertNotEqual(after['player']['track']['title'], before['player']['track']['title'])
+        self.assertEqual(after['revision'], before['revision'])
+        self.assertNotIn('code', self.ask('transport', {'input': source, 'action': 'pause'}))
+        paused = self.state()['inputs'][source]
+        self.assertEqual(paused['state'], 'paused')
+        self.assertNotEqual(paused['revision'], after['revision'])
+
+    def test_input_revision_does_not_change_when_next_ends_the_list(self):
+        source = self.apply(play())['results'][0]['id']
+        before = self.state()['inputs'][source]['revision']
+        for _ in range(3):
+            self.assertNotIn('code', self.ask('transport', {'input': source, 'action': 'next'}))
+        ended = self.state()['inputs'][source]
+        self.assertEqual((ended['state'], ended['revision']), ('stopped', before))
+
+    def test_input_revision_counts_deferred_pause_after_next(self):
+        source = self.apply(play())['results'][0]['id']
+        self.assertNotIn('code', self.apply(
+            {'kind': 'setInput', 'input': source, 'whenUnheard': 'continue'},
+            {'kind': 'unroute', 'from': source, 'to': 'out-kitchen'},
+        ))
+        before = self.state()['inputs'][source]
+        self.assertEqual(before['state'], 'playing')
+        self.assertNotIn('code', self.apply(
+            {'kind': 'setInput', 'input': source, 'whenUnheard': 'pause'},
+            {'kind': 'transport', 'input': source, 'action': 'next'},
+        ))
+        after = self.state()['inputs'][source]
+        self.assertEqual((after['state'], after['reason']), ('paused', 'no_output'))
+        self.assertNotEqual(after['revision'], before['revision'])
+
+    def test_input_revision_changes_at_fade_boundaries_not_during_fade(self):
+        self.engine.real_fades = True
+        source, room = 'in-studio', 'out-kitchen'
+        def revision():
+            return self.state()['inputs'][source]['revision']
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': source, 'to': room}))
+        before = revision()
+        self.assertNotIn('code', self.apply({'kind': 'fade', 'from': source, 'to': room, 'gain': -120, 'ms': 2000}))
+        started = revision()
+        self.assertNotEqual(started, before)
+        self.now += 1
+        self.assertEqual(revision(), started)
+        self.assertNotIn('code', self.apply({'kind': 'fade', 'from': source, 'to': room, 'gain': -240, 'ms': 2000}))
+        replaced = revision()
+        self.assertNotEqual(replaced, started)
+        self.now += 3
+        self.assertNotEqual(revision(), replaced)
+        ended = revision()
+        self.engine.pretend(room, available=False)
+        self.assertEqual(revision(), ended)
+
     def test_a_circle_is_refused(self):
         a, b = (one['id'] for one in self.apply({'kind': 'createBus', 'name': 'A'}, {'kind': 'createBus', 'name': 'B'})['results'])
         self.assertEqual(self.apply({'kind': 'route', 'from': a, 'to': b}, {'kind': 'route', 'from': b, 'to': a})['code'], 'loop')
@@ -94,7 +174,7 @@ class Rules(unittest.TestCase):
 
     def test_the_same_request_acts_once(self):
         self.apply(play())
-        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance}
+        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 0}
         self.assertNotIn('repeated', self.ask('transport', body))
         title = self.state()['inputs']['in-1']['player']['track']['title']
         self.assertTrue(self.ask('transport', body)['repeated'])
@@ -107,6 +187,93 @@ class Rules(unittest.TestCase):
         self.assertNotIn('repeated', self.ask('transport', body))
         self.engine.restart()
         self.assertEqual(self.ask('transport', body)['code'], 'outcome_unknown')
+
+    def test_missing_age_does_not_reserve_a_request_or_hide_a_repeat(self):
+        request = {'requestId': 'req-age', 'engineInstance': self.engine.instance}
+        self.assertEqual(self.apply(play(), **request, ask=True)['code'], 'invalid_request')
+        refused = self.apply(play(), **request)
+        self.assertEqual((refused['code'], refused['field']), ('invalid_request', 'ageMs'))
+        self.assertEqual(self.heard('out-kitchen'), [])
+        self.assertEqual(self.apply(play(), **request, ageMs=0)['results'][0]['id'], 'in-1')
+        self.assertTrue(self.apply(play(), **request)['repeated'])
+        stop = {'kind': 'transport', 'input': 'in-1', 'action': 'stop'}
+        answer = self.apply(stop, **{**request, 'requestId': 'req-stop'})
+        self.assertEqual(answer['results'][0]['warning']['code'], 'age_missing')
+        self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
+
+    def test_missing_age_cannot_interrupt_a_falling_fade_or_restore_a_muted_route(self):
+        self.engine.real_fades = True
+        request = {'requestId': 'req-age', 'engineInstance': self.engine.instance}
+        ends = {'from': 'in-studio', 'to': 'out-kitchen'}
+        route = self.apply({'kind': 'route', **ends})['results'][0]['id']
+        self.assertNotIn('code', self.apply({'kind': 'fade', **ends, 'gain': -600, 'ms': 2000}))
+        before = self.ask('state', {})
+        self.assertEqual(self.apply({'kind': 'setRoute', **ends, 'gain': -300}, **request)['code'], 'invalid_request')
+        self.assertEqual(self.apply({'kind': 'fade', **ends, 'mute': True, 'ms': 60000}, **request)['code'], 'invalid_request')
+        self.assertEqual(self.ask('state', {}), before)
+        self.assertNotIn('code', self.apply({'kind': 'setRoute', **ends, 'mute': True}))
+        group = self.apply({'kind': 'createGroup', 'name': 'Down', 'outputs': ['out-kitchen', 'out-living']})['results'][0]['id']
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': ends['from'], 'to': 'out-living'}))
+        before = self.ask('state', {})
+        restore = {'kind': 'setRoutes', 'to': ends['to'], 'from': [ends['from']]}
+        for remove in ({'kind': 'unroute', 'route': route}, {'kind': 'transport', 'output': ends['to'], 'action': 'stop'},
+                       {'kind': 'setGroup', 'group': group, 'take': [ends['to']]},
+                       {'kind': 'setRoutes', 'to': ends['to'], 'from': []}):
+            with self.subTest(remove=remove['kind']):
+                request['requestId'] = 'req-' + remove['kind']
+                self.assertEqual(self.apply(remove, restore, **request)['code'], 'invalid_request')
+                self.assertEqual(self.ask('state', {}), before)
+                self.assertEqual(self.apply(remove, restore, **request, ageMs=12000)['code'], 'not_received')
+                self.assertEqual(self.ask('state', {}), before)
+        quiet = self.apply({'kind': 'setRoute', **ends, 'mute': True}, {'kind': 'unroute', 'route': route},
+                           **{**request, 'requestId': 'req-quiet'})
+        self.assertEqual(quiet['results'][0]['warning']['code'], 'age_missing')
+        self.assertEqual(self.heard(ends['to']), [])
+
+    def test_quiet_batch_stops_a_fading_player_even_without_a_timely_age(self):
+        self.engine.real_fades = True
+        for age in ({}, {'ageMs': 12000}):
+            with self.subTest(age=age):
+                self.apply(play())
+                route = next(iter(self.state()['routes']))
+                self.assertNotIn('code', self.apply({'kind': 'fade', 'route': route, 'mute': True, 'ms': 60000}))
+                self.now += 55
+                answer = self.apply({'kind': 'transport', 'output': 'out-kitchen', 'action': 'stop'},
+                                    {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5},
+                                    requestId=f'stop-{len(age)}', engineInstance=self.engine.instance, **age)
+                self.assertNotIn('code', answer)
+                self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
+
+    def test_a_delayed_batch_cannot_undo_another_clients_mute(self):
+        ends = {'from': 'in-studio', 'to': 'out-kitchen'}
+        route = self.apply({'kind': 'route', **ends})['results'][0]['id']
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': True}, client='other')
+        before = self.ask('state', {})
+        changes = ({'kind': 'unroute', 'route': route}, {'kind': 'setRoutes', 'to': ends['to'], 'from': [ends['from']]})
+        self.assertEqual(self.apply(*changes, **self.old('restore'))['code'], 'newer_command')
+        self.assertEqual(self.ask('state', {}), before)
+
+    def test_refused_and_checked_batches_do_not_move_a_bookmark(self):
+        self.apply(play(source='novel'))
+        self.now += 1
+        self.engine.tick()  # Before the first automatic bookmark at three seconds.
+        before = dict(self.engine.places)
+        stop = {'kind': 'transport', 'input': 'in-1', 'action': 'stop'}
+        self.assertNotIn('code', self.apply(stop, check=True))
+        self.assertEqual(self.engine.places, before)
+        self.assertEqual(self.apply(stop, {'kind': 'transport', 'input': 'in-missing', 'action': 'stop'})['code'], 'not_found')
+        self.assertEqual(self.engine.places, before)
+
+    def test_stale_expect_precedes_batch_errors_and_is_remembered(self):
+        revision = self.state()['outputs']['out-kitchen']['revision']
+        self.apply(play())
+        changes = ({'kind': 'transport', 'input': 'in-missing', 'action': 'stop'},
+                   {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5})
+        request = {'requestId': 'stale-list', 'engineInstance': self.engine.instance, 'expect': {'out-kitchen': revision}}
+        answer = self.apply(*changes, **request)
+        self.assertEqual(answer['code'], 'stale')
+        self.assertEqual(self.apply(*changes, **request, ageMs=1), answer)
+        self.assertEqual(self.apply(play(), **request, ageMs=1)['code'], 'request_id_reused')
 
     def test_the_shared_repeats(self):
         for case in EXAMPLES['repeats']['engine']:
@@ -782,6 +949,11 @@ class Rules(unittest.TestCase):
             self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
             self.assertEqual(self.room('stop', 'out-living')['warning']['code'], warning)
             self.assertEqual(self.heard('out-kitchen'), [] if warning == 'whole_group' else [line])
+            self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
+            body = {'output': 'out-living', 'action': 'stop', 'requestId': warning, 'engineInstance': self.engine.instance}
+            answer = self.ask('transport', body)
+            self.assertEqual(answer['warning']['code'], warning)
+            self.assertEqual(self.ask('transport', body), {**answer, 'repeated': True})
 
     def test_somebody_else_uses_the_speaker(self):
         self.engine.pretend('out-kitchen', other_app=True)
@@ -868,6 +1040,227 @@ class Rules(unittest.TestCase):
         self.apply({'kind': 'setRoute', 'route': id, 'gain': -10})
         self.assertEqual(self.route(id), (-10, False, None))
 
+    def test_only_late_removal_holds_the_outgoing_gain(self):
+        for batch in (False, True):
+            for age, line, gain in ((0, None, 0), (0, ('ws', 4000), 0), (3000, None, 0), (5000, None, -70), (None, None, -70), (12000, None, -70)):
+                with self.subTest(batch=batch, age=age, line=line):
+                    self.setUp()
+                    old = self.fading()
+                    incoming = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 5000})['results'][0]['id']
+                    self.now += 4
+                    changes = [{'kind': 'unroute', 'route': incoming}]
+                    if batch:
+                        changes.append({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5})
+                    body = {'changes': changes, 'requestId': 'remove', 'engineInstance': self.engine.instance}
+                    if age is not None:
+                        body['ageMs'] = age
+                    self.assertNotIn('code', self.ask('apply', body, line=line))
+                    self.assertEqual(self.route(old), (gain, False, None))
+
+    def test_output_expect_only_compares_revision_when_volume_would_rise(self):
+        room = 'out-kitchen'
+        self.ask('output', {'id': room, 'percent': 10})
+        revision = self.state()['outputs'][room]['revision']
+        request = {'id': room, 'from': {room: 10}, 'expect': {room: 'wrong'}}
+        at = self.ask('state', {})['at']
+        answer = self.ask('output', {**request, 'percent': 20})
+        self.assertEqual((answer['code'], answer['id']), ('stale', room))
+        self.assertEqual(self.ask('state', {})['at'], at)
+        self.assertEqual(self.ask('output', {**request, 'percent': 5})['volumes'], {room: 5})
+        self.assertEqual(self.ask('output', {**request, 'from': {room: 5}, 'expect': {room: revision}, 'percent': 20})['volumes'], {room: 20})
+
+    def test_volume_from_rejects_stale_steps_and_rolls_back_the_batch(self):
+        room = 'out-kitchen'
+        self.ask('output', {'id': room, 'percent': 10})
+        request = {'id': room, 'percent': 20, 'expect': {room: self.state()['outputs'][room]['revision']}}
+        answer = self.ask('output', {**request, 'from': {room: 13}})
+        self.assertEqual((answer['code'], answer['id'], answer['current']['volume']), ('stale', room, 10))
+        self.assertEqual(self.ask('output', {**request, 'from': {}})['code'], 'invalid_request')
+        step = {'kind': 'setVolume', 'output': room}
+        rolled_back = self.apply({**step, 'percent': 5}, {**step, 'percent': 20, 'from': {room: 10}}, expect=request['expect'])
+        self.assertEqual((rolled_back['code'], rolled_back['current']['volume']), ('stale', 10))
+        self.assertEqual(self.state()['outputs'][room]['volume'], 10)
+        self.assertEqual(self.ask('output', {**request, 'from': {room: 12}})['volumes'], {room: 20})
+        self.engine.pretend(room, volume=None)
+        unknown = self.apply({**step, 'percent': 5}, {**step, 'percent': 20, 'from': {room: 10}}, expect=request['expect'])
+        self.assertEqual(unknown['code'], 'stale')
+        self.assertNotIn('volume', unknown['current'])
+        self.assertIsNone(self.state()['outputs'][room]['volume'])
+
+    def test_volume_answers_capture_each_step_and_replay_the_original_levels(self):
+        room = 'out-kitchen'
+        step = {'kind': 'setVolume', 'output': room}
+        answers = self.apply({**step, 'percent': 15}, {**step, 'percent': 5})['results']
+        self.assertEqual([one['volumes'] for one in answers], [{room: 15}, {room: 5}])
+        request = {'id': room, 'percent': 20, 'onlyDown': True, **self.old('quiet-step')}
+        answer = self.ask('output', request)
+        self.assertEqual(answer['volumes'], {room: 5})
+        self.ask('output', {'id': room, 'percent': 2}, client='other')
+        self.assertEqual(self.ask('output', request)['volumes'], {room: 5})
+        self.assertEqual(self.state()['outputs'][room]['volume'], 2)
+
+    def test_group_step_checks_the_silent_room_even_when_the_loudest_room_gets_quieter(self):
+        quiet, loud = 'out-kitchen', 'out-garden'
+        group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': [quiet, loud]})['results'][0]['id']
+        self.assertEqual(self.ask('output', {'id': group, 'percent': 0})['volumes'], {quiet: 0, loud: 0})
+        self.assertEqual(self.ask('output', {'id': loud, 'percent': 60})['volumes'], {loud: 60})
+        state = self.state()
+        revisions = {room: state['outputs'][room]['revision'] for room in (quiet, loud)}
+        revisions[group] = state['groups'][group]['revision']
+        request = {'id': group, 'percent': 30, 'from': {quiet: 0, loud: 60}, 'expect': revisions}
+        at = self.ask('state', {})['at']
+        for field, values, code in [('expect', {**revisions, quiet: 'wrong'}, 'stale'),
+                                    ('from', {quiet: 3, loud: 60}, 'stale'), ('from', {loud: 60}, 'invalid_request')]:
+            with self.subTest(field=field, values=values):
+                answer = self.ask('output', {**request, field: values})
+                self.assertEqual((answer['code'], answer['field'], answer['id']), (code, field, quiet))
+                self.assertEqual(self.ask('state', {})['at'], at)
+                self.assertEqual([self.state()['outputs'][room]['volume'] for room in (quiet, loud)], [0, 60])
+        self.assertEqual(self.ask('output', request)['volumes'], {quiet: 20, loud: 30})
+
+    def test_group_volume_replies_omit_unknown_and_unavailable_rooms(self):
+        self.engine.pretend('out-living', available=False)
+        rooms = ['out-kitchen', 'out-living', 'out-studio']
+        group = self.apply({'kind': 'createGroup', 'name': 'Mixed rooms', 'outputs': rooms})['results'][0]['id']
+        step = {'kind': 'setVolume', 'output': group, 'percent': 20}
+        at = self.ask('state', {})['at']
+        self.assertEqual(self.apply(step, check=True)['results'][0]['volumes'], {'out-kitchen': 20})
+        self.assertEqual(self.ask('state', {})['at'], at)
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 40)
+        self.assertEqual(self.ask('output', {'id': group, 'percent': 20})['volumes'], {'out-kitchen': 20})
+
+    def test_only_down_cannot_raise_a_room_or_restore_a_silent_group(self):
+        group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
+        self.ask('output', {'id': 'out-kitchen', 'percent': 5}, client='other')
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 30, 'onlyDown': True, **self.old('lower')}))
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 5)
+        self.ask('output', {'id': group, 'percent': 0})
+        self.assertNotIn('code', self.apply({'kind': 'setVolume', 'output': group, 'percent': 30, 'onlyDown': True}))
+        self.assertEqual([self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-garden')], [0, 0])
+
+    def test_only_down_preserves_group_rounding_and_accepts_late_steps(self):
+        group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
+        for room, percent in [('out-kitchen', 31), ('out-garden', 7)]:
+            self.assertNotIn('code', self.ask('output', {'id': room, 'percent': percent}, client='other'))
+        for age, percent, expected in [({}, 20, [20, 5]), ({'ageMs': 12000}, 10, [10, 2])]:
+            request = {'requestId': f'down-{percent}', 'engineInstance': self.engine.instance, **age}
+            self.assertNotIn('code', self.apply({'kind': 'setVolume', 'output': group, 'percent': percent, 'onlyDown': True}, **request))
+            self.assertEqual([self.state()['outputs'][id]['volume'] for id in ('out-kitchen', 'out-garden')], expected)
+
+    def test_lowering_a_falling_fade_reports_the_new_curve_and_invalidates_expect(self):
+        room = self.fading()
+        bus, line = self.apply({'kind': 'createBus', 'name': 'Mix', 'ref': 'b'},
+                               {'kind': 'route', 'from': 'in-studio', 'to': 'ref:b'})['results']
+        for where, target, route in [('buses', bus['id'], line['id']), ('outputs', 'out-kitchen', room)]:
+            with self.subTest(target=target):
+                self.assertNotIn('code', self.apply({'kind': 'fade', 'route': route, 'gain': -600, 'ms': 4000}))
+                self.now += 1
+                revision = self.state()[where][target]['revision']
+                at = self.ask('state', {})['at']
+                step = {'kind': 'setRoute', 'route': route, 'gain': -200, 'onlyDown': True}
+                self.assertTrue(self.apply(step).get('changed', True))
+                news = self.ask('changes', {'at': at, 'timeoutMs': 0})['changed']
+                update, = news['routes']
+                self.assertEqual((update['id'], update['gain'], update['fade']['leftMs']), (route, -200, 3000))
+                self.assertNotEqual(self.state()[where][target]['revision'], revision)
+                self.assertEqual(self.apply({'kind': 'setRoute', 'route': route, 'gain': 0}, expect={target: revision})['code'], 'stale')
+                self.assertFalse(self.apply(step)['changed'])
+
+    def test_only_down_holds_mute_and_keeps_a_falling_fade_on_time(self):
+        route = self.fading()
+        def lower(gain):
+            self.assertNotIn('code', self.apply({'kind': 'setRoute', 'route': route, 'gain': gain, 'onlyDown': True}))
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': True, 'gain': -50})
+        lower(-10)
+        self.assertEqual(self.route(route), (-50, True, None))
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': False, 'gain': 0})
+        self.apply({'kind': 'fade', 'route': route, 'gain': -600, 'ms': 4000})
+        self.now += 1
+        lower(-200)
+        self.assertEqual(self.route(route), (-200, False, (-600, 3000)))
+        self.now += 3
+        self.assertEqual(self.route(route), (-600, False, None))
+        self.apply({'kind': 'fade', 'route': route, 'gain': 0, 'ms': 4000})
+        self.now += 2
+        gain = self.route(route)[0]
+        lower(0)
+        self.assertEqual(self.route(route), (gain, False, None))
+
+    def test_only_down_on_the_incoming_route_does_not_restore_the_outgoing_one(self):
+        old = self.fading()
+        new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000})['results'][0]['id']
+        self.now += 2
+        self.assertNotIn('code', self.apply({'kind': 'setRoute', 'route': new, 'gain': -90, 'onlyDown': True}, **self.old('down', ageMs=12000)))
+        self.assertEqual(self.route(old), (-30, False, (None, 2000)))
+        self.now += 2
+        self.assertNotIn(old, self.state()['routes'])
+        self.assertEqual(self.route(new), (-90, False, None))
+
+    def test_crossfade_wishes_are_specific_to_the_pair(self):
+        for related in (False, True, 'group', 'route'):
+            self.setUp()
+            old = self.fading()
+            incoming = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 20000})['results'][0]['id']
+            self.now += 15
+            wishes = [{'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-1', 'in-studio']}] if related else [
+                {'kind': 'createInput', 'inputKind': 'player', 'name': 'Third', 'ref': 'p'},
+                {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
+            if related == 'group':
+                group = self.apply({'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden']})['results'][0]['id']
+                wishes[0]['to'] = group
+            elif related == 'route':
+                wishes = [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
+            self.assertNotIn('code', self.apply(*wishes, client='other'))
+            self.now += 1
+            self.assertNotIn('code', self.apply({'kind': 'unroute', 'route': incoming}, **self.old('remove')))
+            self.assertEqual(self.route(old), (-70 if related else 0, False, None))
+
+    def test_waiting_crossfade_to_a_same_batch_group_records_the_wish(self):
+        old = self.fading()
+        self.assertNotIn('code', self.apply({'kind': 'route', 'from': 'in-1', 'to': 'out-garden'}))
+        self.engine.pretend('in-studio', sending=False)
+        self.assertNotIn('code', self.apply(
+            {'kind': 'createGroup', 'name': 'Pair rooms', 'outputs': ['out-kitchen', 'out-garden'], 'ref': 'pair'},
+            {'kind': 'crossfade', 'to': 'ref:pair', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000}))
+        self.assertIsNone(self.route(old)[2])
+        self.now += 1
+        self.engine.pretend('in-studio', sending=True)
+        self.assertEqual(self.route(old)[2], (None, 4000))
+        self.now += 1
+        self.assertNotIn('code', self.apply({'kind': 'unroute', 'from': 'in-studio', 'to': 'out-kitchen'}, **self.old('remove')))
+        self.assertEqual(self.route(old), (-12, False, None))
+
+    def test_unrelated_crossfade_does_not_execute_superseded_play(self):
+        self.fading()
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 20000})
+        self.room('stop', 'out-garden', requestId='stop', engineInstance=self.engine.instance, ageMs=0)
+        self.now += 1
+        radio = {**play('out-garden'), 'source': {'url': 'http://nas:8000/live'}}
+        self.assertEqual(self.apply(radio, client='other', **self.old('late'))['code'], 'newer_command')
+        self.assertEqual(self.ask('addresses', {})['refused'], [])
+
+    def test_late_stop_and_mixed_list_hold_the_outgoing_gain(self):
+        for age in (None, 12000, 8000):
+            with self.subTest(age=age):
+                self.setUp()
+                old = self.fading()
+                created = self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'New', 'ref': 'n', 'temporary': True},
+                                     {'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'ref:n', 'ms': 20000},
+                                     {'kind': 'transport', 'input': 'ref:n', 'action': 'play', 'source': {'id': 'tide'}})['results']
+                request = {'requestId': 'end', 'engineInstance': self.engine.instance}
+                if age is not None:
+                    request['ageMs'] = age
+                if age == 8000:
+                    self.now += 5
+                    answer = self.apply({'kind': 'unroute', 'route': created[1]['id']},
+                                        {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 80}, **request)
+                    self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 80)
+                else:
+                    self.now += 16
+                    answer = self.ask('transport', {'input': created[0]['id'], 'action': 'stop', **request})
+                self.assertNotIn('code', answer)
+                self.assertEqual(self.route(old), (-12 if age == 8000 else -70, False, None))
+
     def test_a_crossfade_takes_its_time(self):
         old = self.fading()
         new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000})['results'][0]['id']
@@ -876,6 +1269,36 @@ class Rules(unittest.TestCase):
         self.now += 2
         self.assertEqual((self.heard('out-kitchen'), self.route(new)), (['in-studio'], (0, False, None)))
         self.assertEqual(self.state()['inputs']['in-1']['reason'], 'no_output')
+
+    def test_only_down_limits_a_separate_fade_while_waiting_for_sound(self):
+        for target in (-600, 60):
+            with self.subTest(target=target):
+                self.setUp()
+                old = self.fading()
+                self.engine.pretend('in-studio', sending=False)
+                new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 1000})['results'][0]['id']
+                self.assertNotIn('code', self.apply({'kind': 'fade', 'route': new, 'gain': target, 'ms': 4000}))
+                self.now += 1
+                self.assertNotIn('code', self.apply({'kind': 'setRoute', 'route': new, 'gain': -300, 'onlyDown': True}))
+                self.assertEqual(self.route(new), (-300, False, (-600, 3000) if target < 0 else None))
+                self.engine.pretend('in-studio', sending=True)
+                self.assertEqual(self.route(new), (-900, False, (-300, 1000)))
+                self.now += 1
+                self.assertNotIn(old, self.state()['routes'])
+                self.assertEqual(self.route(new), (-300, False, None))
+
+    def test_only_down_preserves_a_waiting_crossfade(self):
+        old = self.fading()
+        self.engine.pretend('in-studio', sending=False)
+        new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 1000})['results'][0]['id']
+        step = {'kind': 'setRoute', 'route': new, 'onlyDown': True}
+        self.assertFalse(self.apply({**step, 'gain': 50})['changed'])
+        self.assertNotIn('code', self.apply({**step, 'gain': -90}))
+        self.engine.pretend('in-studio', sending=True)
+        self.assertEqual(self.route(new)[2], (-90, 1000))
+        self.now += 1
+        self.assertNotIn(old, self.state()['routes'])
+        self.assertEqual(self.route(new), (-90, False, None))
 
     def test_a_crossfade_begins_when_the_new_sound_is_there(self):
         self.fading()
@@ -929,9 +1352,11 @@ class Rules(unittest.TestCase):
         self.assertNotEqual(self.ask('state', {})['setupAt'], setup)
         self.assertEqual(self.ask('allow_address', {'host': 'nas', 'port': 8000}), {'changed': False, 'id': id})
         player = self.apply(radio)['results'][0]['id']
+        before = self.state()['inputs'][player]['revision']
         self.assertEqual(self.ask('remove_address', {'id': id, 'check': True}), {'changed': False, 'interrupted': [player]})
         self.ask('remove_address', {'id': id})
         self.assertEqual(self.state()['inputs'][player]['reason'], 'host_not_allowed')
+        self.assertNotEqual(self.state()['inputs'][player]['revision'], before)
         self.engine.right = 'control'
         self.assertEqual(self.ask('addresses', {})['code'], 'forbidden')
 
@@ -1295,6 +1720,16 @@ class Lines(Rules):
             id = self.begins(name=action, settings={'sender': '192.0.2.10' if begins else '192.0.2.11'})
             self.assertEqual(id in self.heard('out-kitchen'), begins, action)
 
+    def test_input_revision_changes_when_line_is_disabled(self):
+        id = self.begins()
+        before = self.state()['inputs'][id]['revision']
+        self.assertNotIn('code', self.ask('change_line', {
+            'id': id, 'revision': self.lines()[id]['revision'], 'enabled': False, 'ifBusy': 'replace',
+        }))
+        after = self.state()['inputs'][id]
+        self.assertEqual(after['reason'], 'switched_off')
+        self.assertNotEqual(after['revision'], before)
+
     def test_switched_off_counts_as_away(self):
         id = self.begins()
         self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
@@ -1370,7 +1805,7 @@ class Lines(Rules):
         self.engine.pretend('out-kitchen', volume=35, volumeUnread=True, exactSync='cannot')
         out = self.state()['outputs']['out-kitchen']
         self.assertEqual((out['volume'], out['volumeUnread'], out['exactSync']), (35, True, 'cannot'))
-        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {})
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {'volumes': {'out-kitchen': 35}})
         self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
         self.engine.pretend('out-kitchen', volumeUnread=True)
         self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})
@@ -2230,7 +2665,7 @@ class Wire(unittest.TestCase):
 
     def test_a_lost_answer_and_a_lost_request(self):
         self.begin_page()
-        wish = {'op': 'router.apply', 'body': {'changes': [play()], 'requestId': 'req-1', 'engineInstance': self.server.engine.instance}}
+        wish = {'op': 'router.apply', 'body': {'changes': [play()], 'requestId': 'req-1', 'engineInstance': self.server.engine.instance, 'ageMs': 0}}
         for what, done in (('request', False), ('answer', True)):
             self.http('POST', '/fake/lose', {'what': what})
             with self.assertRaises((http.client.HTTPException, ConnectionError)):
@@ -2337,9 +2772,9 @@ class Wire(unittest.TestCase):
         self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
         self.assertEqual(len(self.server.streams()), 1)
         engine = {'engineInstance': self.server.engine.instance}
-        for more in ({'requestId': 'r2', **engine, 'ask': True}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
+        for more in ({'requestId': 'r2', **engine, 'ask': True, 'ageMs': 1000}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
             self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', **more}})
-            self.assertEqual(len(self.server.streams()), 0 if 'ageMs' in more else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
+            self.assertEqual(len(self.server.streams()), 0 if more.get('ageMs') == 2000 else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
         self.line(self.stream('a'))
         self.assertTrue(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', 'requestId': 'r2', **engine}})[1]['body']['repeated'])
         self.assertEqual(len(self.server.streams()), 1)  # Nor does a repeated one.
@@ -2514,7 +2949,7 @@ class Wire(unittest.TestCase):
     def test_a_command_that_was_stuck(self):
         self.begin()
         client = self.connect()
-        ids = {'engineInstance': self.server.engine.instance}
+        ids = {'engineInstance': self.server.engine.instance, 'ageMs': 0}
         time.sleep(0.1)
         for number, (percent, sent, code) in enumerate(((5, 60_000, None), (90, 55_000, 'newer_command'), (80, 60_000, None)), 1):
             client.send({'type': 'request', 'id': number, 'op': 'router.output', 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent, 'requestId': f'r{number}', **ids}})
