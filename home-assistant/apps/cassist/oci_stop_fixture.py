@@ -42,7 +42,12 @@ def launch(engine, scratch):
     if os.getpid() != 1:
         raise ValueError("fixture entrypoint is not PID 1")
     scratch.mkdir(mode=0o700)
-    leaf, key, pin = identity()
+    try:
+        leaf, key, pin = identity()
+    except ModuleNotFoundError as error:
+        if error.name != "cryptography":
+            raise
+        sys.exit("cassist-oci: missing cryptography")
     path, profile = scratch / "leaf.der", scratch / "profile.casl"
     path.write_bytes(leaf)
     with socket.socket() as reserve:

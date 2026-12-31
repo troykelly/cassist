@@ -15,7 +15,7 @@ import oci_stop_fixture as fixture
 
 class StopFixture(unittest.TestCase):
     def drive(self, *, probe=b"engine PID 1 ready\n", running=True, exit_code=0,
-              wait=b"0\n", init=False, timeout=False, signal_failure=False, foreign=False):
+              wait=b"0\n", init=False, timeout=False, signal_failure=False, foreign=False, log=None):
         cid = "a" * 64
         image = "sha256:" + "b" * 64
         actions = []
@@ -54,7 +54,16 @@ class StopFixture(unittest.TestCase):
                 item["State"] = {"Running": running}
             elif words[0] == "exec":
                 self.assertEqual(words[5:7], ["probe", f'{item["Name"]}-engine'])
+                if log is not None:
+                    item["State"] = {"Running": False, "Status": "exited", "ExitCode": 1}
+                    raise subprocess.CalledProcessError(128, argv, stderr=b"private diagnostic")
                 response = probe
+            elif words[0] == "logs":
+                self.assertEqual(words, ["logs", "--tail", "1", cid])
+                self.assertEqual(options["timeout"], 2)
+                if isinstance(log, Exception):
+                    raise log
+                return SimpleNamespace(stdout=b"", stderr=log)
             elif words[0] == "kill":
                 self.assertEqual(words, ["kill", "--signal=SIGTERM", cid])
                 if signal_failure:
@@ -122,6 +131,30 @@ class StopFixture(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not PID 1"):
                 fixture.launch("/not-an-engine", Path("/not-scratch"))
         identity.assert_not_called()
+
+    def test_missing_dependency_is_a_fixed_marker_before_preparation(self):
+        with (patch.object(fixture.os, "getpid", return_value=1), tempfile.TemporaryDirectory() as root,
+              patch.object(fixture, "identity", side_effect=ModuleNotFoundError("private", name="cryptography")),
+              patch.object(fixture.socket, "socket") as reserve):
+            with self.assertRaises(SystemExit) as failure:
+                fixture.launch("/synthetic", Path(root) / "state")
+            self.assertEqual(failure.exception.code, "cassist-oci: missing cryptography")
+            reserve.assert_not_called()
+
+    def test_probe_failure_reports_only_exact_dependency_marker(self):
+        marker = b"cassist-oci: missing cryptography\n"
+        for log in (marker, b"private " + marker, subprocess.TimeoutExpired("logs", 2)):
+            with self.subTest(log=log):
+                actions, error = self.drive(log=log)
+                if log == marker:
+                    self.assertIsInstance(error, ValueError)
+                    self.assertIn("requires Python cryptography", str(error))
+                else:
+                    self.assertIsInstance(error, subprocess.CalledProcessError)
+                    self.assertEqual(error.returncode, 128)
+                self.assertNotIn("private", str(error))
+                self.assertNotIn("kill", [a[0] for a in actions])
+                self.assert_cleaned(actions)
 
     def test_probe_refuses_tls_until_engine_is_pid_one(self):
         with (patch.object(fixture.time, "monotonic", side_effect=[0, 1, 9]),

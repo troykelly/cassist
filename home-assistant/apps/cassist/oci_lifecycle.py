@@ -50,7 +50,18 @@ def archive_binaries(archive, files, prefix):
 
 def check_pid1_stop(docker, owned, cid, helper, engine):
     docker("start", cid)
-    probe = docker("exec", cid, PYTHON, "-IB", helper, "probe", engine, timeout=12)
+    try:
+        probe = docker("exec", cid, PYTHON, "-IB", helper, "probe", engine, timeout=12)
+    except subprocess.CalledProcessError:
+        # PID 1 may have exited before exec. Never relay arbitrary image logs.
+        try:
+            if owned(cid)["State"]["Status"] == "exited":
+                logs = docker("logs", "--tail", "1", cid, timeout=2)
+                if b"cassist-oci: missing cryptography\n" in (logs.stdout, logs.stderr):
+                    raise ValueError("PID 1 fixture requires Python cryptography in the pinned image") from None
+        except (OSError, subprocess.SubprocessError):
+            pass  # Log retrieval is optional; preserve the probe failure.
+        raise
     if probe.stdout != b"engine PID 1 ready\n" or not owned(cid)["State"]["Running"]:
         raise ValueError("engine PID 1 did not report readiness")
     # Unlike stop on an already exited container, sending an explicit signal
