@@ -201,6 +201,18 @@ class Rules(unittest.TestCase):
         self.assertEqual(answer['results'][0]['warning']['code'], 'age_missing')
         self.assertEqual(self.state()['inputs']['in-1']['state'], 'stopped')
 
+    def test_muting_does_not_exempt_a_gain_increase_from_the_age_check(self):
+        request = {'requestId': 'req-mute', 'engineInstance': self.engine.instance}
+        ends = {'from': 'in-studio', 'to': 'out-kitchen'}
+        route = self.apply({'kind': 'route', **ends})['results'][0]['id']
+        before = self.ask('state', {})
+        mute = {'kind': 'setRoute', **ends, 'mute': True}
+        refused = self.apply({**mute, 'gain': 10}, **request)
+        self.assertEqual((refused['code'], refused['field']), ('invalid_request', 'ageMs'))
+        self.assertEqual(self.ask('state', {}), before)
+        self.assertEqual(self.apply(mute, **request)['results'][0]['warning']['code'], 'age_missing')
+        self.assertTrue(self.state()['routes'][route]['mute'])
+
     def test_missing_age_cannot_interrupt_a_falling_fade_or_restore_a_muted_route(self):
         self.engine.real_fades = True
         request = {'requestId': 'req-age', 'engineInstance': self.engine.instance}
