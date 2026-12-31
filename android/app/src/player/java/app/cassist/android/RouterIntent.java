@@ -27,12 +27,13 @@ record RouterIntent(Scope scope, boolean silences, Scope makesSound) {
         boolean covers(Scope other) { return players.containsAll(other.players) && rooms.containsAll(other.rooms); }
     }
 
-    RouterIntent {
+    RouterIntent(Scope scope, boolean silences, Scope makesSound) {
         if (scope == null || makesSound == null) throw new IllegalArgumentException("Invalid router intent");
         if (!scope.covers(makesSound)) throw new IllegalArgumentException("Invalid router intent");
-        if (silences) {
-            if (!makesSound.equals(Scope.NONE)) throw new IllegalArgumentException("Invalid router intent");
-        }
+        if (silences && !makesSound.equals(Scope.NONE)) throw new IllegalArgumentException("Invalid router intent");
+        this.scope = scope;
+        this.silences = silences;
+        this.makesSound = makesSound;
     }
 
     boolean overtakenBy(RouterIntent newer) {
