@@ -36,9 +36,13 @@ row's rules and the shared gates that apply to it. A failure blocks Audio MVP.
 
 ## Discovery
 
-**Required, not implemented:** a decoder for mDNS answers of Cast devices exists, used
-only in tests. Nothing announces or finds Cassist ([#375](https://github.com/troykelly/cassist/issues/375)). It proves no stream: the
-gates above stay as they are.
+**Required, not yet qualified** ([#375](https://github.com/troykelly/cassist/issues/375)).
+The Linux local player can opt in to [announcing `_cassist._tcp`](../engine/src/guard/announce.rs)
+with `--announce` for tests on a closed network, on one eligible IPv4 interface.
+This is off by default and not enabled by the installer. The announcement path
+does not establish automatic discovery by the app or Home Assistant, stream
+discovery, or IANA registration. A decoder for mDNS answers of Cast devices
+exists, used only in tests. The gates below and the stream gates above still apply.
 
 | Gate | Proof with an independent program or device |
 | --- | --- |
