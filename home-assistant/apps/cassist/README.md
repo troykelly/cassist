@@ -40,3 +40,21 @@ changes none of those statuses and does not affect the separate integration.
 
 The offline contract tests are `python3 -B -m unittest -v release.test_ha_app`.
 They exercise metadata layout and output safety, not Supervisor behavior.
+
+## Private OCI lifecycle fixture
+
+On native Linux ARM64, the optional fixture uses existing build outputs and a
+trusted local Docker daemon. Both executables must come from the same native
+build of this checkout. Use a pinned, already-local Linux ARM64 image with
+`/usr/bin/python3`, compatible runtime libraries, writable `/tmp` and no volumes.
+
+```sh
+python3 -B home-assistant/apps/cassist/oci_lifecycle.py \
+  --socket /absolute/docker.sock --image "$LOCAL_ARM64_IMAGE_ID" \
+  --test-binary /absolute/lan_service-test --engine /absolute/cassist-engine
+```
+
+The runner copies only the two executables into a stopped container. It builds
+and pulls nothing. The test uses synthetic credentials and isolated loopback.
+It checks engine activation and shutdown inside the container, not HA Supervisor
+behavior, container stop delivery, image distribution or persistent identity.
