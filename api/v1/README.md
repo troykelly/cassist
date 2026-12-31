@@ -1,6 +1,10 @@
 # Local HTTP control contract · v1
 
-This is a contract, not an engine or playground. [OpenAPI](openapi.json) defines the HTTP surface and the out-of-band grant format. [Examples](tests/exchanges.json) contain only synthetic values. The `/v1` protocol major and OpenAPI revision are interface identifiers, not independent product release versions. Ship this contract with the unified release.
+This contract does not run an engine. For the offline playground, run `python3 -B api/v1/playground.py > "$HOME/cassist-playground.html"` from the repository root. Open the generated file locally. It shows fixed v1 examples, not live state. Select a read to see its response. For other methods, confirm to reveal the sample response or cancel to discard the preview. No choice contacts an engine, stores a token or changes another example. Never enter real credentials. This tool does not discover engines or perform pairing.
+
+Open **API reference** below the request for the selected operation's summary and contract version. Expand **Full OpenAPI document (JSON)** for all paths, responses and schemas. The file includes the contract at generation time. Generate it again after a contract change.
+
+[OpenAPI](openapi.json) defines the HTTP surface and the out-of-band grant format. [Examples](tests/exchanges.json) contain only synthetic values. The `/v1` protocol major and OpenAPI revision are interface identifiers, not independent product release versions. Ship this contract with the unified release.
 
 For Cassist apps, [mandatory WSS routing](../../docs/ws-routing.md) governs
 the wire. HTTP examples, including artwork reads and bounded polling, remain
