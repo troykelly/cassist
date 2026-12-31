@@ -54,7 +54,27 @@ python3 -B home-assistant/apps/cassist/oci_lifecycle.py \
   --test-binary /absolute/lan_service-test --engine /absolute/cassist-engine
 ```
 
-The runner copies only the two executables into a stopped container. It builds
+In this mode the runner copies only the two executables into a stopped container. It builds
 and pulls nothing. The test uses synthetic credentials and isolated loopback.
 It checks engine activation and shutdown inside the container, not HA Supervisor
 behavior, container stop delivery, image distribution or persistent identity.
+
+### Engine PID 1 stop fixture
+
+Use `--pid1-stop` in place of `--test-binary …` with the same `--engine`, socket
+and image arguments. This mode additionally needs Python `cryptography` already
+installed in the pinned local image; it installs nothing. The runner stages only
+the engine and the fixture script. It does not use a container init shim, enable
+networking or mount host paths. The fixture creates an ephemeral loopback identity,
+passes the key over an unnamed Unix socket (not a file), and replaces itself with
+the engine's `--supervise` process by `exec`.
+
+The probe checks `/proc/1/exe` and verifies the exact synthetic leaf over loopback
+TLS before the host runner asks the runtime to deliver SIGTERM. Explicit signal
+delivery must succeed against a running container; an exit receipt and inspection
+must both report zero within the bounded stop check. Forced removal is cleanup,
+not evidence. This tests OCI signal delivery, not Docker's `stop` escalation policy,
+Home Assistant Supervisor, persistence, multicast or distribution.
+
+The stop check and its failure paths can be exercised without Docker with
+`python3 -B -m unittest discover -s home-assistant/apps/cassist -p test_oci_lifecycle.py`.
