@@ -102,10 +102,19 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
     let command = args.next().ok_or(USAGE)?;
     let command = command.to_str().ok_or(USAGE)?;
     if command == "serve" {
+        let mut args = args.peekable();
+        if args.next_if_eq(OsStr::new("--unconfigured")).is_some() {
+            if args.next().is_some() {
+                return Err(USAGE.into());
+            }
+            listener::discard()?;
+            server::run(None, Ok(None))?;
+            return Ok(());
+        }
         // Before anything that can start a thread or a child, and always.
         let passed = listener::take();
         let options = serve_options(args)?;
-        server::run(options, passed)?;
+        server::run(Some(options), passed)?;
         return Ok(());
     }
     if command == "capabilities" {

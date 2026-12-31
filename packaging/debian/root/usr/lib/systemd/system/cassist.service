@@ -1,9 +1,6 @@
 [Unit]
 Description=Cassist, the audio router
 PartOf=cassist.target
-# Only wanted: if another program has the port, everything that is set up still plays.
-Wants=cassist-lan.socket
-After=cassist-lan.socket
 StartLimitIntervalSec=0
 
 [Service]
@@ -11,7 +8,7 @@ Type=exec
 User=_cassist
 Group=_cassist
 ExecStartPre=/usr/lib/cassist/check-state
-ExecStart=/usr/lib/cassist/start /usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state/engine --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
+ExecStart=/usr/lib/cassist/start /usr/lib/cassist/cassist-engine player serve --unconfigured
 Restart=always
 RestartSec=1
 RestartSteps=5
