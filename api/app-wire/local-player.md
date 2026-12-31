@@ -522,6 +522,10 @@ This table covers every error name in the player today. **Unknown** in the comma
 column is the outcome. "Never" means that the name belongs to the command-line
 client, the private socket or startup, and must not reach the wire.
 
+With `player serve --unconfigured`, the private socket answers `not_configured`.
+This is a local diagnostics mode, not a busy player. Waiting will not enable
+playback or network control. There is no app command, browse or snapshot here.
+
 | Name | Command | Browse | In a snapshot |
 | --- | --- | --- | --- |
 | `player_busy` | full queue: error `rate_limited`; no answer yet: **unknown** | `unavailable` | never |
@@ -548,6 +552,7 @@ client, the private socket or startup, and must not reach the wire.
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |
 | `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `player_starting`, `not_running`, `wrong_user` | never | never | never |
+| `not_configured` | never | never | never |
 | `already_running`, `library_unavailable`, `source_cache_unavailable`, `source_user_refused`, `source_other_version`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |

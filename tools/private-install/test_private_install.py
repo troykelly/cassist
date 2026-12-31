@@ -90,7 +90,7 @@ lan_listener_unknown lan_port_refused
 announce_card_unknown announce_failed announce_needs_ipv4 announce_needs_lan_address announce_not_on_loopback announce_several_addresses
 lan_player_not_offered
 lan_no_thread pairing_authority_unavailable pairing_right_not_storable
-lan_unavailable library_io library_unavailable malformed_request not_a_regular_file not_active not_found not_running
+lan_unavailable library_io library_unavailable malformed_request not_a_regular_file not_active not_configured not_found not_running
 nothing_playable output_failed output_unavailable path_refused permission_denied player_unavailable request_too_large
 runtime_directory_missing runtime_directory_refused server_io shutdown_incomplete shutting_down socket_refused
 socket_unavailable state_directory_missing state_directory_refused state_option_missing track_changed
@@ -3735,6 +3735,13 @@ print('all as expected')'''
         self.assertIn('its health is unknown', '\n'.join(tool.output))
         busy.write_text('3')
         self.assertTrue(self.installer().status())
+
+    def test_unconfigured_is_not_a_busy_or_healthy_private_player(self):
+        self.install()
+        entry = self.record()['active']
+        tool = self.installer()
+        tool.run = lambda command, timeout: (1, '', 'not_configured\n')
+        self.assertEqual(tool.probe(entry, 1), (False, 'not_configured', {}))
 
     def test_busy_answers_match_the_player(self):
         source = Path(private_install.__file__).parents[2] / 'engine/src'
