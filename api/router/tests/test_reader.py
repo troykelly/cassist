@@ -148,6 +148,30 @@ class Small(unittest.TestCase):
                 then = {'at': client.at, 'safe': client.safe, **{kind: list(known.values()) for kind, known in client.lists.items() if known}}
                 self.assertEqual(then, case['then'])
 
+    def test_output_health_fault_and_recovery_leave_peer_unchanged(self):
+        client = reader.Reader()
+        client.begin({'engineInstance': 'engine-1', 'at': 'a0', 'sequence': 0, 'changed': {'outputs': [
+            {'id': 'out-cast', 'name': 'Synthetic speaker', 'kind': 'cast_device',
+             'revision': 'cast-0', 'whole': True, 'health': {'state': 'ok'}},
+            {'id': 'out-multicast', 'name': 'Synthetic multicast', 'kind': 'aes67',
+             'revision': 'multicast-0', 'whole': True, 'health': {'state': 'unknown'}},
+        ]}})
+        outputs = client.lists['outputs']
+        peer = copy.deepcopy(outputs['out-multicast'])
+        fault = {'state': 'unreachable', 'forMs': 8000, 'message': 'Check the power and network connection.'}
+        for sequence, report, expected in (
+            (1, fault, fault),
+            (2, {'state': 'ok'}, {'state': 'ok', 'forMs': None, 'message': None}),
+        ):
+            with self.subTest(state=report['state']):
+                client.take({'from': f'a{sequence - 1}', 'at': f'a{sequence}', 'sequence': sequence,
+                             'changed': {'outputs': [{'id': 'out-cast', 'revision': f'cast-{sequence}',
+                                                      'health': report}]}})
+                outputs = client.lists['outputs']
+                self.assertEqual(outputs['out-cast']['health'], expected)
+                self.assertEqual(outputs['out-multicast'], peer)
+                self.assertEqual(outputs['out-multicast']['health']['state'], 'unknown')
+
     def test_changes_step_by_step_are_the_whole_state(self):
         """Also with lost messages, a connection that ends between two parts, a message that comes twice or late, and clients that were away."""
         seen = dict.fromkeys(('begun', 'resumed', 'everything', 'torn', 'late', 'middle'), 0)
