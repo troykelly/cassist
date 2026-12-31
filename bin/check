@@ -81,7 +81,8 @@ python3 -B -m unittest discover -s android/watch-tests/engine -p test_fixture_re
 
 # Node treats a file with no registered tests as a passing file-level test.
 # Require a successful per-file test summary with real passes from each suite.
-node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
+node --test-forbid-only - api/v1/tests/playground.test.mjs \
+  cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-index/index.test.mjs \
   cloud/backend/artwork-storage/storage.test.mjs \
   cloud/backend/artwork-composition/composition.test.mjs \
