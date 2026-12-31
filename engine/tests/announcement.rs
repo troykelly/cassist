@@ -99,6 +99,7 @@ fn interruption_drops_all_overlays_but_cannot_affect_a_replacement_session() {
     let mut mixer = Mixer::new(limits(1)).unwrap();
     let live = mixer.begin_live(5).unwrap();
     let clip = mixer.announce(live, 0.0, &[0.125; 8]).unwrap();
+    let overlapping = mixer.announce(live, 0.5, &[0.0625; 8]).unwrap();
     assert_eq!(mixer.begin_live(5), Err(Error::AlreadyLive));
     let mut other = Mixer::new(limits(1)).unwrap();
     let foreign = other.begin_live(5).unwrap();
@@ -106,12 +107,16 @@ fn interruption_drops_all_overlays_but_cannot_affect_a_replacement_session() {
     assert_eq!(mixer.interrupt(foreign), Err(Error::StaleSession));
     let mut out = [0.5; 2];
     mixer.mix(live, 5..7, &mut out).unwrap();
-    assert_eq!(out, [0.375, 0.125]);
+    assert_eq!(out, [0.4375, 0.1875]);
     mixer.interrupt(live).unwrap(); // e.g. device loss; programme may continue
     let mut restored = [0.5; 4];
     mixer.mix(live, 7..11, &mut restored).unwrap();
     assert_eq!(restored, [0.125, 0.25, 0.375, 0.5]);
     assert_eq!(mixer.cancel(live, clip), Err(Error::StaleAnnouncement));
+    assert_eq!(
+        mixer.cancel(live, overlapping),
+        Err(Error::StaleAnnouncement)
+    );
 
     mixer.announce(live, 0.0, &[0.25; 2]).unwrap();
     let mut last = [0.5];
