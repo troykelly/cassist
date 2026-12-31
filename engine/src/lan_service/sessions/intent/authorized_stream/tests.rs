@@ -1192,6 +1192,7 @@ use url_tests::UrlCase;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SeekCase {
     Accept,
+    Backward,
     Stale,
     Revoke,
     ExpireAtApply,
@@ -1380,6 +1381,7 @@ impl<F: Fn(), P: Fn()> worker::Schedule for ObserveSeek<'_, F, P> {
 #[test]
 fn sealed_owner_seek_keeps_rtp_timeline_and_updates_only_current_mapping() {
     composed_service_worker(Composed::Seek(SeekCase::Accept));
+    composed_service_worker(Composed::Seek(SeekCase::Backward));
     composed_service_worker(Composed::Seek(SeekCase::Stale));
 }
 
@@ -1436,7 +1438,11 @@ fn composed_service_worker(case: Composed) {
     #[cfg(not(target_os = "linux"))]
     let seek_attempt = false;
     #[cfg(target_os = "linux")]
-    let seek_accepted = matches!(case, Composed::Seek(SeekCase::Accept));
+    let seek_backward = matches!(case, Composed::Seek(SeekCase::Backward));
+    #[cfg(not(target_os = "linux"))]
+    let seek_backward = false;
+    #[cfg(target_os = "linux")]
+    let seek_accepted = seek_backward || matches!(case, Composed::Seek(SeekCase::Accept));
     #[cfg(not(target_os = "linux"))]
     let seek_accepted = false;
     #[cfg(target_os = "linux")]
@@ -1894,7 +1900,7 @@ fn composed_service_worker(case: Composed) {
                 composition::SeekIntent {
                     expected_revision: if case == SeekCase::Stale { 1 } else { 2 },
                     programme: START + 48,
-                    frame: 97,
+                    frame: if seek_backward { 0 } else { 97 },
                     deadline,
                 },
             );
@@ -1914,7 +1920,10 @@ fn composed_service_worker(case: Composed) {
                 schedule.apply.get(),
                 u32::from(matches!(
                     case,
-                    SeekCase::Accept | SeekCase::ExpireAtApply | SeekCase::LoseClockAtApply
+                    SeekCase::Accept
+                        | SeekCase::Backward
+                        | SeekCase::ExpireAtApply
+                        | SeekCase::LoseClockAtApply
                 )),
                 "{case:?}: {result:?}"
             );
@@ -1960,6 +1969,8 @@ fn composed_service_worker(case: Composed) {
         assert!(matches!(end, worker::End::Finished), "{end:?}, {cost:?}");
         let packets = if url_accepted {
             5
+        } else if seek_backward {
+            6 // One old packet, then five full packets from source frame zero.
         } else if seek_accepted {
             4
         } else if seek_attempt {
@@ -1986,7 +1997,11 @@ fn composed_service_worker(case: Composed) {
                 ..1000 + 2 * source_frame as i16 + 96)
                 .flat_map(|s| s.to_be_bytes())));
         } else {
-            let source_frame = 1 + 48 * (i + usize::from(seek_accepted && i > 0));
+            let source_frame = if seek_backward && i > 0 {
+                48 * (i - 1)
+            } else {
+                1 + 48 * (i + usize::from(seek_accepted && i > 0))
+            };
             assert!(p
                 .payload
                 .iter()
