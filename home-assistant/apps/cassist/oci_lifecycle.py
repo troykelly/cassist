@@ -57,8 +57,8 @@ def check_pid1_stop(docker, owned, cid, helper, engine):
         try:
             if owned(cid)["State"]["Status"] == "exited":
                 logs = docker("logs", "--tail", "1", cid, timeout=2)
-                if b"cassist-oci: missing cryptography\n" in (logs.stdout, logs.stderr):
-                    raise ValueError("PID 1 fixture requires Python cryptography in the pinned image") from None
+                if b"cassist-oci: synthetic identity unavailable\n" in (logs.stdout, logs.stderr):
+                    raise ValueError("PID 1 fixture needs working Python cryptography or /usr/bin/openssl in the pinned image") from None
         except (OSError, subprocess.SubprocessError):
             pass  # Log retrieval is optional; preserve the probe failure.
         raise

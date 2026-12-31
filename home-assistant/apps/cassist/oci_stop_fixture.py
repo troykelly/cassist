@@ -19,7 +19,7 @@ import time
 HOST = "127.0.0.1"
 
 
-def identity():
+def python_identity():
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization as wire
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -35,19 +35,51 @@ def identity():
     spki = key.public_key().public_bytes(wire.Encoding.DER, wire.PublicFormat.SubjectPublicKeyInfo)
     return (cert.public_bytes(wire.Encoding.DER),
             key.private_bytes(wire.Encoding.DER, wire.PrivateFormat.PKCS8, wire.NoEncryption()),
-            base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode("ascii"))
+            spki)
+
+
+def openssl_identity():
+    deadline = time.monotonic() + 3
+
+    def invoke(*args, data=b""):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        # Secrets travel only over anonymous pipes, never argv, logs or files.
+        result = subprocess.run(["/usr/bin/openssl", *args], input=data, env={}, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=remaining, check=True)
+        if not 0 < len(result.stdout) <= 8192:
+            raise ValueError("invalid fixture identity size")
+        return result.stdout
+
+    pem = invoke("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
+    leaf = invoke("req", "-new", "-x509", "-config", "/dev/null", "-key", "/dev/stdin", "-sha256", "-days", "1",
+                  "-subj", "/CN=synthetic OCI loopback", "-addext", f"subjectAltName=IP:{HOST}",
+                  "-addext", "basicConstraints=critical,CA:FALSE", "-outform", "DER", data=pem)
+    key = invoke("pkcs8", "-topk8", "-nocrypt", "-outform", "DER", data=pem)
+    spki = invoke("pkey", "-pubout", "-outform", "DER", data=pem)
+    return leaf, key, spki
+
+
+def identity():
+    try:
+        leaf, key, spki = python_identity()
+    except ModuleNotFoundError as error:
+        if error.name != "cryptography":
+            raise
+        try:
+            leaf, key, spki = openssl_identity()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            sys.exit("cassist-oci: synthetic identity unavailable")
+    pin = base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode("ascii")
+    return leaf, key, pin
 
 
 def launch(engine, scratch):
     if os.getpid() != 1:
         raise ValueError("fixture entrypoint is not PID 1")
     scratch.mkdir(mode=0o700)
-    try:
-        leaf, key, pin = identity()
-    except ModuleNotFoundError as error:
-        if error.name != "cryptography":
-            raise
-        sys.exit("cassist-oci: missing cryptography")
+    leaf, key, pin = identity()
     path, profile = scratch / "leaf.der", scratch / "profile.casl"
     path.write_bytes(leaf)
     with socket.socket() as reserve:

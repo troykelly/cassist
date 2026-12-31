@@ -62,14 +62,18 @@ behavior, container stop delivery, image distribution or persistent identity.
 ### Engine PID 1 stop fixture
 
 Use `--pid1-stop` in place of `--test-binary …` with the same `--engine`, socket
-and image arguments. This mode additionally needs Python `cryptography` already
-installed for `/usr/bin/python3 -IB` in the pinned local image; it installs nothing.
-If the module is absent, the launcher exits before generating a key. On probe
-failure the runner checks the exited container's last log line for that exact
-marker without displaying image logs. Unavailable logs leave the probe error intact.
-The runner stages only
-the engine and the fixture script. It does not use a container init shim, enable
-networking or mount host paths. The fixture creates an ephemeral loopback identity,
+and image arguments. The pinned local image must provide Python `cryptography`
+for `/usr/bin/python3 -IB` or, if that module is absent, `/usr/bin/openssl`.
+Nothing is installed. The fallback uses four commands under one three-second
+deadline to make a fresh P-256 loopback leaf (one-day validity), PKCS#8 key and
+public key for the SHA-256 SPKI pin. Private bytes travel only through memory
+and pipes. On fallback failure the launcher emits a fixed marker. The runner
+checks only the exited container's last log line after a probe failure, without
+displaying image logs. Unavailable logs leave the probe error intact.
+
+The runner stages only the engine and the fixture script. It does not use a
+container init shim, enable networking or mount host paths. The fixture creates
+an ephemeral loopback identity,
 passes the key over an unnamed Unix socket (not a file), and replaces itself with
 the engine's `--supervise` process by `exec`.
 

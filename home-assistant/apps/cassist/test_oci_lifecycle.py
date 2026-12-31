@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -132,23 +134,52 @@ class StopFixture(unittest.TestCase):
                 fixture.launch("/not-an-engine", Path("/not-scratch"))
         identity.assert_not_called()
 
-    def test_missing_dependency_is_a_fixed_marker_before_preparation(self):
+    @unittest.skipUnless(Path("/usr/bin/openssl").is_file(), "needs existing offline OpenSSL")
+    def test_openssl_fallback_makes_a_fresh_loopback_leaf_matching_the_key_and_pin(self):
+        def convert(command, data, *options):
+            return subprocess.run(["/usr/bin/openssl", command, "-inform", "DER", *options],
+                                  input=data, capture_output=True, check=True, timeout=2, env={}).stdout
+
+        with patch.object(fixture, "python_identity", side_effect=ModuleNotFoundError(name="cryptography")):
+            leaf, key, pin = fixture.identity()
+            self.assertNotEqual(leaf, fixture.identity()[0])
+        self.assertTrue(0 < len(key) <= 8192)
+        self.assertIn(b"does match certificate", convert("x509", leaf, "-noout", "-checkip", fixture.HOST))
+        self.assertEqual(convert("x509", leaf, "-noout", "-pubkey"), convert("pkey", key, "-pubout"))
+        spki = convert("pkey", key, "-pubout", "-outform", "DER")
+        self.assertEqual(pin, base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode())
+
+    def test_fallback_failure_is_a_fixed_marker_before_preparation(self):
         with (patch.object(fixture.os, "getpid", return_value=1), tempfile.TemporaryDirectory() as root,
-              patch.object(fixture, "identity", side_effect=ModuleNotFoundError("private", name="cryptography")),
+              patch.object(fixture, "python_identity", side_effect=ModuleNotFoundError("private", name="cryptography")),
+              patch.object(fixture.subprocess, "run", side_effect=subprocess.TimeoutExpired("private", 3)),
               patch.object(fixture.socket, "socket") as reserve):
             with self.assertRaises(SystemExit) as failure:
                 fixture.launch("/synthetic", Path(root) / "state")
-            self.assertEqual(failure.exception.code, "cassist-oci: missing cryptography")
+            self.assertEqual(failure.exception.code, "cassist-oci: synthetic identity unavailable")
             reserve.assert_not_called()
 
+    def test_openssl_commands_share_one_deadline_and_keep_key_off_argv(self):
+        with (patch.object(fixture.time, "monotonic", side_effect=[0, 0, 2, 3]),
+              patch.object(fixture.subprocess, "run", return_value=SimpleNamespace(stdout=b"synthetic-key")) as run):
+            with self.assertRaises(TimeoutError):
+                fixture.openssl_identity()
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [3, 1])
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][0], "/usr/bin/openssl")
+            self.assertNotIn("synthetic-key", " ".join(call.args[0]))
+            self.assertEqual(call.kwargs["env"], {})
+            self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args.kwargs["input"], b"synthetic-key")
+
     def test_probe_failure_reports_only_exact_dependency_marker(self):
-        marker = b"cassist-oci: missing cryptography\n"
+        marker = b"cassist-oci: synthetic identity unavailable\n"
         for log in (marker, b"private " + marker, subprocess.TimeoutExpired("logs", 2)):
             with self.subTest(log=log):
                 actions, error = self.drive(log=log)
                 if log == marker:
                     self.assertIsInstance(error, ValueError)
-                    self.assertIn("requires Python cryptography", str(error))
+                    self.assertIn("cryptography or /usr/bin/openssl", str(error))
                 else:
                     self.assertIsInstance(error, subprocess.CalledProcessError)
                     self.assertEqual(error.returncode, 128)
