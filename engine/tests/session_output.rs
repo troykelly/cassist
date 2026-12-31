@@ -105,6 +105,56 @@ fn exact_timer_prefix_is_shared_and_queue_drain_is_not_presentation() {
 }
 
 #[test]
+fn cancelling_an_active_fade_restores_both_shared_outputs_past_the_deadline() {
+    let mut sink = output(4, &[&[0, 1], &[0, 1]]);
+    let owner = sink.id();
+    let endpoints = [sink.endpoint(0).unwrap(), sink.endpoint(1).unwrap()];
+    let epoch = sink.select(owner, 20).unwrap();
+    let timer = sink.schedule(owner, 14, u(4), None).unwrap();
+    for start in [10, 13] {
+        if start == 13 {
+            sink.cancel_timer(owner, timer).unwrap();
+        }
+        let block = sink
+            .render(
+                owner,
+                start,
+                Some(Input {
+                    epoch,
+                    start_frame: start + 10,
+                    samples: &[0.5; 6],
+                }),
+                [None, None],
+                &mut [0.; 6],
+            )
+            .unwrap();
+        assert_eq!(block.rendered.frames, start..start + 3);
+        assert_eq!(block.published.encodes, 1);
+        assert_eq!(sink.state(), State::Live);
+    }
+    // Leave the first block queued across cancellation. At frame 13 the gain
+    // is 1/4; two recovery frames bring it through 5/8 to unity at frame 15.
+    for endpoint in endpoints {
+        for (start, words) in [
+            (10, [0x4000_u16, 0x3000, 0x2000]),
+            (13, [0x1000, 0x2800, 0x4000]),
+        ] {
+            let Read::Block(block) = sink.next(owner, endpoint).unwrap() else {
+                panic!("missing block at {start}")
+            };
+            assert_eq!(block.frames, start..start + 3);
+            assert_eq!(block.bytes.len(), 12);
+            for (stereo, word) in block.bytes.chunks_exact(4).zip(words) {
+                let [hi, lo] = word.to_be_bytes();
+                assert_eq!(stereo, [hi, lo, hi, lo]);
+            }
+        }
+    }
+    assert_eq!(sink.subscribers(), 2);
+    assert_eq!(sink.state(), State::Live);
+}
+
+#[test]
 fn overrun_fences_roster_until_reset_even_if_fast_sink_consumes() {
     let mut sink = output(1, &[&[0, 1], &[0, 1]]);
     let owner = sink.id();
