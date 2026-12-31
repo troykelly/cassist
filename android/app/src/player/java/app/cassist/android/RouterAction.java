@@ -39,7 +39,7 @@ final class RouterAction {
     /** Bytes of it may have left this phone. */
     private boolean left;
     /** On this connection only the question goes, and whether the engine said that it has the wish. */
-    private boolean asks, arrived;
+    private boolean asks, arrived, overtaken;
     private RouterWire.Refusal refusal;
     private Map<String, Object> answer;
 
@@ -64,6 +64,8 @@ final class RouterAction {
 
     /** A check changes nothing, and nobody can ask about it. */
     boolean canAsk() { return !wish.containsKey("check"); }
+    void overtake() { overtaken = true; }
+    boolean overtakenBeforeSending() { return overtaken && !left; }
     /** It was sent, and no answer came for a while. */
     void silent() { asks = true; }
     /** What was lost with the old connection may be sent again, unless the engine has it. */
@@ -76,7 +78,7 @@ final class RouterAction {
         body.put("engineInstance", instance);
         // The real one, also 1 or 40: rounded, an older wish of this phone could look newer than the next one. A check has none.
         if (!wish.containsKey("check")) body.put("ageMs", TimeUnit.NANOSECONDS.toMillis(nowNanos - tapped));
-        if (asks || nowNanos - tapped >= AGAIN_NANOS) body.put("ask", true);
+        if (overtaken || asks || nowNanos - tapped >= AGAIN_NANOS) body.put("ask", true);
         return body;
     }
 

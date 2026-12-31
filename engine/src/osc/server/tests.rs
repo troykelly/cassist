@@ -345,6 +345,47 @@ fn a_forged_address_makes_no_flood() {
     assert!(remote.next(&teller, begin + next).is_some());
 }
 
+#[test]
+fn a_volume_burst_sends_only_the_last_change_at_the_feedback_deadline() {
+    let house = Arc::new(House {
+        volume: Mutex::new(0.0),
+        told: Mutex::default(),
+        news: watch::channel(0).0,
+    });
+    let teller = Teller::new(Arc::clone(&house) as Arc<dyn Router>);
+    let sender = Sender {
+        address: "127.0.0.1".parse().unwrap(),
+        access: Access::Control,
+        feedback_port: 9_000,
+        with_titles: false,
+    };
+    let begin = Instant::now();
+    let mut remote = Remote::new(&sender, false, begin);
+    let subscribe = message("/cassist/subscribe", vec![]);
+    remote.session.take(&subscribe, 0, &teller);
+    // Drain the initial snapshot before counting changes.
+    assert!(remote.next(&teller, begin).is_some());
+    while remote.next(&teller, begin).is_some() {}
+    assert_eq!(remote.wakes_at(), None);
+
+    let deadline = begin + NEWS_EVERY;
+    for step in 1..=64_u8 {
+        let update = message(VOLUME, vec![Arg::Float(f32::from(step) / 64.0)]);
+        remote.session.take(&update, 0, &teller);
+        remote.session.notice();
+        assert!(remote
+            .next(&teller, begin + NEWS_EVERY / 65 * step.into())
+            .is_none());
+    }
+    assert_eq!(house.told.lock().unwrap().len(), 64);
+    assert_eq!(remote.wakes_at(), Some(deadline));
+    let packet = remote.next(&teller, deadline).unwrap();
+    assert_eq!(&*packet, message(VOLUME, vec![Arg::Float(1.0)]));
+    assert!(remote.next(&teller, deadline).is_none());
+    assert_eq!(remote.wakes_at(), None);
+    assert!(remote.next(&teller, deadline + NEWS_EVERY).is_none());
+}
+
 /// Other systems have only one address of their own.
 #[cfg(target_os = "linux")]
 #[tokio::test]
