@@ -32,6 +32,7 @@ pub(super) enum UrlCase {
     ShortGrant,
     Unreachable,
     Unsealed,
+    NotFound,
     Short,
     Malformed,
     Late,
@@ -84,6 +85,7 @@ fn live_https_wave_switch_rejects_or_retires_at_exact_boundaries() {
         UrlCase::ShortGrant,
         UrlCase::Unreachable,
         UrlCase::Unsealed,
+        UrlCase::NotFound,
         UrlCase::Short,
         UrlCase::Malformed,
         UrlCase::Late,
@@ -225,7 +227,7 @@ impl PausedHttps {
     fn serve(
         self,
         case: UrlCase,
-        head_sent: SyncSender<()>,
+        reply_ready: SyncSender<()>,
         body_release: tokio::sync::oneshot::Receiver<()>,
     ) {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -247,6 +249,15 @@ impl PausedHttps {
                 for absent in ["\r\nauthorization:", "\r\ncookie:", "\r\nrange:"] {
                     assert!(!request.contains(absent));
                 }
+                if case == UrlCase::NotFound {
+                    reply_ready.send(()).unwrap();
+                    body_release.await.unwrap();
+                    tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = tls.shutdown().await;
+                    return;
+                }
                 let mut body = wave(2, &(1000..1482).collect::<Vec<_>>());
                 let declared = body.len();
                 if case == UrlCase::Malformed {
@@ -257,7 +268,7 @@ impl PausedHttps {
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
                 tls.write_all(response.as_bytes()).await.unwrap();
                 tls.flush().await.unwrap();
-                head_sent.send(()).unwrap();
+                reply_ready.send(()).unwrap();
                 if matches!(case, UrlCase::Cancel | UrlCase::Late | UrlCase::Retire) {
                     // No body is ever released. The client must abandon the
                     // transfer before this fixture's independent timeout.
@@ -289,7 +300,7 @@ struct ObserveUrl<'a> {
     gate: &'a SwitchGate,
     rx: &'a UdpSocket,
     raw: &'a [i16],
-    head_sent: &'a Receiver<()>,
+    reply_ready: &'a Receiver<()>,
     release: Cell<Option<tokio::sync::oneshot::Sender<()>>>,
     staged: &'a Receiver<bool>,
     observe_stage: mpsc::Sender<bool>,
@@ -353,10 +364,10 @@ impl ObserveUrl<'_> {
         if self.case.pre_io_denial() {
             return;
         }
-        // The body has not been released despite the actual old RTP datagram.
-        self.head_sent
+        // The reply is still incomplete despite the actual old RTP datagram.
+        self.reply_ready
             .recv_timeout(WAIT)
-            .expect("HTTPS response headers");
+            .expect("HTTPS fixture ready");
         assert!(matches!(
             self.staged.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -381,6 +392,7 @@ impl ObserveUrl<'_> {
         }
         // Only the first of two packets before the boundary has been sent.
         match self.case {
+            UrlCase::NotFound => self.check_mapping(false),
             UrlCase::CancelParked => {
                 assert_eq!(url_wave_slot().available_permits(), 0);
                 assert!(self.gate.cancel());
@@ -563,13 +575,13 @@ pub(super) fn drive(
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     std::thread::scope(|scope| {
-        let (head_tx, head) = mpsc::sync_channel(1);
+        let (ready_tx, ready) = mpsc::sync_channel(1);
         let (release, body_rx) = tokio::sync::oneshot::channel();
         let server = if case.pre_io_denial() {
             None
         } else {
             let fixture = fixture.take().unwrap();
-            Some(scope.spawn(move || fixture.serve(case, head_tx, body_rx)))
+            Some(scope.spawn(move || fixture.serve(case, ready_tx, body_rx)))
         };
         let (observe_stage, staged) = mpsc::channel();
         let (observe_took, owner_took) = mpsc::channel();
@@ -588,7 +600,7 @@ pub(super) fn drive(
             gate: &gate,
             rx,
             raw,
-            head_sent: &head,
+            reply_ready: &ready,
             release: Cell::new(Some(release)),
             staged: &staged,
             observe_stage,
