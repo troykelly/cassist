@@ -552,7 +552,8 @@ public final class RouterSessionTest {
         assertEquals(RouterIntent.Scope.NONE, wrongRevision.makesSound());
 
         var inRange = RouterIntent.direct("output", Map.of("id", "o1", "percent", 45L), ROOM);
-        assertEquals(new RouterIntent.Scope(Set.of(), Set.of("o1")), inRange.makesSound());
+        assertEquals(ROOM, inRange.scope());
+        assertEquals(RouterIntent.Scope.NONE, inRange.makesSound());
 
         for (long overflow : new long[] {4_294_967_341L, -4_294_967_251L}) {
             try {
