@@ -189,8 +189,8 @@ fn partitioning_render_blocks_does_not_change_sample_envelope() {
     fn render(blocks: &[usize]) -> [f32; 10] {
         let mut mixer = Mixer::new(limits(1)).unwrap();
         let live = mixer.begin_live(0).unwrap();
-        mixer.announce(live, 0.3, &[0.25; 3]).unwrap();
-        mixer.announce(live, 0.75, &[0.125; 5]).unwrap();
+        mixer.announce(live, 0.0, &[0.25; 3]).unwrap();
+        mixer.announce(live, 0.5, &[0.125; 5]).unwrap();
         let mut output = [0.5; 10];
         let mut at = 0;
         for size in blocks {
@@ -203,5 +203,11 @@ fn partitioning_render_blocks_does_not_change_sample_envelope() {
         assert_eq!(at, output.len());
         output
     }
-    assert_eq!(render(&[10]), render(&[1, 2, 4, 3]));
+    // Two-frame attack to zero, two frames releasing toward half gain after
+    // the deeper clip ends, then four frames from quarter gain back to unity.
+    let expected = [
+        0.625, 0.375, 0.375, 0.1875, 0.25, 0.21875, 0.3125, 0.40625, 0.5, 0.5,
+    ];
+    assert_eq!(render(&[10]), expected);
+    assert_eq!(render(&[1, 2, 4, 3]), expected);
 }
