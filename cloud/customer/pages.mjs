@@ -73,7 +73,7 @@ function ledger(view,mark,notice) {
 ${count?html`<p>${count>2?'Review each eligible unpaid plan.':count===2?'Review both unpaid plans before ending them.':'Review the unpaid plan eligible to end before ending it.'} Ending ${scope} is immediate and cannot be undone.</p>`:''}
 ${endLink(count,'primary')}`,'Plan overlap');
   }
-  if (twice) return entry('You have two plans',html`<p>Both renew. Stripe shows both prices and dates. Cancel the one that you do not want there. It runs to the end of its paid time and won’t charge again. Nothing is paid back.</p><p>Remote access stays on as long as one plan is paid.</p>${manage(mark,'See both plans in Stripe')}`,'Plan overlap','pending');
+  if (twice) return entry('More than one plan renews',html`<p>Stripe shows the prices and dates. In Stripe, cancel each plan you do not want. A cancelled plan runs to the end of its paid time and won’t charge again. Nothing is paid back.</p><p>Remote access stays on as long as one plan is paid.</p>${manage(mark,'Review plans in Stripe')}`,'Plan overlap','pending');
   if (state==='confirming') return entry('Confirming your plan',html`<p>Stripe is still confirming payment. Please do not pay again. This can take a few minutes, or longer with some banks.</p><p>Remote access stays off until your plan is confirmed.</p>${refresh(mark)}`,'Payment','pending');
   // Never name or price a declined change, or call renewal grace paid time.
   if (state==='unpaid' || (failed && state==='renewing')) {
