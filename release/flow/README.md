@@ -29,7 +29,20 @@ missing.
    adds the record as `release/releases/<version>.json`, unchanged. Its title is
    `Publish Cassist <version>` and its text exactly `pull-request.md`. Publication
    compares both with the record.
-5. **The owner approves it.** An agent merges it with a merge commit.
+5. **The owner approves it.** Before merging, the agent checks the repository's
+   [immutable release setting](https://docs.github.com/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository)
+   with a read-only request:
+
+   ```sh
+   gh api --method GET --include /repos/troykelly/cassist/immutable-releases
+   ```
+
+   GitHub documents HTTP `200` when the setting is enabled and `404` when it is
+   disabled. The agent records the UTC time and HTTP status or error category in
+   the release PR, never credentials or raw headers. **Do not merge** on `404`,
+   denied access or any other unverified result. Only after owner approval and
+   HTTP `200` with `enabled: true` for this repository does the agent merge the PR
+   with a merge commit. The workflow still checks that GitHub locked the public release.
 6. **Publish.** [Publish release](../../.github/workflows/release-publish.yml) starts by
    itself. It checks the approval, signs the files, checks everything again, publishes the
    draft, and then downloads and checks the public files as a user would.
