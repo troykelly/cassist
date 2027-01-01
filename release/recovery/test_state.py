@@ -208,7 +208,8 @@ except Busy:
         self.assertEqual((status.decision, status.exposed), ('restored', ()))
         self.assertIsNone(self.store.current('stable'))
 
-    def test_restart_mid_rollback_reconciles_only_remaining_restore(self):
+    def test_reopen_mid_rollback_reconciles_only_remaining_restore(self):
+        # The store is closed cleanly and opened again in one process. This is no crash or power loss.
         previous = self.candidate()
         candidate = self.candidate(n=2, code=2)
         version = candidate[0].version

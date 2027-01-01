@@ -8,7 +8,8 @@ of these are true:**
   and playback still need a configured engine; the package cannot offer them yet.
 - The engine refuses whoever is not at home. The port is open on all addresses.
 - The music source service has an account of its own.
-- The engine knows every word that the command `cassist` names, also `pair --browser --setup`.
+- The engine knows every word that the command `cassist` passes on to it, also `pair --browser --setup`,
+  which its help does not name while first boot cannot offer it.
 - The trial on a real Debian 13 has passed with the real engine. With a stand-in it shows only units, mounts,
   modes, accounts and removal, not that the engine works with these limits.
 

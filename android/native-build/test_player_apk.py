@@ -23,6 +23,21 @@ MANIFEST = f'''N: android=http://schemas.android.com/apk/res/android (line=2)
 '''
 
 
+def stock(manifest):
+    """As stock aapt2 prints it: the whole namespace, and child elements indented twice."""
+    lines = []
+    for line in manifest.splitlines():
+        text = line.lstrip()
+        indent = len(line) - len(text)
+        if text.startswith('E: '):
+            indent = 2 * indent - 2
+        elif text.startswith('A: '):
+            indent = 2 * indent - 4
+            text = text.replace('A: android:', 'A: http://schemas.android.com/apk/res/android:')
+        lines.append(' ' * indent + text + '\n')
+    return ''.join(lines).replace('(type 0x12)0xffffffff', 'true').replace('(type 0x12)0x0', 'false')
+
+
 class PlayerApkTests(unittest.TestCase):
     def check(self, manifest):
         with TemporaryDirectory() as tmp:
@@ -43,23 +58,38 @@ esac
                                   env={**os.environ, 'CASSIST_AAPT2': str(tool), 'TEST_PLAYER_MANIFEST': manifest})
 
     def test_application_rtl_true_is_accepted(self):
-        for manifest in (MANIFEST, MANIFEST.replace('(type 0x12)0xffffffff', 'true')):
-            checked = self.check(manifest)
-            self.assertEqual((checked.returncode, checked.stderr), (0, ''))
+        self.assertIn('\n      E: application (line=13)\n'
+                      '        A: http://schemas.android.com/apk/res/android:supportsRtl(0x010103af)=true\n'
+                      '          E: activity (line=24)\n', stock(MANIFEST))
+        for manifest in (MANIFEST, MANIFEST.replace('(type 0x12)0xffffffff', 'true'), stock(MANIFEST)):
+            with self.subTest(manifest=manifest):
+                checked = self.check(manifest)
+                self.assertEqual((checked.returncode, checked.stderr), (0, ''))
 
-    def test_missing_false_and_child_only_rtl_are_refused(self):
+    def test_rtl_not_exactly_once_true_on_the_application_is_refused(self):
         missing = MANIFEST.replace(RTL, '')
         for label, manifest in {
             'missing': missing,
             'false': MANIFEST.replace('0xffffffff', '0x0'),
             'child-only': missing + '  ' + RTL,
+            'manifest-only': missing.replace('    E: application', '    A: ' + RTL.strip()[3:] + '\n    E: application'),
+            'twice': MANIFEST.replace(RTL, RTL * 2),
+            'other namespace': MANIFEST.replace('A: android:supportsRtl', 'A: https://example.invalid/android:supportsRtl'),
+            'other attribute': MANIFEST.replace('0x010103af', '0x010103ae'),
+            'nested application': MANIFEST.replace('    E: application (line=13)\n' + RTL,
+                                                   '    E: queries (line=3)\n      E: application (line=13)\n  ' + RTL),
+            'second application': MANIFEST + '    E: application (line=50)\n',
         }.items():
-            with self.subTest(label=label):
-                checked = self.check(manifest)
-                self.assertEqual(checked.returncode, 1)
-                self.assertIn('application must declare android:supportsRtl=true', checked.stderr)
+            for form, dump in {'short': manifest, 'stock': stock(manifest)}.items():
+                with self.subTest(label=label, form=form):
+                    checked = self.check(dump)
+                    self.assertEqual(checked.returncode, 1)
+                    self.assertIn('application must declare android:supportsRtl=true', checked.stderr)
 
     def test_rtl_does_not_bypass_component_export_checks(self):
-        checked = self.check(MANIFEST.replace('exported(0x01010010)=false', 'exported(0x01010010)=true'))
-        self.assertEqual(checked.returncode, 1)
-        self.assertIn('Unexpected components', checked.stderr)
+        exposed = MANIFEST.replace('exported(0x01010010)=false', 'exported(0x01010010)=true')
+        for manifest in (exposed, stock(exposed)):
+            with self.subTest(manifest=manifest):
+                checked = self.check(manifest)
+                self.assertEqual(checked.returncode, 1)
+                self.assertIn('Unexpected components', checked.stderr)
