@@ -338,7 +338,7 @@ mod tests {
         }
         assert_eq!((look(&mut later), look(&mut shared)), (None, None));
         assert_eq!(run(&handover), [1, 0]);
-        let done = Some(Some(Ok(())));
+        let done = Some(Some(Ok(None)));
         assert_eq!((look(&mut later), look(&mut shared)), (done, done));
 
         // A running stop is not shared.

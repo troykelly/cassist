@@ -204,11 +204,6 @@ has ended gets `not_active`, whatever instance it names.
 | Base `error` | The command never reached the player. Only a [`stop`](#stop) can still have dropped a waiting `play` |
 
 
-`not_playing`, `sleep_refused` and `sleep_stale` are names of the private
-`player sleep` and `player cancelsleep` commands. They are not commands on this
-socket. A controller that receives one treats it as an unknown rejection and
-does not retry it as a seek.
-
 The fixed reasons are:
 
 | Reason | Meaning |
@@ -216,9 +211,6 @@ The fixed reasons are:
 | `not_active` | Nothing is playing or paused |
 | `stale_track` | The seek names another track instance |
 | `invalid_position` | The player refused the position |
-| `not_playing` | Sleep was asked while nothing is playing |
-| `sleep_refused` | The delay is under the 20 ms fade, or does not fit in programme frames |
-| `sleep_stale` | The generation is not the timer on that playback |
 | `not_found` | The identifier is unknown or expired, or its file or folder is gone |
 | `permission_denied` | The engine's own user may not read it |
 | `not_a_regular_file`, `unsupported_type` | It is no longer something the player plays |
@@ -545,9 +537,7 @@ playback or network control. There is no app command, browse or snapshot here.
 | `not_active` | rejected `not_active` | never | never |
 | `invalid_position` | rejected `invalid_position` | never | never |
 | `track_changed` | rejected `stale_track` | never | never |
-| `not_playing` | rejected `not_playing` | never | never |
-| `sleep_refused` | rejected `sleep_refused` | never | never |
-| `sleep_stale` | rejected `sleep_stale` | never | never |
+| `not_playing`, `sleep_refused`, `sleep_stale` | never | never | never |
 | `nothing_playable` | rejected `nothing_playable` | never | never |
 | `library_busy` | rejected `library_busy` | `rate_limited` | never |
 | `library_io` | rejected `library_io` | `unavailable` | same name |
