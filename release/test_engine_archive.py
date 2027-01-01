@@ -27,7 +27,8 @@ FOLDER = "cassist-engine-2026.01.09.2-preview.10-linux-arm64"
 def inputs(target=ARM):
     return {"cassist-engine": b"\x7fELF\x02\x01\x01" + bytes(11) + bytes([PLATFORMS[target][1], 0]) + b"synthetic",
             "install": b"#!/usr/bin/env python3\n", "LICENSE": b"licence\n", "THIRD-PARTY-NOTICES.txt": b"n" * 512,
-            "rust-sbom.json": json.dumps({"commit": COMMIT, "target": target}).encode()}
+            "rust-sbom.json": json.dumps({"commit": COMMIT, "target": target}).encode(),
+            engine_archive.PLAYGROUND: b"test-only playground bytes"}
 
 
 class ArchiveTests(unittest.TestCase):
@@ -49,7 +50,8 @@ class ArchiveTests(unittest.TestCase):
                           (f"{FOLDER}/release.json", 0o644, False, True),
                           (f"{FOLDER}/LICENSE", 0o644, False, True),
                           (f"{FOLDER}/THIRD-PARTY-NOTICES.txt", 0o644, False, True),
-                          (f"{FOLDER}/rust-sbom.json", 0o644, False, True)])
+                          (f"{FOLDER}/rust-sbom.json", 0o644, False, True),
+                          (f"{FOLDER}/{engine_archive.PLAYGROUND}", 0o644, False, True)])
         self.assertEqual(folder_name(VERSION, "x86_64-unknown-linux-gnu"), FOLDER.replace("arm64", "amd64"))
         self.assertEqual({(m.uid, m.gid, m.mtime, m.uname, m.gname, m.linkname) for m in members}, {(0, 0, 0, "", "", "")})
         self.assertEqual(shipped, {
@@ -62,6 +64,14 @@ class ArchiveTests(unittest.TestCase):
             data = pack(inputs(), VERSION, COMMIT, ARM, control)
             with self.subTest(control=control):
                 self.assertEqual(len(engine_blockers(f"{FOLDER}.tar", data, VERSION, COMMIT, ARM)), blockers)
+
+    def test_historical_record_can_still_read_an_archive_without_the_page(self):
+        data = pack(inputs(), VERSION, COMMIT, ARM, True)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            offset = archive.getmember(f"{FOLDER}/{engine_archive.PLAYGROUND}").offset
+        old = data[:offset] + bytes(1024)
+        self.assertEqual(engine_blockers(f"{FOLDER}.tar", old, VERSION, COMMIT, ARM), [])
+        self.refused(old)  # A fresh build must include the page.
 
     def test_network_control_is_only_what_the_engine_says(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -105,8 +115,10 @@ class ArchiveTests(unittest.TestCase):
 
     def test_any_changed_byte_is_refused(self):
         data = pack(inputs(), VERSION, COMMIT, ARM, True)
-        # The contents of notices and licence have no second record inside the archive.
-        free = [range(at, at + len(text)) for text in (b"licence\n", b"n" * 512) for at in [data.index(text)]]
+        # Structural unpack has no reference copy for these payloads. The CLI
+        # separately checks the playground against the checkout.
+        free = [range(at, at + len(text)) for text in (b"licence\n", b"n" * 512, inputs()[engine_archive.PLAYGROUND])
+                for at in [data.index(text)]]
         for position in range(len(data)):
             if not any(position in part for part in free):
                 changed = bytearray(data)
@@ -129,8 +141,9 @@ class ArchiveTests(unittest.TestCase):
                        {"cassist-engine": inputs(INTEL)["cassist-engine"]}, {"rust-sbom.json": b"{}"}):
             with self.subTest(change=change), self.assertRaises(Refused):
                 pack({**good, **change}, VERSION, COMMIT, ARM, True)
-        with self.assertRaises(Refused):
-            pack({name: data for name, data in good.items() if name != "LICENSE"}, VERSION, COMMIT, ARM, True)
+        for missing in ("LICENSE", engine_archive.PLAYGROUND):
+            with self.subTest(missing=missing), self.assertRaises(Refused):
+                pack({name: data for name, data in good.items() if name != missing}, VERSION, COMMIT, ARM, True)
         with patch.object(engine_archive, "MAX_FILE", 511), self.assertRaisesRegex(Refused, "too large"):
             pack(good, VERSION, COMMIT, ARM, True)
         for commit in (COMMIT[:40], COMMIT.upper(), COMMIT + "\n"):
@@ -143,11 +156,11 @@ class ArchiveTests(unittest.TestCase):
             source, output = Path(scratch, "in"), Path(scratch, "out")
             source.mkdir()
             output.mkdir()
-            for name, data in inputs().items():
-                (source / name).write_bytes(data)
+            for name in engine_archive.BUILD_INPUTS:
+                (source / name).write_bytes(inputs()[name])
 
             def run(action="pack"):
-                return subprocess.run([sys.executable, "-B", "-m", "release.engine_archive", action, "--version",
+                return subprocess.run([sys.executable, "-I", "-S", "-B", ROOT / "release/engine_archive.py", action, "--version",
                                        str(VERSION), "--commit", COMMIT, "--target", ARM, "--input", source,
                                        "--output", output], cwd=ROOT, capture_output=True, text=True)
 
@@ -156,7 +169,19 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("exists already", again.stderr)
             self.assertEqual(first.stdout, check.stdout)
             path = output / f"{FOLDER}.tar"
-            self.assertEqual(json.loads(first.stdout)["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            data = path.read_bytes()
+            self.assertEqual(json.loads(first.stdout)["sha256"], hashlib.sha256(data).hexdigest())
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+                page = archive.extractfile(f"{FOLDER}/{engine_archive.PLAYGROUND}").read()
+            self.assertIn(b"connect-src 'none'", page)
+            self.assertIn(b"discover capabilities", page)
+            path.write_bytes(data.replace(b"Offline playground", b"Changed playground", 1))
+            changed = run("check")
+            self.assertEqual(changed.returncode, 1)
+            self.assertIn("playground does not match the checkout", changed.stderr)
+            path.unlink()
+            self.assertEqual(run().returncode, 0)
+            self.assertEqual(path.read_bytes(), data)
             path.unlink()
             (source / "extra").write_bytes(b"x")
             self.assertEqual(run().returncode, 1)
