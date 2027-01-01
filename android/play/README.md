@@ -15,6 +15,9 @@ commit, version, SDK levels, and the SHA-256 of the certificate.
 - **Package name:** private. It comes on standard input. The script does not print it. The new folder holds it: in the
   bundle, the APK and `private.log`. It must be outside of every Git checkout. Never publish it, and never let a public CI job build the real app.
 - **Version:** `versionName` is the CalVer of the release. `versionCode` comes from the release, and is never made up here.
+- **SDK levels:** Before signing, the APK must match the app's `minSdk` and `targetSdk` and have no maximum SDK.
+  Keep each setting on its own line in `app/build.gradle.kts`, as a single literal assignment such as `minSdk = 31`.
+  The check reads those lines, not arbitrary Kotlin expressions.
 - **Used codes:** Google Play never takes a `versionCode` twice, also not after an internal test. So
   every upload is written into [`uploads.json`](uploads.json): `versionCode`, `versionName`, `commit`, `sha256`, `track`.
 - **Upload key:** an RSA key of 4096 bits, made by automation and kept in the vault of the project. `CASSIST_UPLOAD_KEYSTORE` names a

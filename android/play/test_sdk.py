@@ -28,6 +28,11 @@ class ReleaseSdk(unittest.TestCase):
         for key in ('sdkVersion', 'minSdkVersion'):
             self.check_rows([f"{key}:'31'", "application-label:'Synthetic'", TARGET], '31 36\n')
 
+    def test_no_maximum_sdk_even_if_the_row_is_malformed(self):
+        for row in ("maxSdkVersion:'36'", 'maxSdkVersion:', '  maxSdkVersion malformed'):
+            with self.subTest(row=row):
+                self.check_rows([MIN, TARGET, row])
+
     def test_changed_config_must_match_and_be_unambiguous(self):
         config = 'minSdk = 32\ntargetSdk = 37'
         rows = "sdkVersion:'32'\ntargetSdkVersion:'37'"

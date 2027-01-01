@@ -16,6 +16,8 @@ def levels(config, badging):
 
     seen = set()
     for line in badging.splitlines():
+        if line.lstrip().startswith('maxSdkVersion'):
+            raise ValueError  # This app has no upper SDK limit.
         if not (field := re.match(r'\s*(sdkVersion|minSdkVersion|targetSdkVersion)\b', line)):
             continue
         key = 'targetSdk' if field[1] == 'targetSdkVersion' else 'minSdk'
