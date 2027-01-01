@@ -711,14 +711,14 @@ fn terminal_render_drains_only_its_published_prefix_then_can_play_again() {
     rig.assert_no_children();
 }
 
-/// One real write accepts fewer than `PIPE_BUF` bytes of a 1024-frame block.
-/// The rest of that block is written afterwards; nothing after the published
-/// prefix is, and the folder does not open its next file.
+/// One real write accepts fewer than `PIPE_BUF` bytes of a 1024-frame block,
+/// and splits a frame. The rest of that block is written afterwards. The next
+/// decoder does not start.
 #[test]
 fn a_short_nonblocking_write_still_drains_only_the_published_prefix() {
     const PREFIX: u64 = 1024;
     const FRAMES: u64 = 4_096;
-    const SHORT: usize = 1000;
+    const SHORT: usize = 1001;
     let rig = Rig::new();
     let player = rig.player(Timing {
         terminal_prefix: Some(PREFIX),
