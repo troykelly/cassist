@@ -642,6 +642,9 @@ pub(super) struct Output {
     /// `None` once the last frame was written and the reader is draining.
     stdin: Option<File>,
     writable_wanted: bool,
+    /// The next write offers at most this many bytes, then the limit is gone.
+    #[cfg(test)]
+    restrict_once: Option<usize>,
 }
 
 impl Output {
@@ -678,7 +681,16 @@ impl Output {
             reader,
             stdin: Some(stdin),
             writable_wanted: false,
+            #[cfg(test)]
+            restrict_once: None,
         })
+    }
+
+    /// Makes one later write offer fewer bytes than it has. Production writes
+    /// are unchanged: the kernel still decides how many of those it accepts.
+    #[cfg(test)]
+    pub(super) fn restrict_next_write(&mut self, bytes: usize) {
+        self.restrict_once = Some(bytes);
     }
 
     /// Loss of the reader is always reported, whatever is wanted here.
@@ -701,10 +713,17 @@ impl Output {
     }
 
     pub(super) fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut accepted = bytes.len();
+        #[cfg(test)]
+        if let Some(limit) = self.restrict_once.take() {
+            // One real nonblocking write, not a pretended short count. At
+            // PIPE_BUF the kernel otherwise accepts the whole block.
+            accepted = accepted.min(limit);
+        }
         self.stdin
             .as_mut()
             .ok_or(io::ErrorKind::BrokenPipe)?
-            .write(bytes)
+            .write(&bytes[..accepted])
     }
 
     pub(super) fn finish_input(&mut self) {

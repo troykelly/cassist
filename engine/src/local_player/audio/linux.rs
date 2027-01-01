@@ -112,6 +112,9 @@ pub(super) struct Timing {
     /// Publish only this many frames of the first decoded block in a test.
     #[cfg(test)]
     pub(super) terminal_prefix: Option<u64>,
+    /// The first nonblocking output write offers only this many bytes.
+    #[cfg(test)]
+    pub(super) short_write: Option<usize>,
 }
 
 impl Timing {
@@ -131,6 +134,8 @@ impl Timing {
         clock_ahead: None,
         #[cfg(test)]
         terminal_prefix: None,
+        #[cfg(test)]
+        short_write: None,
     };
 
     #[cfg(test)]
@@ -1478,6 +1483,10 @@ impl Owner {
             let Some(active) = self.active.as_mut() else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            if let Some(bytes) = self.timing.short_write.take() {
+                active.output.restrict_next_write(bytes);
+            }
             match active.output.write(self.block.pending()) {
                 Ok(count) => {
                     self.block.written += count;
