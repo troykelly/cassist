@@ -109,7 +109,7 @@ export function endPage(names,mark) {
   const action=list.length>2?`End these ${list.length} plans`:many?'End these plans':'End this plan';
   return page({section:'Billing / Review',tone:'review',title:`${action}?`,body:html`<p class="flag danger">Unpaid · ends immediately</p>
 ${list.map(name=>html`<p><b>${plans[name].name}, ${plans[name].price} ${plans[name].per}</b></p>`)}
-<p>The open bill for ${many?'each named plan':'this plan'} is cancelled before ${many?'the plans end':'the plan ends'}. A new card will not be charged for ${many?'the ended plans':'the ended plan'}.</p>
+<p>${many?'If any named plan has an open bill, we check it and void it before the plan can end.':'If this plan has an open bill, we check and void that bill before the plan can end.'} A new card will not be charged for ${many?'the ended plans':'the ended plan'}.</p>
 <p class="danger"><b>This cannot be undone.</b></p>${link('/billing','Go back')}
 <form method="post" action="/billing/end">${field(mark)}<input type="hidden" name="plans" value="${names}">${submit(action,'outline')}</form>`});
 }
