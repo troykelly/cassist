@@ -437,6 +437,89 @@ struct ItemWire<T> {
     user_media_progress: ProgressField,
 }
 
+#[cfg(test)]
+mod expanded_episode_tests {
+    use super::*;
+
+    fn podcast(rows: &str) -> String {
+        format!(
+            r#"{{"id":"show","libraryId":"root","mediaType":"podcast","isMissing":false,"isInvalid":false,
+            "media":{{"episodes":[{rows}]}},"userMediaProgress":{{"libraryItemId":"show","episodeId":"chosen",
+            "currentTime":3.5,"progress":0.35,"duration":10,"lastUpdate":1,"isFinished":false}}}}"#
+        )
+    }
+
+    const CHOSEN: &str = r#"{"id":"chosen","title":"Sample","audioTrack":{"ino":"file-1","startOffset":0,"duration":10}}"#;
+
+    #[test]
+    fn expanded_lists_bound_the_input_before_selecting_a_single_file() {
+        let target = Target::episode(Id::new("show").unwrap(), Id::new("chosen").unwrap());
+        let mut rows = String::from(CHOSEN);
+        for n in 1..MAX_ENTRIES {
+            rows.push_str(&format!(r#",{{"id":"episode-{n}"}}"#));
+        }
+        let full = podcast(&rows);
+        let listed = episodes(full.as_bytes(), &target.item).unwrap();
+        assert_eq!(listed.len(), MAX_ENTRIES);
+        assert_eq!(listed[0].id.as_str(), "chosen");
+        let files = originals(full.as_bytes(), &target).unwrap();
+        assert_eq!(files.tracks.len(), 1);
+        assert_eq!(files.tracks[0].id.as_str(), "file-1");
+        assert_eq!(
+            files.start,
+            Some(Start {
+                file: 0,
+                milliseconds: 3500
+            })
+        );
+
+        for extra in [r#"{"id":"extra"}"#, r#"{"id":false}"#] {
+            let oversized = podcast(&format!("{rows},{extra}"));
+            let body = oversized.as_bytes();
+            assert!(matches!(
+                episodes(body, &target.item),
+                Err(Error::Malformed)
+            ));
+            assert!(matches!(originals(body, &target), Err(Error::Malformed)));
+            // The bad ID must not be reached: distinguish the limit from a row parse error.
+            let error = serde_json::from_slice::<ItemWire<Episodes>>(body)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("expanded episode row limit"));
+        }
+    }
+
+    #[test]
+    fn duplicate_targets_and_the_smaller_scoped_browse_limit_still_apply() {
+        let target = Target::episode(Id::new("show").unwrap(), Id::new("chosen").unwrap());
+        let duplicate = podcast(&format!("{CHOSEN},{CHOSEN}"));
+        assert!(matches!(
+            episodes(duplicate.as_bytes(), &target.item),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(
+            originals(duplicate.as_bytes(), &target),
+            Err(Error::Malformed)
+        ));
+        let root = Id::new("root").unwrap();
+        let rows = (0..MAX_PAGE_SIZE)
+            .map(|i| format!(r#"{{"id":"episode-{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            scoped_episodes(podcast(&rows).as_bytes(), &root, &target.item)
+                .unwrap()
+                .len(),
+            100
+        );
+        let over = podcast(&format!("{rows},{CHOSEN}"));
+        assert!(matches!(
+            scoped_episodes(over.as_bytes(), &root, &target.item),
+            Err(Error::Malformed)
+        ));
+    }
+}
+
 #[derive(Deserialize)]
 struct Summary {
     metadata: Title,
@@ -449,7 +532,16 @@ struct Title {
 
 #[derive(Deserialize)]
 struct Episodes {
+    #[serde(deserialize_with = "expanded_episode_rows")]
     episodes: Vec<EpisodeWire>,
+}
+
+// Both the full selection and the lighter copy model must bound the provider's
+// list before looking for a single target. Scoped browsing has its own smaller cap.
+fn expanded_episode_rows<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Vec<T>, D::Error> {
+    BoundedRows::new(MAX_ENTRIES, "expanded episode row limit").deserialize(decoder)
 }
 
 #[derive(Deserialize)]
@@ -559,9 +651,6 @@ fn browse_episode_rows<'de, D: de::Deserializer<'de>>(
 }
 
 fn validate_episodes(episodes: &[EpisodeWire]) -> Result<(), Error> {
-    if episodes.len() > MAX_ENTRIES {
-        return Err(Error::Malformed);
-    }
     let mut ids = HashSet::with_capacity(episodes.len());
     for episode in episodes {
         label(episode.title.as_deref())?;
@@ -696,7 +785,7 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
     }
     #[derive(Deserialize)]
     struct Podcast {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "expanded_episode_rows")]
         episodes: Vec<Row>,
     }
     #[derive(Deserialize)]
