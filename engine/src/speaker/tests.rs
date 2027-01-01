@@ -580,6 +580,64 @@ fn packet_at(index: u64) -> Vec<u8> {
     packet
 }
 
+/// The second packet of a stream cannot wear the first packet's timestamp.
+/// Its sequence would land in the first slot and replace the good frame.
+#[test]
+fn an_inconsistent_timestamp_does_not_replace_the_frame() {
+    let mut buffer = Buffer::new();
+    let first = Packet::parse(&packet_at(0)).unwrap();
+    let second = Packet::parse(&packet_at(1)).unwrap();
+    assert!(buffer.insert(&first));
+    assert!(buffer.insert(&second));
+    let mut forged = packet_at(0);
+    // Sequence of packet 1, timestamp of packet 0, and a payload neither owns.
+    forged[2..4].copy_from_slice(&second.sequence.to_be_bytes());
+    forged[12] = 0xff;
+    let bad = Packet::parse(&forged).unwrap();
+    assert_eq!(bad.sequence, second.sequence);
+    assert_eq!(bad.timestamp, first.timestamp);
+    let kept = buffer.frame(first.timestamp);
+    let later = buffer.frame(second.timestamp);
+    assert!(!buffer.insert(&bad));
+    assert_eq!(buffer.frame(first.timestamp), kept);
+    assert_eq!(buffer.frame(second.timestamp), later);
+    assert!(kept.is_some());
+    assert_eq!(buffer.latest(first.ssrc), Some(second.timestamp));
+}
+
+#[test]
+fn a_timestamp_off_the_packet_grid_is_refused() {
+    let mut buffer = Buffer::new();
+    let first = Packet::parse(&packet_at(0)).unwrap();
+    assert!(buffer.insert(&first));
+    let mut forged = packet_at(1);
+    let timestamp = first.timestamp.wrapping_add(1);
+    forged[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    assert!(!buffer.insert(&Packet::parse(&forged).unwrap()));
+    assert_eq!(buffer.latest(first.ssrc), Some(first.timestamp));
+    assert!(buffer.frame(first.timestamp).is_some());
+}
+
+#[test]
+fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
+    let mut buffer = Buffer::new();
+    let late = Packet::parse(&packet_at(0)).unwrap();
+    let next = Packet::parse(&packet_at(1)).unwrap();
+    assert!(buffer.insert(&next));
+    assert!(buffer.insert(&late));
+    assert_eq!(buffer.latest(next.ssrc), Some(next.timestamp));
+    assert!(buffer.frame(late.timestamp).is_some());
+    assert!(buffer.frame(next.timestamp).is_some());
+    // One whole round of the sequence, still one packet of timestamp behind.
+    let around = u16::MAX as u64 + 1;
+    let wrapped = Packet::parse(&packet_at(around)).unwrap();
+    let after = Packet::parse(&packet_at(around + 1)).unwrap();
+    assert!(buffer.insert(&after));
+    assert!(buffer.insert(&wrapped));
+    assert_eq!(buffer.latest(after.ssrc), Some(after.timestamp));
+    assert!(buffer.frame(wrapped.timestamp).is_some());
+}
+
 #[test]
 fn music_returns_after_a_pause_of_any_length() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
