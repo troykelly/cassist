@@ -493,3 +493,77 @@ fn nested_duck_failure_and_timer_replacement_restore_current_base() {
     assert_eq!(out, [0.375, 0.5]);
     assert_eq!(s.head(), 6);
 }
+
+#[test]
+fn nested_duck_interrupt_during_restore_keeps_new_level_and_rejects_old_ownership() {
+    let mut s = Session::new(limits(1, 8), 0).unwrap();
+    let owner = s.id();
+    let epoch = s.select(owner, 100).unwrap();
+    let first = s.announce(owner, 0.5, &[0.25; 8]).unwrap();
+    let second = s.announce(owner, 0.0, &[0.125; 2]).unwrap();
+    let mut out = [0.; 2];
+
+    s.render(
+        owner,
+        Some(Input {
+            epoch,
+            start_frame: 100,
+            samples: &[1.; 2],
+        }),
+        [None, None],
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, [0.5, 0.25]);
+
+    // The deeper clip ends at frame 102, and the outer clip starts recovering
+    // toward its shallower target on the next sample.
+    s.render(
+        owner,
+        Some(Input {
+            epoch,
+            start_frame: 102,
+            samples: &[0.5; 1],
+        }),
+        [None, None],
+        &mut out[..1],
+    )
+    .unwrap();
+    assert_eq!(out[0], 0.375);
+
+    // Interrupt that outer clip mid-release. The following render changes the
+    // primary level and must retarget from the current envelope value.
+    s.interrupt_announcements(owner).unwrap();
+
+    // The cancelled handles and another owner cannot mutate the recovery.
+    let mut other = Session::new(limits(1, 8), 0).unwrap();
+    let foreign = other.id();
+    assert_eq!(s.interrupt_announcements(foreign), Err(Error::WrongOwner));
+    assert_eq!(
+        s.cancel_announcement(owner, first),
+        Err(Error::Announcement(
+            cassist_engine::announcement::Error::StaleAnnouncement
+        ))
+    );
+    assert_eq!(
+        s.announcement_source_failed(owner, second),
+        Err(Error::Announcement(
+            cassist_engine::announcement::Error::StaleAnnouncement
+        ))
+    );
+
+    let mut restored = [0.; 4];
+    s.render(
+        owner,
+        Some(Input {
+            epoch,
+            start_frame: 103,
+            samples: &[0.5; 3],
+        }),
+        [None, None],
+        &mut restored[..3],
+    )
+    .unwrap();
+    assert_eq!(restored[..3], [0.3125, 0.5, 0.5]);
+    assert_eq!(s.head(), 106);
+}
