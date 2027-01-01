@@ -713,17 +713,18 @@ impl Output {
     }
 
     pub(super) fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut accepted = bytes.len();
         #[cfg(test)]
-        if let Some(limit) = self.restrict_once.take() {
+        let bytes = if let Some(limit) = self.restrict_once.take() {
             // One real nonblocking write, not a pretended short count. At
             // PIPE_BUF the kernel otherwise accepts the whole block.
-            accepted = accepted.min(limit);
-        }
+            &bytes[..bytes.len().min(limit)]
+        } else {
+            bytes
+        };
         self.stdin
             .as_mut()
             .ok_or(io::ErrorKind::BrokenPipe)?
-            .write(&bytes[..accepted])
+            .write(bytes)
     }
 
     pub(super) fn finish_input(&mut self) {
