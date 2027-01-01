@@ -569,11 +569,9 @@ impl Owner {
                 match event.data() {
                     WAKE_TOKEN => woken = true,
                     OUTPUT_TOKEN => self.output_event(event.events()),
-                    DECODER_TOKEN => {
-                        if !self.render_ended() {
-                            if let Err(error) = self.fill() {
-                                self.trouble(error);
-                            }
+                    DECODER_TOKEN if !self.render_ended() => {
+                        if let Err(error) = self.fill() {
+                            self.trouble(error);
                         }
                     }
                     _ => {}
