@@ -425,8 +425,7 @@ impl Sender {
         }
         for place in (0..64_u16).filter(|place| wanted.missing & (1 << place) != 0) {
             let sequence = wanted.first.wrapping_add(place);
-            let newest = self.sequence.wrapping_add(last as u16);
-            let packet = last.checked_sub(u64::from(newest.wrapping_sub(sequence)));
+            let packet = kept_packet(self.sequence, last, sequence);
             let kept = packet.and_then(|packet| {
                 let kept = self.sent[packet as usize % KEPT].as_ref()?;
                 (kept.0 == packet).then_some(&kept.1)
@@ -487,6 +486,15 @@ impl Sender {
             .set(Expiration::OneShot(wait), TimerSetTimeFlags::empty())?;
         Ok(())
     }
+}
+
+/// The packet number that would have this sequence. `first` is the sequence of
+/// packet 0 and `last` is the newest packet number. This is only a candidate:
+/// the slot may already hold a later round. Both counters wrap; the distance
+/// does not.
+fn kept_packet(first: u16, last: u64, sequence: u16) -> Option<u64> {
+    let newest = first.wrapping_add(last as u16);
+    last.checked_sub(u64::from(newest.wrapping_sub(sequence)))
 }
 
 /// Number and time both count on when packets are left out, and wrap by themselves.
@@ -566,5 +574,35 @@ mod tests {
             // Each packet leaves exactly this long before it is due.
             assert_eq!(timeline.due(frames), Some(packet * PERIOD_NS + LEAD_NS));
         }
+    }
+
+    /// The lost packet still has a sequence from before the wrap. The newest
+    /// packet is after it. A subtraction that stops at zero would miss it.
+    /// The number is only a candidate; whether that slot still holds it is
+    /// checked apart from this.
+    #[test]
+    fn a_lost_packet_keeps_its_place_across_the_wrap() {
+        let timeline = Timeline {
+            ssrc: 0x0102_0304,
+            timestamp: u32::MAX - PACKET_FRAMES as u32,
+            starts: LEAD_NS,
+        };
+        let first = u16::MAX - 4;
+        let lost = 2_u64;
+        // Age 127 is the oldest packet the sender still holds. Age 128 has
+        // already been overwritten.
+        let last = lost + KEPT as u64 - 1;
+        let header = rtp_header(&timeline, first, lost);
+        let sent = Packet::parse(&header).unwrap();
+        assert_ne!(sent.sequence, 0);
+        assert!(sent.sequence > first.wrapping_add(last as u16));
+        let found = kept_packet(first, last, sent.sequence);
+        assert_eq!(found, Some(lost));
+        let frames = (lost as u32).wrapping_mul(PACKET_FRAMES as u32);
+        assert_eq!(sent.timestamp, timeline.timestamp.wrapping_add(frames));
+        assert_eq!(
+            timeline.due(lost * PACKET_FRAMES as u64),
+            Some(lost * PERIOD_NS + LEAD_NS)
+        );
     }
 }

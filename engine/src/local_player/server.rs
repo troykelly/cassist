@@ -525,19 +525,32 @@ async fn serve(
     }
     // A command still running finishes first; those behind it never run. The
     // lock is free again before the player is dropped, which can take long.
-    let stop = spawn_blocking(move || {
-        shared.preparing.forget();
-        let player = lock_player(&shared).take();
-        let status = player.as_ref().map(Player::status);
-        drop(player);
-        // It may have changed just now.
-        if let Some(status) = status {
-            memory.end(status.volume, status.volume_from);
-        }
-    });
+    finish_stop(shared, memory, end).await.and(result)
+}
+
+/// Drops the player and saves the volume. If that does not finish by `end`, the
+/// installed service is about to be killed, so this says so instead of waiting.
+async fn finish_stop(
+    shared: Arc<Shared>,
+    memory: Arc<Memory>,
+    end: Instant,
+) -> Result<(), &'static str> {
+    let stop = spawn_blocking(move || stop_player(shared, memory));
     match timeout_at(end, stop).await {
-        Ok(Ok(())) => result,
+        Ok(Ok(())) => Ok(()),
         _ => Err("shutdown_incomplete"),
+    }
+}
+
+/// The lock is free again before the player is dropped, which can take long.
+fn stop_player(shared: Arc<Shared>, memory: Arc<Memory>) {
+    shared.preparing.forget();
+    let player = lock_player(&shared).take();
+    let status = player.as_ref().map(Player::status);
+    drop(player);
+    // It may have changed just now.
+    if let Some(status) = status {
+        memory.end(status.volume, status.volume_from);
     }
 }
 
@@ -1214,6 +1227,38 @@ mod tests {
             .await
             .expect("the accepted reply or its drain did not finish");
             assert_eq!(line, format!("{}\n", json!({ "error": UNCONFIGURED })));
+        });
+    }
+
+    #[test]
+    fn a_command_still_running_at_stop_is_named_and_not_waited_for() {
+        let scratch = Scratch::new();
+        let shared = Shared::idle(&scratch.0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (running, is_running) = std::sync::mpsc::channel();
+            let (held, release) = std::sync::mpsc::channel::<()>();
+            {
+                let player = lock_player(&shared);
+                assert!(player
+                    .as_ref()
+                    .unwrap()
+                    .hand_over(Command::Hold { running, release })
+                    .is_ok());
+            }
+            is_running.recv_timeout(Duration::from_secs(20)).unwrap();
+            // Hold blocks on `release` until this sender is dropped. Drop of the
+            // player waits at most END_LIMIT (4 s): a timeout means the owner is
+            // still there, so it returns without joining. That bounds a stop
+            // that wrongly waits. A panic here drops `held` as well.
+            let memory = Arc::new(Memory::new(scratch.0.clone(), None));
+            let stopped =
+                finish_stop(shared, memory, Instant::now() + Duration::from_millis(50)).await;
+            drop(held);
+            assert_eq!(stopped, Err("shutdown_incomplete"));
         });
     }
 

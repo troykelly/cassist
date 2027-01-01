@@ -167,6 +167,8 @@ struct Stream {
     speed: Speed,
     filter: Filter,
     fade: Fade,
+    /// Local time of the last packet that was kept. A refused packet leaves it.
+    kept_at: Option<u64>,
 }
 
 /// What the owner is told while it plays, from best to worst. Only up to 10 ms is it
@@ -200,7 +202,27 @@ impl Stream {
                 .checked_sub(now)
                 .is_some_and(|wait| (0..REACH_NS).contains(&wait))
         });
-        soon && self.buffer.insert(packet)
+        let taken = soon && self.buffer.insert(packet);
+        if taken {
+            self.kept_at = Some(now);
+        }
+        taken
+    }
+
+    /// No accepted packet for 1 280 ms forgets this stretch, even when the next
+    /// timestamp has wrapped back inside reach. A timestamp at least one reach
+    /// away also starts anew.
+    fn forget_if_quiet(&mut self, now: u64) {
+        let Some(kept) = self.kept_at else {
+            return;
+        };
+        if now.saturating_sub(kept) < 2 * REACH_NS as u64 {
+            return;
+        }
+        self.kept_at = None;
+        self.buffer.clear();
+        self.cursor = None;
+        self.fade.reset();
     }
 
     /// The place in the stream that is due at local time `heard`.
@@ -337,6 +359,7 @@ impl Speaker {
                 speed: Speed::new(SAMPLE_RATE),
                 filter: Filter::new(),
                 fade: Fade::default(),
+                kept_at: None,
             },
             playing: None,
             ask_at: 0,
@@ -371,6 +394,9 @@ impl Speaker {
         self.keep_time(now);
         // Not `now`: nothing is known about a time before the latest answer.
         let now_later = self.clock.now()?;
+        // Before any packet of this turn. One reach still has a packet that was
+        // sent a full reach ahead. Twice the reach is the next bound.
+        self.stream.forget_if_quiet(now_later);
         self.take_music(now_later);
         self.take_repeated(now_later);
         self.ask_again(now);

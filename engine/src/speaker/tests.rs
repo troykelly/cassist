@@ -225,6 +225,7 @@ impl Imitation {
                 speed: Speed::new(SAMPLE_RATE),
                 filter: Filter::new(),
                 fade: Fade::default(),
+                kept_at: None,
             },
             ahead,
             card_began,
@@ -578,6 +579,212 @@ fn packet_at(index: u64) -> Vec<u8> {
         .push(0..PACKET_FRAMES as u64, &pcm, keep)
         .unwrap();
     packet
+}
+
+/// One packet with this sequence and timestamp. The first sample carries the
+/// sequence, so the two sides of a wrap are not the same PCM.
+fn packet_with(sequence: u16, timestamp: u32) -> Vec<u8> {
+    let mut packet = packet_at(0);
+    packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+    packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    let sample = sequence.to_be_bytes();
+    packet[12..14].copy_from_slice(&sample);
+    packet[14..16].copy_from_slice(&sample);
+    packet
+}
+
+/// Sequence 8 with the timestamp of sequence 7 lands in the second slot.
+/// It must not replace that frame or move the stream.
+#[test]
+fn an_inconsistent_timestamp_does_not_replace_the_frame() {
+    let mut buffer = Buffer::new();
+    let first_bytes = packet_at(0);
+    let second_bytes = packet_at(1);
+    let first = Packet::parse(&first_bytes).unwrap();
+    let second = Packet::parse(&second_bytes).unwrap();
+    assert!(buffer.insert(&first));
+    assert!(buffer.insert(&second));
+    let mut forged = first_bytes.clone();
+    forged[2..4].copy_from_slice(&second.sequence.to_be_bytes());
+    forged[12] = 0xff;
+    let bad = Packet::parse(&forged).unwrap();
+    assert_eq!(bad.sequence, second.sequence);
+    assert_eq!(bad.timestamp, first.timestamp);
+    let kept = buffer.frame(first.timestamp);
+    let later = buffer.frame(second.timestamp);
+    assert!(!buffer.insert(&bad));
+    assert_eq!(buffer.frame(first.timestamp), kept);
+    assert_eq!(buffer.frame(second.timestamp), later);
+    assert!(kept.is_some());
+    assert_eq!(buffer.latest(first.ssrc), Some(second.timestamp));
+}
+
+/// One sequence ahead, but the timestamp has moved the other way.
+#[test]
+fn a_forward_sequence_with_an_older_timestamp_is_refused() {
+    let mut buffer = Buffer::new();
+    let first_bytes = packet_at(0);
+    let first = Packet::parse(&first_bytes).unwrap();
+    assert!(buffer.insert(&first));
+    let kept = buffer.frame(first.timestamp);
+    let mut forged = packet_at(1);
+    let timestamp = first.timestamp.wrapping_sub(PACKET_FRAMES as u32);
+    forged[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    let bad = Packet::parse(&forged).unwrap();
+    assert!(!buffer.insert(&bad));
+    assert_eq!(buffer.latest(first.ssrc), Some(first.timestamp));
+    assert_eq!(buffer.frame(first.timestamp), kept);
+    assert!(kept.is_some());
+}
+
+#[test]
+fn a_timestamp_off_the_packet_grid_is_refused() {
+    let mut buffer = Buffer::new();
+    let first_bytes = packet_at(0);
+    let first = Packet::parse(&first_bytes).unwrap();
+    assert!(buffer.insert(&first));
+    let mut forged = packet_at(1);
+    let timestamp = first.timestamp.wrapping_add(1);
+    forged[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    assert!(!buffer.insert(&Packet::parse(&forged).unwrap()));
+    assert_eq!(buffer.latest(first.ssrc), Some(first.timestamp));
+    assert!(buffer.frame(first.timestamp).is_some());
+}
+
+/// A first packet with the wrong sequence is the grid only inside one reach.
+/// The next 127 honest packets are refused. At exactly one reach the old grid
+/// ends, so that packet and the one after it are a new stretch.
+#[test]
+fn a_damaged_first_sequence_ends_at_one_reach() {
+    let mut buffer = Buffer::new();
+    let seeded_bytes = packet_with(0, TIMELINE.timestamp);
+    let honest_bytes = packet_at(0);
+    let seeded = Packet::parse(&seeded_bytes).unwrap();
+    let honest = Packet::parse(&honest_bytes).unwrap();
+    assert_ne!(seeded.sequence, honest.sequence);
+    assert_eq!(seeded.timestamp, honest.timestamp);
+    assert!(buffer.insert(&seeded));
+    for index in 1..buffer::PACKETS as u64 {
+        let bytes = packet_at(index);
+        let packet = Packet::parse(&bytes).unwrap();
+        assert!(!buffer.insert(&packet), "{index}");
+        assert_eq!(buffer.latest(TIMELINE.ssrc), Some(TIMELINE.timestamp));
+        assert!(buffer.frame(packet.timestamp).is_none(), "{index}");
+    }
+    for index in [buffer::PACKETS as u64, buffer::PACKETS as u64 + 1] {
+        let bytes = packet_at(index);
+        let packet = Packet::parse(&bytes).unwrap();
+        assert!(buffer.insert(&packet), "{index}");
+        assert_eq!(buffer.latest(TIMELINE.ssrc), Some(packet.timestamp));
+        assert!(buffer.frame(packet.timestamp).is_some(), "{index}");
+    }
+    assert!(buffer.frame(TIMELINE.timestamp).is_none());
+}
+
+/// Sequence 65535 then 0, timestamps crossing `u32` as well: the later packet
+/// arrives first, and the earlier one still has its own frame.
+#[test]
+fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
+    let mut buffer = Buffer::new();
+    let early = packet_with(u16::MAX, u32::MAX - 119);
+    let late = packet_with(0, 120);
+    let late_packet = Packet::parse(&late).unwrap();
+    let early_packet = Packet::parse(&early).unwrap();
+    assert!(buffer.insert(&late_packet));
+    assert!(buffer.insert(&early_packet));
+    assert_eq!(buffer.latest(late_packet.ssrc), Some(120));
+    // Both channels carry the sequence. Network order is swapped when stored.
+    let sample = |sequence: u16| {
+        let [a, b] = sequence.to_be_bytes();
+        [b, a, b, a]
+    };
+    assert_eq!(buffer.frame(u32::MAX - 119), Some(sample(u16::MAX)));
+    assert_eq!(buffer.frame(120), Some(sample(0)));
+}
+
+/// The old frame stays until twice the reach, and is gone on that nanosecond.
+#[test]
+fn a_quiet_stretch_ends_at_twice_the_reach() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    speaker.ask(&responder, 0);
+    assert!(speaker
+        .stream
+        .take(&Packet::parse(&packet_at(0)).unwrap(), 0));
+    let first = TIMELINE.timestamp;
+    let bound = 2 * REACH_NS as u64;
+    speaker.stream.forget_if_quiet(bound - 1);
+    assert_eq!(speaker.stream.kept_at, Some(0));
+    assert!(speaker.stream.buffer.frame(first).is_some());
+    speaker.stream.forget_if_quiet(bound);
+    assert_eq!(speaker.stream.kept_at, None);
+    assert!(speaker.stream.buffer.frame(first).is_none());
+    assert!(speaker.stream.cursor.is_none());
+}
+
+/// A long gap whose timestamp wraps back inside reach is a new stretch. Both
+/// counts do that: 17 895 697 is 16 frames behind, and 17 895 570 is 30 496
+/// frames behind, still inside the 30 720 frame reach.
+#[test]
+fn music_returns_when_the_timestamp_wraps_back_inside_reach() {
+    for intervals in [17_895_570_u64, 17_895_697] {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+        speaker.ask(&responder, 0);
+        assert!(speaker
+            .stream
+            .take(&Packet::parse(&packet_at(0)).unwrap(), 0));
+        let first = TIMELINE.timestamp;
+        assert!(speaker.stream.buffer.frame(first).is_some());
+        let now = intervals * 5 * MS;
+        speaker.stream.forget_if_quiet(now);
+        assert!(speaker.stream.buffer.frame(first).is_none(), "{intervals}");
+        assert!(speaker.stream.cursor.is_none(), "{intervals}");
+        speaker.ask(&responder, now as i64);
+        for next in intervals..intervals + 20 {
+            assert!(
+                speaker
+                    .stream
+                    .take(&Packet::parse(&packet_at(next)).unwrap(), now),
+                "{intervals}"
+            );
+        }
+        let mut block = [0; BLOCK_BYTES];
+        let heard = (now + LEAD_NS + 10 * MS) as i64;
+        speaker.stream.fill(Some(heard), now, &mut block);
+        assert!(speaker.stream.cursor.is_some(), "{intervals}");
+        assert_eq!(block[800..802], 8_192_i16.to_le_bytes(), "{intervals}");
+        assert_eq!(block[802..804], 8_192_i16.to_le_bytes(), "{intervals}");
+    }
+}
+
+/// Packet 28 is due 640 ms after the player started. Taken 1 ms later, it still
+/// has 639 ms to wait. A fresh answer one reach after that must not drop the
+/// frame 48 samples into the packet, and a packet that is not of the form must
+/// not move the time it was kept.
+#[test]
+fn a_packet_still_inside_one_reach_is_kept() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    assert_eq!(speaker.stream.earlier_ns, 0);
+    speaker.ask(&responder, 0);
+    assert!(speaker
+        .stream
+        .take(&Packet::parse(&packet_at(28)).unwrap(), MS));
+    let frame = TIMELINE
+        .timestamp
+        .wrapping_add(28 * PACKET_FRAMES as u32)
+        .wrapping_add(48);
+    assert!(speaker.stream.buffer.frame(frame).is_some());
+    speaker.ask(&responder, (MS + REACH_NS as u64) as i64);
+    speaker.stream.forget_if_quiet(MS + REACH_NS as u64);
+    let mut bad = packet_at(29);
+    bad[1] = 0;
+    assert!(!speaker
+        .stream
+        .take(&Packet::parse(&bad).unwrap(), MS + REACH_NS as u64));
+    assert_eq!(speaker.stream.kept_at, Some(MS));
+    assert!(speaker.stream.buffer.frame(frame).is_some());
 }
 
 #[test]
