@@ -1241,13 +1241,14 @@ mod tests {
         runtime.block_on(async {
             let (running, is_running) = std::sync::mpsc::channel();
             let (held, release) = std::sync::mpsc::channel::<()>();
-            let player = lock_player(&shared);
-            assert!(player
-                .as_ref()
-                .unwrap()
-                .hand_over(Command::Hold { running, release })
-                .is_ok());
-            drop(player);
+            {
+                let player = lock_player(&shared);
+                assert!(player
+                    .as_ref()
+                    .unwrap()
+                    .hand_over(Command::Hold { running, release })
+                    .is_ok());
+            }
             is_running.recv_timeout(Duration::from_secs(20)).unwrap();
             // Hold blocks on `release` until this sender is dropped. Drop of the
             // player waits at most END_LIMIT (4 s): a timeout means the owner is
