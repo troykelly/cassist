@@ -563,6 +563,7 @@ class ConnectionTest(RuntimeCase):
                 release.set()
                 await self.until(unload.done)
         self.assertTrue(unload.cancelled())
+        self.assertEqual(unload.cancelling(), 2)
         self.assertIs(self.entry.state, ConfigEntryState.NOT_LOADED)
         self.assertFalse(hasattr(self.entry, "runtime_data"))
         self.assertEqual(self.issues(), set())
