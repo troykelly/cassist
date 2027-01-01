@@ -30,18 +30,20 @@ pub enum Error {
     Fanout(fanout::Error),
 }
 
-/// Process-local handle to one receiver slot of this exact roster generation.
+/// Process-local handle to one incarnation of a receiver in this roster.
 /// The authenticated adapter, not a remote client, selects the handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     cohort: Cohort,
     slot: usize,
+    incarnation: u64,
 }
 
 struct Receiver {
     profile: Profile,
     subscription: Option<Subscription>,
     offered_through: u64,
+    incarnation: u64,
     failed: bool,
     claimed: bool,
 }
@@ -122,6 +124,7 @@ impl SessionOutput {
                 profile,
                 subscription: Some(subscription),
                 offered_through: start,
+                incarnation: 0,
                 failed: false,
                 claimed: false,
             });
@@ -168,9 +171,10 @@ impl SessionOutput {
         self.receivers
             .get(slot)
             .filter(|reader| !reader.failed)
-            .map(|_| Endpoint {
+            .map(|reader| Endpoint {
                 cohort: self.roster,
                 slot,
+                incarnation: reader.incarnation,
             })
     }
 
@@ -183,7 +187,12 @@ impl SessionOutput {
 
     fn check_endpoint(&self, owner: SessionId, endpoint: Endpoint) -> Result<usize, Error> {
         self.check_owner(owner)?;
-        if endpoint.cohort != self.roster || endpoint.slot >= self.receivers.len() {
+        if endpoint.cohort != self.roster
+            || !self
+                .receivers
+                .get(endpoint.slot)
+                .is_some_and(|reader| reader.incarnation == endpoint.incarnation)
+        {
             return Err(Error::StaleEndpoint);
         }
         Ok(endpoint.slot)
@@ -390,6 +399,43 @@ impl SessionOutput {
         Ok(())
     }
 
+    /// Install and claim just the retired RTP slot at the current head.
+    /// No cohort re-arm: surviving queues may still contain pre-rejoin audio.
+    pub(crate) fn rejoin_rtp(
+        &mut self,
+        owner: SessionId,
+        failed: Endpoint,
+        scope: Scope,
+        profile: Profile,
+    ) -> Result<Endpoint, Error> {
+        let slot = self.check_endpoint(owner, failed)?;
+        let reader = &self.receivers[slot];
+        if self.revoked
+            || self.state() != State::Live
+            || self.tracking() == Tracking::Active
+            || self.scope != scope
+            || self.fanout.rate().get() != 48_000
+            || reader.profile != profile
+            || !reader.claimed
+            || !reader.failed
+            || reader.subscription.is_some()
+        {
+            return Err(Error::Config);
+        }
+        let incarnation = reader.incarnation.checked_add(1).ok_or(Error::Config)?;
+        let head = self.head();
+        let subscription = self.fanout.join(scope, profile).map_err(Error::Fanout)?;
+        let reader = &mut self.receivers[slot];
+        reader.subscription = Some(subscription);
+        reader.offered_through = head;
+        reader.incarnation = incarnation;
+        reader.failed = false;
+        Ok(Endpoint {
+            incarnation,
+            ..failed
+        })
+    }
+
     pub(crate) fn next_rtp(
         &mut self,
         owner: SessionId,
@@ -500,6 +546,7 @@ impl SessionOutput {
                     .map_err(Error::Fanout)?,
             );
             reader.offered_through = head;
+            reader.incarnation = 0;
             reader.failed = false;
             reader.claimed = false;
         }

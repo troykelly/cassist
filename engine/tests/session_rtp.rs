@@ -12,7 +12,7 @@ use cassist_engine::{
         Aes67Pcm, Encoding, Group, Interface, PackedError, PackedPoll, Playout, Receive, Receiver,
     },
     session::{
-        output::{OutputLimits, SessionOutput},
+        output::{Error as OutputError, OutputLimits, SessionOutput},
         Limits,
     },
     Config, ContentEpoch, Input, Tracking,
@@ -182,6 +182,10 @@ fn bind(
     SessionRtp::bind(out, out.id(), binding(out, slot, route), clock, NOW).unwrap()
 }
 fn render(out: &mut SessionOutput, content: ContentEpoch, frames: usize) {
+    render_samples(out, content, frames, 0.5);
+}
+
+fn render_samples(out: &mut SessionOutput, content: ContentEpoch, frames: usize, sample: f32) {
     let head = out.head();
     let block = out
         .render(
@@ -190,7 +194,7 @@ fn render(out: &mut SessionOutput, content: ContentEpoch, frames: usize) {
             Some(Input {
                 epoch: content,
                 start_frame: head - START,
-                samples: &[0.5; 960][..frames * 2],
+                samples: &[sample; 960][..frames * 2],
             }),
             [None, None],
             &mut [0.; 960][..frames * 2],
@@ -268,6 +272,125 @@ fn unique_claim_aligned_payload_aliases_ring_and_wraps() {
         .is_err());
     assert_eq!(out.subscribers(), 0);
 }
+#[test]
+fn rejoin_keeps_survivor_partial_packet_and_unread_audio_without_credit() {
+    let (mut out, content, mut clock, route) = setup(2, 5004);
+    let owner = out.id();
+    let mut survivor = bind(&mut out, 0, &mut clock, route);
+    let survivor_endpoint = survivor.endpoint();
+    let mut old = bind(&mut out, 1, &mut clock, route);
+    let failed = old.endpoint();
+
+    render(&mut out, content, 31);
+    assert_eq!(
+        survivor
+            .poll(&mut out, &mut clock, || NOW, |_| panic!())
+            .unwrap(),
+        PackedPoll::Block { packets: 0 }
+    );
+    render_samples(&mut out, content, 17, -0.5);
+    old.abandon(&mut out).unwrap();
+    assert_eq!(out.subscribers(), 1);
+
+    let replacement = |scope| Binding {
+        endpoint: failed,
+        scope,
+        profile: profile(),
+        route,
+        ssrc: 99,
+        sequence: 42,
+    };
+    assert!(matches!(
+        SessionRtp::rebind_failed(
+            &mut out,
+            owner,
+            replacement(Scope {
+                permission: Permission(9),
+                ..SCOPE
+            }),
+            &mut clock,
+            NOW,
+        ),
+        Err(Error::Output(OutputError::Config))
+    ));
+    assert_eq!(out.subscribers(), 1);
+    assert_eq!(out.endpoint(1), None);
+    let mut recovered =
+        SessionRtp::rebind_failed(&mut out, owner, replacement(SCOPE), &mut clock, NOW).unwrap();
+    assert_eq!(out.head(), START + 48);
+    assert_eq!(out.endpoint(0), Some(survivor_endpoint));
+    assert_eq!(out.subscribers(), 2);
+    assert_ne!(recovered.endpoint(), failed);
+    assert!(matches!(
+        SessionRtp::rebind_failed(&mut out, owner, replacement(SCOPE), &mut clock, NOW),
+        Err(Error::Output(OutputError::StaleEndpoint))
+    ));
+    assert_eq!(
+        out.delivery_failed(owner, failed),
+        Err(OutputError::StaleEndpoint)
+    );
+    assert_eq!(
+        out.presented(owner, failed, START..START + 48),
+        Err(OutputError::StaleEndpoint)
+    );
+
+    let mut poll = |rtp: &mut SessionRtp,
+                    out: &mut SessionOutput,
+                    seq: u16,
+                    timestamp: u32,
+                    ssrc: u32,
+                    expected: &[[u8; 2]; 48]| {
+        let mut emitted = 0;
+        let result = rtp
+            .poll(
+                out,
+                &mut clock,
+                || NOW,
+                |packet| {
+                    assert_eq!(&packet.header()[2..4], &seq.to_be_bytes());
+                    assert_eq!(&packet.header()[4..8], &timestamp.to_be_bytes());
+                    assert_eq!(&packet.header()[8..12], &ssrc.to_be_bytes());
+                    assert_eq!(packet.payload().len(), 192);
+                    for (frame, sample) in packet.payload().chunks_exact(4).zip(expected) {
+                        assert_eq!(frame, [sample[0], sample[1], sample[0], sample[1]]);
+                    }
+                    emitted += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(result, PackedPoll::Block { packets: 1 });
+        assert_eq!(emitted, 1);
+    };
+    let mut mixed = [[64, 0]; 48];
+    mixed[31..].fill([192, 0]);
+    poll(&mut survivor, &mut out, u16::MAX, u32::MAX - 15, 7, &mixed);
+    render(&mut out, content, 48);
+    poll(&mut survivor, &mut out, 0, 32, 7, &[[64, 0]; 48]);
+    poll(&mut recovered, &mut out, 42, 32, 99, &[[64, 0]; 48]);
+
+    assert_eq!(out.tracking(), Tracking::Suspended);
+    assert_eq!(out.checkpoint(), None);
+    assert_eq!(
+        out.presented(owner, survivor_endpoint, START..START + 96),
+        Err(OutputError::NoCohort)
+    );
+    assert_eq!(
+        out.presented(owner, recovered.endpoint(), START + 48..START + 96),
+        Err(OutputError::NoCohort)
+    );
+    out.reset_receivers(owner).unwrap();
+    assert_eq!(out.tracking(), Tracking::Active);
+    assert_eq!(
+        out.delivery_failed(owner, survivor_endpoint),
+        Err(OutputError::StaleEndpoint)
+    );
+    assert_eq!(
+        out.delivery_failed(owner, recovered.endpoint()),
+        Err(OutputError::StaleEndpoint)
+    );
+}
+
 #[test]
 fn partial_delivery_loss_or_clock_expiry_retires_only_current_reader() {
     for expire in [false, true] {
