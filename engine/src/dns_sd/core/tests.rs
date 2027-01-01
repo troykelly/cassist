@@ -116,22 +116,48 @@ fn found_changed_and_gone() {
 }
 
 #[test]
-fn an_expired_service_is_found_again_when_it_returns() {
+fn an_expired_cassist_is_found_again_at_its_new_address() {
+    let id = "A".repeat(43);
+    let cassist = |port| Service {
+        name: "Cassist".into(),
+        kind: "_cassist._tcp".into(),
+        subtypes: Vec::new(),
+        port,
+        txt: vec![
+            ("txtvers".into(), "1".into()),
+            ("id".into(), id.clone()),
+            ("protovers".into(), "1".into()),
+        ],
+    };
     let mut lan = Lan::new(&["a", "b"]);
-    lan.cores[0].advertise(service("x", 1), 0);
-    let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
+    lan.cores[0].advertise(cassist(8443), 0);
+    let browse = lan.cores[1].browse("_cassist._tcp", None, 0);
     lan.run(5_000);
-    assert_eq!(lan.cores[1].found(browse).len(), 1);
+    let first = &lan.cores[1].found(browse)[0];
+    assert_eq!(
+        (first.port, first.addresses.as_slice(), first.txt("id")),
+        (
+            8443,
+            [IpAddr::from([192, 0, 2, 1])].as_slice(),
+            Some(id.as_str())
+        )
+    );
+    assert_eq!(first.txt("txtvers"), Some("1"));
+    assert_eq!(first.txt("protovers"), Some("1"));
     // The announcer stops answering. Nothing says goodbye.
-    lan.cores[0] = core("c", 1, 5);
+    lan.cores[0] = core("c", 9, 5);
     lan.run(5_000 + 121 * SECOND);
     assert!(lan.cores[1].found(browse).is_empty());
-    // The same service comes back. It is announced and found again.
-    lan.cores[0].advertise(service("x", 1), lan.now);
+    // It comes back on another address and port. The old ones are not kept.
+    lan.cores[0].advertise(cassist(8444), lan.now);
     lan.run(lan.now + 5_000);
     let found = lan.cores[1].found(browse);
     assert_eq!(found.len(), 1);
-    assert_eq!((found[0].name.as_str(), found[0].port), ("x", 1));
+    assert_eq!(
+        (found[0].port, found[0].addresses.as_slice()),
+        (8444, [IpAddr::from([192, 0, 2, 9])].as_slice())
+    );
+    assert_eq!(found[0].txt("id"), Some(id.as_str()));
 }
 
 #[test]
