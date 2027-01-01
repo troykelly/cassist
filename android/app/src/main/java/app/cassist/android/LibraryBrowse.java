@@ -140,7 +140,12 @@ final class LibraryBrowse {
                 requireCurrent(own);
                 busy = false;
                 if (error != null) { clearPage(); throw new java.util.concurrent.CompletionException(error); }
-                return checked(() -> acceptPage(request, value));
+                try { return acceptPage(request, value); }
+                catch (IOException failure) {
+                    // Keep the current scope for an explicit refresh, but retire its rows and cursor.
+                    clearPage();
+                    throw new java.util.concurrent.CompletionException(failure);
+                }
             }
         });
     }

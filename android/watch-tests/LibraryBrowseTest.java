@@ -7,6 +7,7 @@ import java.util.concurrent.CompletionException;
 /** Adapter-only validation and cancellation, independent of engine feature advertisement. */
 final class LibraryBrowseTest {
     private static final String P = "ABCDEFGHIJKLMNOPQRSTUV", I = "BCDEFGHIJKLMNOPQRSTUVW";
+    private static final String CHILD = "CDEFGHIJKLMNOPQRSTUVWX";
     private static final class Wire implements LibraryBrowse.Transport {
         int requests, cancels;
         LibraryBrowse.Request last;
@@ -31,7 +32,56 @@ final class LibraryBrowseTest {
         wire.answer("{\"providerId\":\"" + P + "\",\"itemId\":\"" + P + "\",\"items\":[],\"nextCursor\":null}");
         reject(child); reject(browse.children(root)); reject(browse.more());
         browse.close(); reject(browse.providers()); check(wire.requests == 5);
+        malformedContinuation();
         System.out.println("Library pane validation and fencing checks passed");
+    }
+    private static void malformedContinuation() throws Exception {
+        Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
+        var oldChild = openChildren(browse, wire);
+        var pending = browse.more();
+        check(wire.last.body().equals("{\"itemId\":\"" + I + "\",\"after\":\"next\"}"));
+        wire.answer(children(P)); // Wrong parent.
+        reject(pending);
+        var before = wire.requests;
+        reject(browse.more());
+        reject(browse.children(oldChild));
+        check(wire.requests == before);
+        var fresh = browse.refresh();
+        check(wire.requests == before + 1);
+        check(wire.last.body().equals("{\"itemId\":\"" + I + "\"}"));
+        wire.answer(children(I));
+        check(fresh.join().more()); // Same ID is allowed on a fresh traversal.
+
+        var late = browse.more();
+        var oldReply = wire.reply;
+        browse.reset();
+        var current = openChildren(browse, wire);
+        oldReply.complete(WatchJson.parse(children(P)));
+        reject(late);
+        var staleChild = fresh.join().items().get(0);
+        before = wire.requests;
+        reject(browse.children(staleChild));
+        check(wire.requests == before);
+        var navigation = browse.children(current);
+        check(wire.last.body().equals("{\"itemId\":\"" + CHILD + "\"}"));
+        wire.answer(children(CHILD));
+        navigation.join();
+    }
+
+    private static LibraryBrowse.Item openChildren(LibraryBrowse browse, Wire wire) throws Exception {
+        var providers = browse.providers(); wire.answer(provider("available"));
+        var roots = browse.roots(providers.join().get(0));
+        wire.answer("{\"providerId\":\"" + P + "\",\"items\":[" + item(I) + "],\"nextCursor\":null}");
+        var children = browse.children(roots.join().items().get(0));
+        wire.answer(children(I));
+        return children.join().items().get(0);
+    }
+    private static String children(String parent) {
+        return "{\"providerId\":\"" + P + "\",\"itemId\":\"" + parent + "\",\"items\":[" +
+                (parent.equals(CHILD) ? "" : item(CHILD)) + "],\"nextCursor\":\"next\"}";
+    }
+    private static String item(String id) {
+        return "{\"id\":\"" + id + "\",\"providerId\":\"" + P + "\",\"kind\":\"folder\",\"title\":\"Books\",\"subtitle\":null,\"durationMs\":null,\"artworkId\":null,\"children\":\"available\",\"selection\":\"unsupported\"}";
     }
     private static String provider(String feature) {
         return "{\"providers\":[{\"id\":\"" + P + "\",\"kind\":\"audiobookshelf\",\"label\":\"Books\",\"features\":{\"browse\":\"" + feature + "\",\"search\":\"unsupported\",\"continueListening\":\"unsupported\",\"artwork\":\"unsupported\",\"resolve\":\"unsupported\"}}]}";
