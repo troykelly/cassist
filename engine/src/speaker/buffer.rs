@@ -40,6 +40,12 @@ impl Buffer {
         }
     }
 
+    /// Forgets every packet without allocating the slots again.
+    pub(super) fn clear(&mut self) {
+        self.latest = None;
+        self.slots.iter_mut().for_each(|slot| slot.used = false);
+    }
+
     /// Timestamp of the latest packet of this stream.
     pub(super) fn latest(&self, ssrc: u32) -> Option<u32> {
         let (_, timestamp, own) = self.latest?;
@@ -80,7 +86,18 @@ impl Buffer {
         let same = self
             .latest
             .filter(|latest| latest.2 == packet.ssrc && ahead(latest.1).unsigned_abs() < REACH);
-        if same.is_none() {
+        if let Some(latest) = same {
+            // Same stream and within reach. The fixed 240-frame profile ties
+            // the sequence to the timestamp. A step that is not a whole packet,
+            // or a sequence that wraps the wrong way, is not this stream.
+            let frames = PACKET_FRAMES as i32;
+            let delta = ahead(latest.1);
+            let steps = delta.div_euclid(frames);
+            let sequence = latest.0.wrapping_add(steps as u16);
+            if delta.rem_euclid(frames) != 0 || packet.sequence != sequence {
+                return false;
+            }
+        } else {
             self.slots.iter_mut().for_each(|slot| slot.used = false);
         }
         // An older packet must not lead the stream back.
