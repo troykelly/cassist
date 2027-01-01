@@ -547,6 +547,14 @@ impl Player {
         })
     }
 
+    fn sleep(&self, after_ms: u64, instance: u64) -> Result<(), Error> {
+        self.wait(Order::Sleep { after_ms, instance })
+    }
+
+    fn cancel_sleep(&self, timer: u64, instance: u64) -> Result<(), Error> {
+        self.wait(Order::CancelSleep { timer, instance })
+    }
+
     /// Keeps the owner thread from doing anything until the result is dropped.
     fn hold(&self) -> mpsc::Sender<()> {
         let (held, is_running) = self.queue_hold();
@@ -752,6 +760,41 @@ fn an_early_or_late_end_plays_what_was_decoded() {
         assert_eq!(speaker.silent, 0, "{mode}");
         rig.assert_no_children();
     }
+}
+
+#[test]
+fn sleep_is_accepted_for_the_playback_at_the_command_and_not_the_next() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    let instance = player.status().instance.expect("playback");
+    player.sleep(1_000, instance).unwrap();
+    let timer = player.sleep_timer(instance).expect("generation");
+    // Zero leaves no programme frame for the one-frame fade.
+    assert_eq!(player.sleep(0, instance), Err(Error::SleepRefused));
+    assert_eq!(player.sleep_timer(instance), Some(timer));
+    // A delay that cannot become programme frames changes nothing.
+    assert_eq!(player.sleep(u64::MAX, instance), Err(Error::SleepRefused));
+    assert_eq!(player.sleep_timer(instance), Some(timer));
+    // The accepted generation cancels. Another number does not.
+    assert_eq!(
+        player.cancel_sleep(timer.wrapping_add(1), instance),
+        Err(Error::SleepStale)
+    );
+    assert_eq!(player.sleep_timer(instance), Some(timer));
+    player.cancel_sleep(timer, instance).unwrap();
+    assert_eq!(player.sleep_timer(instance), None);
+    // The next playback is not the one named by the first command.
+    player.play(rig.track(480_000)).unwrap();
+    let next = player.status().instance.expect("next playback");
+    assert_ne!(next, instance);
+    assert_eq!(player.sleep(1_000, instance), Err(Error::TrackChanged));
+    assert_eq!(player.sleep_timer(next), None);
+    assert_eq!(player.cancel_sleep(timer, next), Err(Error::SleepStale));
+    player.stop().unwrap();
+    assert_eq!(player.sleep(1_000, next), Err(Error::TrackChanged));
 }
 
 #[test]

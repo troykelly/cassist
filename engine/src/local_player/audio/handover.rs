@@ -43,6 +43,17 @@ pub(in crate::local_player) enum Command {
     Shuffle(bool),
     /// The volume to start with, before anything plays.
     StartVolume(Percent, VolumeFrom),
+    /// Fade the playback accepted with this command to silence. `instance` is
+    /// that playback. A later one is left alone.
+    Sleep {
+        after_ms: u64,
+        instance: u64,
+    },
+    /// `instance` is the playback the timer was accepted for.
+    CancelSleep {
+        timer: u64,
+        instance: u64,
+    },
     /// Keeps the owner busy until `release` has a message or no sender.
     #[cfg(test)]
     Hold {

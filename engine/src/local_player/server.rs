@@ -821,7 +821,9 @@ async fn confirmed(
         | Request::Seek { .. }
         | Request::Volume { .. }
         | Request::Repeat { .. }
-        | Request::Shuffle { .. } => false,
+        | Request::Shuffle { .. }
+        | Request::Sleep { .. }
+        | Request::CancelSleep { .. } => false,
     };
     // Without network control, all of them are refused anyway.
     if !about_pairing || shared.lan.is_none() {
@@ -879,6 +881,7 @@ async fn execute(
     request: Request,
 ) -> Result<Response, &'static str> {
     let mut listing = None;
+    let sleep = matches!(request, Request::Sleep { .. });
     let _press = matches!(request, Request::Play { .. }).then(|| Press::new(shared));
     let command = match request {
         Request::List { path } => {
@@ -934,6 +937,14 @@ async fn execute(
         Request::Volume { percent } => Command::Volume(percent),
         Request::Repeat { mode } => Command::Repeat(mode),
         Request::Shuffle { on } => Command::Shuffle(on),
+        Request::Sleep { after_ms } => {
+            let instance = current_playback(shared).ok_or("not_playing")?;
+            Command::Sleep { after_ms, instance }
+        }
+        Request::CancelSleep { timer } => {
+            let instance = current_playback(shared).ok_or("not_playing")?;
+            Command::CancelSleep { timer, instance }
+        }
         Request::Pair { right } => return Ok(network(shared)?.pair(right)),
         Request::PairBrowser { right, first_only } => {
             return Ok(network(shared)?.pair_browser(right, first_only))
@@ -944,10 +955,25 @@ async fn execute(
     carry_out(shared, permit, command)
         .await
         .map_err(|error| error.category())?;
+    let timer = if sleep {
+        let instance = current_playback(shared).ok_or("track_changed")?;
+        lock_player(shared)
+            .as_ref()
+            .and_then(|player| player.sleep_timer(instance))
+    } else {
+        None
+    };
     Ok(Response {
         listing,
+        timer,
         ..Response::default()
     })
+}
+
+/// The playback shown when this request is accepted. A command keeps this
+/// number, so a later playback is not the one it acts on.
+fn current_playback(shared: &Shared) -> Option<u64> {
+    lock_player(shared).as_ref()?.status().instance
 }
 
 fn network(shared: &Shared) -> Result<&Lan, &'static str> {

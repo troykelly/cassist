@@ -164,6 +164,12 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
                 .and_then(|percent| percent.try_into().ok())
                 .ok_or(USAGE)?,
         },
+        ("sleep", Some(after)) => Request::Sleep {
+            after_ms: after.parse().map_err(|_| USAGE)?,
+        },
+        ("cancelsleep", Some(timer)) => Request::CancelSleep {
+            timer: timer.parse().map_err(|_| USAGE)?,
+        },
         _ => return Err(USAGE.into()),
     };
     client::run(&request)

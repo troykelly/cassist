@@ -33,7 +33,7 @@ use super::{
     State, Status, Tags, Track, VolumeFrom,
 };
 use crate::{
-    session::{Limits, Session},
+    session::{Limits, Session, TimerId},
     ContentEpoch, Input,
 };
 
@@ -205,6 +205,7 @@ impl Player {
             handover: Arc::clone(&handover),
             board: Arc::clone(&board),
             instances: 0,
+            sleep: None,
             anchor: Anchor { at: now, frame: 0 },
             measured: 0,
             measurers: Arc::new(()),
@@ -263,6 +264,11 @@ impl Player {
     pub(in crate::local_player) fn status(&self) -> Status {
         self.board.status(FRAMES_PER_MS)
     }
+
+    /// The timer generation accepted for this playback, if it is still current.
+    pub(in crate::local_player) fn sleep_timer(&self, instance: u64) -> Option<u64> {
+        self.board.sleep_timer(instance)
+    }
 }
 
 impl Drop for Player {
@@ -283,6 +289,24 @@ impl Drop for Player {
     }
 }
 
+struct AcceptedSleep {
+    instance: u64,
+    owner: crate::session::SessionId,
+    timer: TimerId,
+}
+
+fn sleep_error(error: crate::session::Error) -> Error {
+    match error {
+        crate::session::Error::Timer(crate::sleep_timer::Error::StaleTimer) => Error::SleepStale,
+        crate::session::Error::Timer(crate::sleep_timer::Error::InvalidDeadline) => {
+            Error::SleepRefused
+        }
+        crate::session::Error::WrongOwner | crate::session::Error::Ended => Error::TrackChanged,
+        crate::session::Error::NotLive => Error::NotActive,
+        _ => Error::Internal,
+    }
+}
+
 fn limits() -> Limits {
     const ONE: NonZeroU32 = NonZeroU32::MIN;
     Limits {
@@ -293,7 +317,7 @@ fn limits() -> Limits {
             history_blocks: NonZeroUsize::MIN,
             max_receivers: NonZeroUsize::MIN,
         },
-        // Timers and announcements are not offered here.
+        // Sleep uses one programme frame. A longer fade is refused.
         max_fade_frames: ONE,
         recovery_frames: ONE,
         max_announcements: NonZeroUsize::MIN,
@@ -505,6 +529,8 @@ struct Owner {
     board: Arc<Board>,
     /// Playbacks begun so far; the number of the latest one.
     instances: u64,
+    /// The timer accepted for one playback. Gone when that playback is replaced.
+    sleep: Option<AcceptedSleep>,
     /// What the position is compared with. Set whenever a playback begins, and
     /// with every seek, pause, resume and break.
     anchor: Anchor,
@@ -629,6 +655,65 @@ impl Owner {
         waits || self.opening.is_some()
     }
 
+    /// One programme frame of fade. `limits` allows no longer fade.
+    const SLEEP_FADE: NonZeroU32 = NonZeroU32::MIN;
+
+    /// The deadline is programme frames after the current frontier, not a file
+    /// position and not wall time. `instance` was read when the request was
+    /// accepted. A playback that has since been replaced is not scheduled.
+    fn sleep(&mut self, after_ms: u64, instance: u64) -> Result<u64, Error> {
+        if self.board.lock().view.instance != Some(instance) {
+            return Err(Error::TrackChanged);
+        }
+        let frames = after_ms
+            .checked_mul(FRAMES_PER_MS)
+            .ok_or(Error::SleepRefused)?;
+        let deadline = self
+            .session
+            .head()
+            .checked_add(frames)
+            .ok_or(Error::SleepRefused)?;
+        // The only fade that fits under the cap needs a start at or after head.
+        if deadline.checked_sub(u64::from(Self::SLEEP_FADE.get())) < Some(self.session.head()) {
+            return Err(Error::SleepRefused);
+        }
+        let owner = self.session.id();
+        let timer = self
+            .session
+            .schedule(owner, deadline, Self::SLEEP_FADE, None)
+            .map_err(sleep_error)?;
+        let generation = timer.get();
+        self.sleep = Some(AcceptedSleep {
+            instance,
+            owner,
+            timer,
+        });
+        self.board.set_sleep(instance, generation);
+        Ok(generation)
+    }
+
+    fn cancel_sleep(&mut self, timer: u64, instance: u64) -> Result<(), Error> {
+        if self.board.lock().view.instance != Some(instance) {
+            return Err(Error::TrackChanged);
+        }
+        let Some(accepted) = self.sleep else {
+            return Err(Error::SleepStale);
+        };
+        if accepted.instance != instance || accepted.timer.get() != timer {
+            return Err(Error::SleepStale);
+        }
+        if accepted.owner != self.session.id() {
+            self.sleep = None;
+            return Err(Error::TrackChanged);
+        }
+        self.session
+            .cancel_timer(accepted.owner, accepted.timer)
+            .map_err(sleep_error)?;
+        self.sleep = None;
+        self.board.clear_sleep();
+        Ok(())
+    }
+
     fn set_volume(&mut self, percent: Percent, from: VolumeFrom) {
         self.block.set_volume(percent);
         if self.active.is_none() {
@@ -671,6 +756,8 @@ impl Owner {
                 self.set_volume(percent, from);
                 Ok(())
             }
+            Command::Sleep { after_ms, instance } => self.sleep(after_ms, instance).map(|_| ()),
+            Command::CancelSleep { timer, instance } => self.cancel_sleep(timer, instance),
             Command::Repeat(repeat) => {
                 self.set_modes(Modes {
                     repeat,
@@ -748,6 +835,8 @@ impl Owner {
     /// the position it starts from.
     fn new_instance(&mut self, frame: u64) -> Option<u64> {
         self.instances += 1;
+        self.sleep = None;
+        self.board.clear_sleep();
         self.set_anchor(frame);
         Some(self.instances)
     }
@@ -1359,6 +1448,8 @@ impl Owner {
     }
 
     fn release(&mut self) {
+        self.sleep = None;
+        self.board.clear_sleep();
         self.forget_queue();
         self.active = None;
         self.decoded.clear();

@@ -32,6 +32,8 @@ cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
 cassist-engine player volume 40             # 0 to 100, heard after about 0.3 seconds
+cassist-engine player sleep 60000           # silence after 60 s of programme time
+cassist-engine player cancelsleep 17        # the number that sleep printed
 cassist-engine player repeat all            # the folder; or: one, off
 cassist-engine player shuffle on            # or: off
 cassist-engine player stop
@@ -51,6 +53,20 @@ slow, or if you turned network control off again and then restarted the computer
 not silent. The volume you had set is not overwritten, and counts again at the next start that can
 read it. Both numbers are only for the player's own volume: Cassist never raises the volume of a
 device by itself.
+
+`sleep MILLISECONDS` fades the playback that is current when the command is
+accepted to silence. The count is programme time rendered after acceptance, not
+wall time and not a position in the file. Pause does not move it, because this
+player renders no programme frames while paused. The fade is one programme
+frame, which is the longest this player allows. A delay of 0, or a delay that
+does not fit in programme frames, is refused with `sleep_refused` and changes
+nothing. Nothing playing is `not_playing`. On success the command prints one
+line, the timer generation, and no other field is added to an older command.
+`cancelsleep GENERATION` cancels that timer only while the same playback is
+still current. Another playback, a stop, or a generation that is not the
+current one is `sleep_stale` or `track_changed` and does not schedule or cancel
+anything else. This is the local command only. It does not change network
+control or claim that a speaker has gone quiet.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits

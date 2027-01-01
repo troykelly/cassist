@@ -57,6 +57,8 @@ pub(super) struct Shown {
     /// Changes with every block, so it wakes nobody by itself. A seek or
     /// a break counts in the view as well.
     pub(super) frame: u64,
+    /// Timer generation for `view.instance`. Not part of status: it wakes nobody.
+    pub(super) sleep: Option<u64>,
 }
 
 pub(super) struct Board {
@@ -71,6 +73,7 @@ impl Board {
             shown: Mutex::new(Shown {
                 view: View::STOPPED,
                 frame: 0,
+                sleep: None,
             }),
             changes: watch::Sender::new(false),
         }
@@ -121,6 +124,25 @@ impl Board {
                 shown.view.tags = tags;
             }
         });
+    }
+
+    /// Only while this playback is still the one being shown.
+    pub(super) fn set_sleep(&self, instance: u64, timer: u64) {
+        let mut shown = self.lock();
+        if shown.view.instance == Some(instance) {
+            shown.sleep = Some(timer);
+        }
+    }
+
+    pub(super) fn clear_sleep(&self) {
+        self.lock().sleep = None;
+    }
+
+    pub(in crate::local_player) fn sleep_timer(&self, instance: u64) -> Option<u64> {
+        let shown = self.lock();
+        (shown.view.instance == Some(instance))
+            .then_some(shown.sleep)
+            .flatten()
     }
 
     pub(super) fn status(&self, frames_per_ms: u64) -> Status {

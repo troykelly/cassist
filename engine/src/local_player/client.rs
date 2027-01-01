@@ -119,6 +119,9 @@ fn print(request: &Request, response: &Response) -> std::io::Result<()> {
             let _ = std::io::stderr().write_all(text.as_bytes());
         }
     }
+    if let Some(timer) = response.timer {
+        writeln!(stdout, "{timer}")?;
+    }
     if let Some(listing) = &response.listing {
         // Print paths from the library root, ready to pass to `play` or `list`.
         let prefix = match request {

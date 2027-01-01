@@ -39,6 +39,17 @@ impl SessionId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerId(u64);
 
+impl TimerId {
+    /// The process-local generation. Not a credential or a stable name.
+    pub(crate) fn get(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn from_wire(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 /// Identity for PCM from an approved local input, scoped to its session.
 ///
 /// The engine control layer must establish local provenance, rights and access
