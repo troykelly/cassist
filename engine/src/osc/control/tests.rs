@@ -552,3 +552,46 @@ fn a_bundle_waits_for_its_time() {
     let answers = take(&mut session, b"rubbish", &house);
     assert_eq!(shown(&answers), ["/cassist/error '' 'packet_invalid'"]);
 }
+
+#[test]
+fn bundles_due_together_keep_packet_and_element_order() {
+    let house = house();
+    let mut session = session();
+    let due = NOW + (1 << 32);
+
+    // OSC bundle elements execute in order. A second packet with the same
+    // timetag must remain after the first packet's complete element sequence.
+    take(
+        &mut session,
+        &bundle(
+            due,
+            &["/cassist/input/player/stop", "/cassist/input/player/play"],
+        ),
+        &house,
+    );
+    take(
+        &mut session,
+        &bundle(due, &["/cassist/input/player/pause"]),
+        &house,
+    );
+    assert!(house.done.lock().unwrap().is_empty());
+
+    run_due(&mut session, due, &house);
+    assert_eq!(
+        *house.done.lock().unwrap(),
+        [
+            Command::Transport {
+                input: "player".into(),
+                action: Transport::Stop,
+            },
+            Command::Transport {
+                input: "player".into(),
+                action: Transport::Play,
+            },
+            Command::Transport {
+                input: "player".into(),
+                action: Transport::Pause,
+            },
+        ]
+    );
+}
