@@ -49,7 +49,7 @@ final class LibraryBrowse {
         if (!canOpenDetail(selected)) return refused();
         busy = true;
         long own = ++generation;
-        return transport.send(new Request("library.detail", "{\"itemId\":\"" + selected.id() + "\"}",
+        return expose(transport.send(new Request("library.detail", "{\"itemId\":\"" + selected.id() + "\"}",
                 selected.provider(), selected.id(), null)).handle((value, error) -> {
                     synchronized (this) {
                         requireCurrent(own);
@@ -62,7 +62,7 @@ final class LibraryBrowse {
                         detailIds.remove(selected.id());
                         throw new java.util.concurrent.CompletionException(error);
                     }
-                });
+                }), own);
     }
 
     synchronized CompletableFuture<List<Provider>> providers() {
@@ -70,7 +70,7 @@ final class LibraryBrowse {
         clear();
         busy = true;
         long own = ++generation;
-        return transport.send(new Request("library.providers", "{}", null, null, null))
+        return expose(transport.send(new Request("library.providers", "{}", null, null, null))
                 .handle((value, error) -> {
                     synchronized (this) {
                         requireCurrent(own);
@@ -79,7 +79,7 @@ final class LibraryBrowse {
                         providers = checked(() -> decodeProviders(value));
                         return providers;
                     }
-                });
+                }), own);
     }
 
     synchronized CompletableFuture<Page> roots(Provider selected) {
@@ -113,8 +113,46 @@ final class LibraryBrowse {
         return page(null);
     }
 
-    synchronized long generation() { return generation; }
-    synchronized boolean current(long own) { return !closed && leaseLive.getAsBoolean() && own == generation; }
+    private synchronized boolean current(long own) { return !closed && leaseLive.getAsBoolean() && own == generation; }
+
+    synchronized <T> CompletableFuture<T> deliver(CompletableFuture<T> pending) {
+        if (pending.isCompletedExceptionally()) return pending;
+        long own = generation;
+        return expose(pending.thenApplyAsync(value -> { requireCurrent(own); return value; }), own);
+    }
+
+    private <T> CompletableFuture<T> expose(CompletableFuture<T> settlement, long own) {
+        var result = new CompletableFuture<T>() {
+            private boolean decided;
+
+            void publish(T value, Throwable error) {
+                synchronized (LibraryBrowse.this) {
+                    if (decided) return;
+                    decided = true;
+                }
+                if (error == null) complete(value);
+                else completeExceptionally(error);
+            }
+
+            @Override public boolean cancel(boolean interrupt) {
+                synchronized (LibraryBrowse.this) {
+                    if (decided || isDone()) return isCancelled();
+                    decided = true;
+                    if (current(own)) {
+                        generation++;
+                        clearPage(); // Keep scope for an explicit refresh, not the old cursor or rows.
+                        if (busy) {
+                            busy = false;
+                            transport.cancel();
+                        }
+                    }
+                }
+                return super.cancel(false);
+            }
+        };
+        settlement.whenComplete(result::publish);
+        return result;
+    }
 
     // A pane switch must call reset before using the same connection for new navigation.
     synchronized void reset() { generation++; clear(); transport.cancel(); }
@@ -136,7 +174,7 @@ final class LibraryBrowse {
         Request request = new Request(parent == null ? "library.roots" : "library.children",
                 (parent == null ? "{\"providerId\":\"" + provider : "{\"itemId\":\"" + parent) + "\""
                         + (after == null ? "}" : ",\"after\":\"" + after + "\"}"), provider, parent, after);
-        return transport.send(request).handle((value, error) -> {
+        return expose(transport.send(request).handle((value, error) -> {
             synchronized (this) {
                 requireCurrent(own);
                 busy = false;
@@ -148,7 +186,7 @@ final class LibraryBrowse {
                     throw new java.util.concurrent.CompletionException(failure);
                 }
             }
-        });
+        }), own);
     }
 
     private Page acceptPage(Request request, Map<String, Object> result) throws IOException {

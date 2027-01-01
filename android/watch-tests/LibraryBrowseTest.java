@@ -33,9 +33,52 @@ final class LibraryBrowseTest {
         reject(child); reject(browse.children(root)); reject(browse.more());
         browse.close(); reject(browse.providers()); check(wire.requests == 5);
         malformedContinuation();
+        cancelledContinuation();
+        cancelledDelivery();
         malformedRootsAndBack();
         artworkReferences();
         System.out.println("Library pane validation and fencing checks passed");
+    }
+
+    private static void cancelledContinuation() throws Exception {
+        Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
+        var old = openChildren(browse, wire);
+        var pending = browse.more();
+        check(pending.cancel(false));
+        wire.answer(children(I).replace(item(CHILD), item(P)).replace("\"next\"", "\"later\""));
+        check(pending.isCancelled());
+        int before = wire.requests;
+        reject(browse.more()); reject(browse.children(old));
+        var refreshed = browse.refresh();
+        check(wire.requests == before + 1 && wire.last.body().equals("{\"itemId\":\"" + I + "\"}"));
+        check(wire.cancels == 1);
+        wire.answer(children(I)); check(refreshed.join().more());
+    }
+
+    private static void cancelledDelivery() throws Exception {
+        Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
+        openChildren(browse, wire);
+        var delivery = browse.deliver(browse.more());
+        check(delivery.cancel(false) && wire.cancels == 1);
+        wire.answer(children(I).replace(item(CHILD), item(P)).replace("\"next\"", "\"later\""));
+        check(delivery.isCancelled());
+        reject(browse.more());
+        var refresh = browse.refresh(); wire.answer(children(I)); check(refresh.join().more());
+
+        var obsolete = browse.deliver(browse.more());
+        var late = wire.reply;
+        browse.reset();
+        openChildren(browse, wire);
+        var current = browse.deliver(browse.more());
+        int before = wire.requests;
+        check(obsolete.cancel(false) && wire.cancels == 2 && wire.requests == before);
+        late.complete(WatchJson.parse(children(I)));
+        wire.answer(children(I).replace(item(CHILD), item(P)).replace("\"next\"", "\"later\""));
+        check(current.join().more());
+        var next = browse.more();
+        check(wire.last.after().equals("later") && wire.requests == before + 1);
+        wire.answer("{\"providerId\":\"" + P + "\",\"itemId\":\"" + I + "\",\"items\":[],\"nextCursor\":null}");
+        check(!next.join().more());
     }
 
     private static void artworkReferences() throws Exception {
