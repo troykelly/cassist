@@ -98,6 +98,15 @@ stall | hang)
     while attended; do /usr/bin/sleep 0.2; done
     exit 0
     ;;
+gated)
+    part || exit 1
+    while attended; do
+        [ -f "$dir/decoder-go" ] && break
+        /usr/bin/sleep 0.05
+    done
+    part || exit 1
+    exit 0
+    ;;
 late-start)
     for turn in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         attended || exit 1
@@ -227,6 +236,24 @@ impl Rig {
             bytes.extend(right.to_le_bytes());
         }
         fs::write(path, bytes).unwrap();
+    }
+
+    /// Both channels hold one value, so a fade is only the envelope.
+    fn constant(&self, frames: u64, sample: f32) -> Track {
+        let path = self.0.join("constant");
+        let mut bytes = Vec::new();
+        let raw = sample.to_le_bytes();
+        for _ in 0..frames {
+            bytes.extend(raw);
+            bytes.extend(raw);
+        }
+        fs::write(&path, bytes).unwrap();
+        Track {
+            file: File::open(path).unwrap(),
+            format: Format::Flac,
+            label: "constant".into(),
+            origin: None,
+        }
     }
 
     /// Opens below the rig. The real one is tested with the whole server.
@@ -1007,6 +1034,221 @@ fn sleep_survives_the_automatic_advance_to_the_next_file() {
     assert_ne!(second, first);
     assert_eq!(player.cancel_sleep(timer, second), Ok(()));
     player.stop().unwrap();
+    rig.assert_no_children();
+}
+
+/// One gated constant, held until a 202 ms sleep is accepted, then released.
+/// The caller drains to 192 ms before the decoder's second part.
+struct GatedFade {
+    rig: Rig,
+    player: Player,
+    speaker: Speaker,
+    instance: u64,
+    timer: u64,
+}
+
+fn gated_fade() -> GatedFade {
+    let rig = Rig::new();
+    rig.mode("decoder", "gated");
+    let player = rig.player(STEADY);
+    let speaker = Speaker::open(&rig);
+    let held = player.hold_after(Order::Play(rig.constant(20_000, 0.5)));
+    let instance = player.status().instance.expect("playback");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 202,
+            instance,
+        })
+        .unwrap();
+    drop(held);
+    let timer = finish(&mut sleep)
+        .expect("owner")
+        .expect("sleep")
+        .expect("generation");
+    GatedFade {
+        rig,
+        player,
+        speaker,
+        instance,
+        timer,
+    }
+}
+
+/// Reads whatever is already published while waiting for 192 ms. A small FIFO
+/// would otherwise fill at 9 216 frames and stop the owner short of that mark.
+fn drain_until_192(speaker: &mut Speaker, player: &Player) -> Vec<(i16, i16)> {
+    let wait = Instant::now() + HANG;
+    let mut heard = Vec::new();
+    while player.status().rendered_position_ms != 192 {
+        loop {
+            while let Some(sample) = take_raw(speaker) {
+                heard.push(sample);
+                assert!(heard.len() <= 9_216, "more than the first rendered part");
+            }
+            if !speaker.receive() {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < wait,
+            "192 ms was not published: {}",
+            describe(player)
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    heard
+}
+
+/// The constant file is not an index, so the shared decoder never reads it.
+/// A gated decoder reads one part, 80 000 bytes. That is 10 000 input frames
+/// at two channels of f32. Nine full 1 024-frame blocks are rendered, 9 216,
+/// and the remaining 784 stay held until the next part. It then waits until
+/// `decoder-go` and reads the other part. The file is 20 000 frames, so the
+/// second part ends it. Sleep is 202 ms (9 696 frames): unity through
+/// frame 8 735, the fade through 9 215. Cancel is ordered at the published
+/// 192 ms (9 216 frames), where the gain is 0.5.
+#[test]
+fn cancel_during_the_fade_ramps_back_to_unity() {
+    let GatedFade {
+        rig,
+        player,
+        mut speaker,
+        instance,
+        timer,
+    } = gated_fade();
+    let mut raw = drain_until_192(&mut speaker, &player);
+    assert_eq!(player.cancel_sleep(timer, instance), Ok(()));
+    fs::write(rig.0.join("decoder-go"), b"\n").unwrap();
+    raw.extend(drain_raw_until(
+        &mut speaker,
+        &player,
+        State::Stopped,
+        20_000 - raw.len(),
+    ));
+    assert_eq!(raw.len(), 20_000, "the file was not heard whole");
+    let full = (0.5f32 * 32_768.0).round() as i16;
+    let sample = |gain: f32| (0.5 * gain * 32_768.0).round() as i16;
+    for (index, pair) in raw.iter().enumerate() {
+        let expected = if index < 8_736 {
+            full
+        } else if index < 9_216 {
+            sample(1.0 - (index - 8_736) as f32 / 960.0)
+        } else if index < 10_176 {
+            sample(0.5 + (index - 9_216) as f32 * 0.5 / 960.0)
+        } else {
+            full
+        };
+        assert_eq!(pair.0, expected, "left {index}");
+        assert_eq!(pair.1, expected, "right {index}");
+    }
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+/// Stop while the first decoder is still gated, so its recovery has not been
+/// played out. The old speaker is dropped. The new file's gate is opened at
+/// once. The first part is 10 000 input frames, but only 9 216 are rendered
+/// before the gate, with 784 held. Waiting for 10 000 rendered frames before
+/// the release would stall. Every frame of the stopped file is the
+/// constant, not the old ramp.
+#[test]
+fn a_new_playback_after_cancel_starts_at_full_scale() {
+    let GatedFade {
+        rig,
+        player,
+        mut speaker,
+        instance,
+        timer,
+    } = gated_fade();
+    // The prefix is only drained so the FIFO cannot fill. It is not the new file.
+    let _ = drain_until_192(&mut speaker, &player);
+    assert_eq!(player.cancel_sleep(timer, instance), Ok(()));
+    player.stop().unwrap();
+    drop(speaker);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.constant(20_000, 0.5)).unwrap();
+    let fresh = player.status().instance.expect("fresh");
+    assert_ne!(fresh, instance);
+    fs::write(rig.0.join("decoder-go"), b"\n").unwrap();
+    let raw = drain_raw_until(&mut speaker, &player, State::Stopped, 20_000);
+    assert_eq!(raw.len(), 20_000, "the new file was not heard whole");
+    let full = (0.5f32 * 32_768.0).round() as i16;
+    assert_eq!(full, 16_384);
+    assert!(
+        raw.iter().all(|pair| *pair == (full, full)),
+        "the new playback inherited the recovery"
+    );
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+/// Recovery from the midpoint cancel is 960 frames, and a new fade is another
+/// 960. 39 ms is 1 872 frames, so its fade would start during recovery.
+/// 40 ms is 1 920 frames, so its fade starts as recovery ends.
+#[test]
+fn a_rearm_during_recovery_needs_forty_milliseconds() {
+    let GatedFade {
+        rig,
+        player,
+        mut speaker,
+        instance,
+        timer,
+    } = gated_fade();
+    let mut raw = drain_until_192(&mut speaker, &player);
+    // The position can be published before this read catches the FIFO, so the
+    // prefix may be shorter than 9 216. What remains is in the terminal drain.
+    assert!(raw.len() <= 9_216, "more than the first rendered part");
+    assert_eq!(player.cancel_sleep(timer, instance), Ok(()));
+    assert_eq!(player.sleep(39, instance), Err(Error::SleepRefused));
+    let again = player.sleep(40, instance).expect("40 ms");
+    assert_ne!(again, timer);
+    fs::write(rig.0.join("decoder-go"), b"\n").unwrap();
+    // Recovery is 960 frames and the accepted fade is another 960, so silence
+    // starts at frame 11 136. The rest of the file is not part of that proof.
+    raw.extend(drain_raw_until(
+        &mut speaker,
+        &player,
+        State::Stopped,
+        11_136 - raw.len(),
+    ));
+    assert_eq!(
+        raw.len(),
+        11_136,
+        "recovery and the new fade were not both heard"
+    );
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+/// An explicit play while the fade is still running retires that session.
+/// The next file is the constant, not the fade that was never cancelled.
+#[test]
+fn play_during_the_fade_starts_the_next_file_at_full_scale() {
+    let GatedFade {
+        rig,
+        player,
+        mut speaker,
+        instance,
+        ..
+    } = gated_fade();
+    let _ = drain_until_192(&mut speaker, &player);
+    // Opening a speaker removes the FIFO. Keep this reader until play has
+    // returned, or the owner can block on the old pipe and never finish.
+    let fresh = Speaker::open(&rig);
+    player.play(rig.constant(20_000, 0.5)).unwrap();
+    drop(speaker);
+    let mut speaker = fresh;
+    let fresh = player.status().instance.expect("fresh");
+    assert_ne!(fresh, instance);
+    fs::write(rig.0.join("decoder-go"), b"\n").unwrap();
+    let raw = drain_raw_until(&mut speaker, &player, State::Stopped, 20_000);
+    let full = (0.5f32 * 32_768.0).round() as i16;
+    assert_eq!(raw.len(), 20_000);
+    assert!(raw.iter().all(|pair| *pair == (full, full)));
+    assert_eq!(player.status().error, None);
     rig.assert_no_children();
 }
 

@@ -313,9 +313,9 @@ fn limits() -> Limits {
             history_blocks: NonZeroUsize::MIN,
             max_receivers: NonZeroUsize::MIN,
         },
-        // Sleep fades across 20 ms. Recovery is one frame, the shortest restore.
+        // Sleep fades across 20 ms, and a cancel restores across the same 20 ms.
         max_fade_frames: NonZeroU32::new(20 * SAMPLE_RATE / 1000).expect("fade"),
-        recovery_frames: ONE,
+        recovery_frames: NonZeroU32::new(20 * SAMPLE_RATE / 1000).expect("fade"),
         max_announcements: NonZeroUsize::MIN,
         max_clip_frames: NonZeroUsize::MIN,
         attack_frames: ONE,
@@ -787,6 +787,11 @@ impl Owner {
 
     fn play(&mut self, track: Track) {
         self.end_sleep();
+        // Recovery would fade this playback. A transparent timer needs no new
+        // session. Automatic advance does not come through here.
+        if !self.session.timer_transparent() && self.retire_session().is_err() {
+            return;
+        }
         self.forget_queue();
         self.show(&track.label, None, 0);
         let old = self.active.take();
@@ -800,6 +805,9 @@ impl Owner {
 
     fn play_folder(&mut self, folder: Folder) {
         self.end_sleep();
+        if !self.session.timer_transparent() && self.retire_session().is_err() {
+            return;
+        }
         self.forget_queue();
         let (_, start_ms) = folder.start;
         let queue = Queue::new(folder, self.modes);
@@ -851,6 +859,31 @@ impl Owner {
                 && self.session.state() == crate::session::State::Live
             {
                 let _ = self.session.cancel_timer(accepted.owner, accepted.timer);
+            }
+        }
+    }
+
+    /// Drops a live session after its timer was cancelled, at the frontier it
+    /// had already published. The replacement starts there with unity gain.
+    /// Automatic advance does not call this. Failure reports itself once.
+    fn retire_session(&mut self) -> Result<(), Error> {
+        if self.session.state() != crate::session::State::Live {
+            return Ok(());
+        }
+        let head = self.session.head();
+        match Session::new(limits(), head) {
+            Ok(session) => {
+                self.session = session;
+                Ok(())
+            }
+            Err(_) => {
+                // Do not call `fail`: it retires the session and would recurse.
+                self.release();
+                self.board.update(|shown| {
+                    shown.view.state = State::Failed;
+                    shown.view.error = Some(Error::Internal);
+                });
+                Err(Error::Internal)
             }
         }
     }
@@ -1476,6 +1509,8 @@ impl Owner {
 
     fn stop(&mut self) {
         self.end();
+        // The timer is cancelled. The session stays until the next explicit
+        // play replaces it, so stop and play do not build two sessions.
         self.board.update(|shown| {
             shown.view.skipped = 0;
             shown.view.last_skipped = None;
@@ -1501,6 +1536,8 @@ impl Owner {
     }
 
     fn fail(&mut self, error: Error) {
+        // `release` cancelled the timer. Nothing more plays on this session,
+        // so its recovery does not need a replacement session.
         self.release();
         self.board.update(|shown| {
             shown.view.state = State::Failed;
