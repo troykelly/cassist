@@ -1249,19 +1249,15 @@ mod tests {
                 .is_ok());
             drop(player);
             is_running.recv_timeout(Duration::from_secs(20)).unwrap();
-            // Hold waits forever. Drop waits END_LIMIT (4 s) and then returns
-            // without joining, so a budget under that names the stop instead of
-            // waiting it out. The release is on its own thread: a stop that
-            // wrongly waits still ends.
-            let release_held = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                drop(held);
-            });
+            // Hold blocks on `release` until this sender is dropped. Drop of the
+            // player waits at most END_LIMIT (4 s): a timeout means the owner is
+            // still there, so it returns without joining. That bounds a stop
+            // that wrongly waits. A panic here drops `held` as well.
             let memory = Arc::new(Memory::new(scratch.0.clone(), None));
             let stopped =
                 finish_stop(shared, memory, Instant::now() + Duration::from_millis(50)).await;
+            drop(held);
             assert_eq!(stopped, Err("shutdown_incomplete"));
-            release_held.join().unwrap();
         });
     }
 
