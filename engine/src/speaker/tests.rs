@@ -202,8 +202,6 @@ const CLIMB: u64 = 30_000;
 /// speed, on a computer whose clock began at its own moment too.
 struct Imitation {
     stream: Stream,
-    /// Local time of the last packet that was kept. A refused packet leaves it.
-    kept_at: Option<u64>,
     /// Local time minus the player's time.
     ahead: i64,
     card_began: i64,
@@ -227,9 +225,9 @@ impl Imitation {
                 speed: Speed::new(SAMPLE_RATE),
                 filter: Filter::new(),
                 fade: Fade::default(),
+                kept_at: None,
             },
             ahead,
-            kept_at: None,
             card_began,
             frame_ns: 1e9 / 48_000.0 / (1.0 + card_ppm / 1e6),
             written: 0,
@@ -251,28 +249,6 @@ impl Imitation {
 
     fn insert(&mut self, bytes: &[u8]) {
         self.stream.buffer.insert(&Packet::parse(bytes).unwrap());
-    }
-
-    /// Same rule as one turn: only a taken packet moves when the last one was kept.
-    fn take(&mut self, bytes: &[u8], now: u64) -> bool {
-        let taken = self.stream.take(&Packet::parse(bytes).unwrap(), now);
-        if taken {
-            self.kept_at = Some(now);
-        }
-        taken
-    }
-
-    fn forget_if_quiet(&mut self, now: u64) {
-        let Some(kept) = self.kept_at else {
-            return;
-        };
-        if now.saturating_sub(kept) < 2 * REACH_NS as u64 {
-            return;
-        }
-        self.kept_at = None;
-        self.stream.buffer.clear();
-        self.stream.cursor = None;
-        self.stream.fade.reset();
     }
 
     /// Writes what the card needs until 170 ms after this time of the player.
@@ -703,22 +679,26 @@ fn music_returns_when_the_timestamp_wraps_back_inside_reach() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
     speaker.ask(&responder, 0);
-    assert!(speaker.take(&packet_at(0), 0));
+    assert!(speaker
+        .stream
+        .take(&Packet::parse(&packet_at(0)).unwrap(), 0));
     let first = TIMELINE.timestamp;
     assert!(speaker.stream.buffer.frame(first).is_some());
     // One reach later the old frame is still the stream.
     let quiet = REACH_NS as u64;
-    speaker.forget_if_quiet(quiet);
+    speaker.stream.forget_if_quiet(quiet);
     assert!(speaker.stream.buffer.frame(first).is_some());
     // A day later the timestamp looks 16 frames behind. The old frame is gone
     // before the new packets arrive, and those play.
     let now = INTERVALS * 5 * MS;
-    speaker.forget_if_quiet(now);
+    speaker.stream.forget_if_quiet(now);
     assert!(speaker.stream.buffer.frame(first).is_none());
     assert!(speaker.stream.cursor.is_none());
     speaker.ask(&responder, now as i64);
     for next in INTERVALS..INTERVALS + 20 {
-        assert!(speaker.take(&packet_at(next), now));
+        assert!(speaker
+            .stream
+            .take(&Packet::parse(&packet_at(next)).unwrap(), now));
     }
     let mut block = [0; BLOCK_BYTES];
     let heard = (now + LEAD_NS + 10 * MS) as i64;
@@ -738,18 +718,22 @@ fn a_packet_still_inside_one_reach_is_kept() {
     let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
     assert_eq!(speaker.stream.earlier_ns, 0);
     speaker.ask(&responder, 0);
-    assert!(speaker.take(&packet_at(28), MS));
+    assert!(speaker
+        .stream
+        .take(&Packet::parse(&packet_at(28)).unwrap(), MS));
     let frame = TIMELINE
         .timestamp
         .wrapping_add(28 * PACKET_FRAMES as u32)
         .wrapping_add(48);
     assert!(speaker.stream.buffer.frame(frame).is_some());
     speaker.ask(&responder, (MS + REACH_NS as u64) as i64);
-    speaker.forget_if_quiet(MS + REACH_NS as u64);
+    speaker.stream.forget_if_quiet(MS + REACH_NS as u64);
     let mut bad = packet_at(29);
     bad[1] = 0;
-    assert!(!speaker.take(&bad, MS + REACH_NS as u64));
-    assert_eq!(speaker.kept_at, Some(MS));
+    assert!(!speaker
+        .stream
+        .take(&Packet::parse(&bad).unwrap(), MS + REACH_NS as u64));
+    assert_eq!(speaker.stream.kept_at, Some(MS));
     assert!(speaker.stream.buffer.frame(frame).is_some());
 }
 

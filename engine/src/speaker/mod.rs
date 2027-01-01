@@ -167,6 +167,8 @@ struct Stream {
     speed: Speed,
     filter: Filter,
     fade: Fade,
+    /// Local time of the last packet that was kept. A refused packet leaves it.
+    kept_at: Option<u64>,
 }
 
 /// What the owner is told while it plays, from best to worst. Only up to 10 ms is it
@@ -200,7 +202,26 @@ impl Stream {
                 .checked_sub(now)
                 .is_some_and(|wait| (0..REACH_NS).contains(&wait))
         });
-        soon && self.buffer.insert(packet)
+        let taken = soon && self.buffer.insert(packet);
+        if taken {
+            self.kept_at = Some(now);
+        }
+        taken
+    }
+
+    /// A quiet stretch longer than twice the reach is another stretch of the
+    /// stream, even when the timestamp has wrapped back inside it.
+    fn forget_if_quiet(&mut self, now: u64) {
+        let Some(kept) = self.kept_at else {
+            return;
+        };
+        if now.saturating_sub(kept) < 2 * REACH_NS as u64 {
+            return;
+        }
+        self.kept_at = None;
+        self.buffer.clear();
+        self.cursor = None;
+        self.fade.reset();
     }
 
     /// The place in the stream that is due at local time `heard`.
@@ -306,8 +327,6 @@ struct Speaker {
     start_at: u64,
     /// When to look for the way to the player again. Put off by all music taken.
     rejoin_at: u64,
-    /// Local time of the last packet that was kept, on either path.
-    kept_at: Option<u64>,
     /// What was reported last, so that each change is reported once.
     reported: &'static str,
     /// Since when a better word about the time would be true, and the worst since then.
@@ -339,13 +358,13 @@ impl Speaker {
                 speed: Speed::new(SAMPLE_RATE),
                 filter: Filter::new(),
                 fade: Fade::default(),
+                kept_at: None,
             },
             playing: None,
             ask_at: 0,
             look_at: 0,
             start_at: 0,
             rejoin_at: REJOIN_AFTER,
-            kept_at: None,
             reported: "",
             better_since: None,
         })
@@ -376,7 +395,7 @@ impl Speaker {
         let now_later = self.clock.now()?;
         // Before any packet of this turn. One reach still has a packet that was
         // sent a full reach ahead. Twice the reach is the next bound.
-        self.forget_if_quiet(now_later);
+        self.stream.forget_if_quiet(now_later);
         self.take_music(now_later);
         self.take_repeated(now_later);
         self.ask_again(now);
@@ -451,27 +470,11 @@ impl Speaker {
         }
     }
 
-    /// A quiet stretch longer than twice the reach is another stretch of the
-    /// stream, even when the timestamp has wrapped back inside it.
-    fn forget_if_quiet(&mut self, now: u64) {
-        let Some(kept) = self.kept_at else {
-            return;
-        };
-        if now.saturating_sub(kept) < 2 * REACH_NS as u64 {
-            return;
-        }
-        self.kept_at = None;
-        self.stream.buffer.clear();
-        self.stream.cursor = None;
-        self.stream.fade.reset();
-    }
-
     fn take_music(&mut self, now: u64) {
         for _ in 0..MAX_DATAGRAMS {
             match self.music.receive_packet() {
                 Ok(Some(Ok(packet))) => {
                     if self.stream.take(&packet, now) {
-                        self.kept_at = Some(now);
                         self.rejoin_at = now + REJOIN_AFTER;
                     }
                 }
@@ -490,9 +493,7 @@ impl Speaker {
                 break;
             };
             if let Ok(packet) = Packet::parse(&bytes[..length]) {
-                if self.stream.take(&packet, now) {
-                    self.kept_at = Some(now);
-                }
+                self.stream.take(&packet, now);
             }
         }
     }
