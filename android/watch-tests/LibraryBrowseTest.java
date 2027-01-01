@@ -11,9 +11,12 @@ final class LibraryBrowseTest {
     private static final String CHILD = "CDEFGHIJKLMNOPQRSTUVWX";
     private static final class Wire implements LibraryBrowse.Transport {
         int requests, cancels;
+        boolean refuse, failImmediately;
         LibraryBrowse.Request last;
         CompletableFuture<Map<String, Object>> reply;
         public CompletableFuture<Map<String, Object>> send(LibraryBrowse.Request request) {
+            if (refuse) return null;
+            if (failImmediately) return CompletableFuture.failedFuture(new java.io.IOException("Synthetic page error"));
             last = request; requests++; return reply = new CompletableFuture<>();
         }
         public void cancel() { cancels++; }
@@ -34,11 +37,32 @@ final class LibraryBrowseTest {
         reject(child); reject(browse.children(root)); reject(browse.more());
         browse.close(); reject(browse.providers()); check(wire.requests == 5);
         malformedContinuation();
+        localRefusal();
         cancelledContinuation();
         cancelledDelivery();
         malformedRootsAndBack();
         artworkReferences();
         System.out.println("Library pane validation and fencing checks passed");
+    }
+
+    private static void localRefusal() throws Exception {
+        Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
+        var child = openChildren(browse, wire);
+        int before = wire.requests;
+        wire.refuse = true;
+        reject(browse.refresh()); reject(browse.more()); reject(browse.children(child));
+        reject(browse.providers()); reject(browse.back());
+        check(wire.requests == before);
+        wire.refuse = false;
+        var nested = browse.children(child);
+        check(wire.last.body().equals("{\"itemId\":\"" + CHILD + "\"}"));
+        wire.answer(children(CHILD)); check(nested.isDone()); nested.join();
+        wire.failImmediately = true;
+        reject(browse.back()); // A failed future is still admission, unlike refusal.
+        wire.failImmediately = false;
+        var refresh = browse.refresh();
+        check(wire.last.body().equals("{\"itemId\":\"" + I + "\"}"));
+        wire.answer(children(I)); check(refresh.isDone() && refresh.join().more());
     }
 
     private static void cancelledContinuation() throws Exception {

@@ -28,10 +28,10 @@ final class DetailWatchRecoveryTest {
 
     public static void main(String[] args) throws Exception {
         for (Scenario scenario : Scenario.values()) new Script(scenario).run();
-        System.out.println("Detail recovery and cancelled browse credit checks passed");
+        System.out.println("Detail recovery and navigation admission checks passed");
     }
 
-    private enum Scenario { BROWSE, CANCEL, UNSENT_EDIT, CANCEL_THEN_BACK, CANCEL_THEN_PROVIDERS }
+    private enum Scenario { BROWSE, CANCEL, UNSENT_EDIT, CANCEL_THEN_BACK, CANCEL_THEN_PROVIDERS, EDIT_THEN_BACK }
 
     private static final class Deadline extends FutureTask<Void> implements ScheduledFuture<Void> {
         Deadline() { super(() -> null); }
@@ -61,7 +61,7 @@ final class DetailWatchRecoveryTest {
             guard.settle(oldLease, true);
             try { watch.run(true, "engine", ignored -> {}); }
             finally { release.complete(null); }
-            check(step == (checksCancelledCredit() ? 10 : 11) && sent.isEmpty(), "unexpected final wire activity");
+            check(step == (scenario == Scenario.EDIT_THEN_BACK ? 13 : checksCancelledCredit() ? 10 : 11) && sent.isEmpty(), "unexpected final wire activity");
         }
 
         private boolean checksCancelledCredit() {
@@ -69,7 +69,7 @@ final class DetailWatchRecoveryTest {
         }
 
         @Override public String read() throws IOException {
-            if (checksCancelledCredit() && step >= 4) return cancelCredit();
+            if ((checksCancelledCredit() || scenario == Scenario.EDIT_THEN_BACK) && step >= 4) return navigationCredit();
             return switch (step++) {
                 case 0 -> "{\"type\":\"hello\",\"version\":1,\"engineInstance\":\"engine\",\"connectionId\":\"" + LIST + "\",\"binding\":\"direct_tls\",\"maxInFlight\":1}";
                 case 1 -> { request(1, "engine.capabilities", "{}"); yield result(1, CAP); }
@@ -144,10 +144,11 @@ final class DetailWatchRecoveryTest {
             };
         }
 
-        private String cancelCredit() throws IOException {
+        private String navigationCredit() throws IOException {
             String scope = "{\"itemId\":\"" + ROOT + "\"}";
             String children = "{\"providerId\":\"" + PROVIDER + "\",\"itemId\":\"" + ROOT + "\",\"items\":[],\"nextCursor\":\"next\"}";
             var pane = watch.library();
+            if (scenario == Scenario.EDIT_THEN_BACK && step >= 7) return editCredit(pane, scope, children);
             return switch (step++) {
                 case 4 -> {
                     ack(OLD, 0);
@@ -189,6 +190,46 @@ final class DetailWatchRecoveryTest {
             };
         }
 
+        private String editCredit(LibraryBrowse pane, String scope, String children) throws IOException {
+            String roots = "{\"providerId\":\"" + PROVIDER + "\"}";
+            return switch (step++) {
+                case 7 -> {
+                    check(page.orTimeout(3, TimeUnit.SECONDS).join().more(), "missing child cursor");
+                    check(watch.acknowledgeUncertainty(), "initial recovery refused");
+                    edit = watch.edit(original, "row", null, true);
+                    check(receive().startsWith("{\"type\":\"request\",\"id\":7,\"op\":\"session.command\","), "missing edit");
+                    check(pane.back().isCompletedExceptionally(), "Back admitted during edit");
+                    check(pane.providers().isCompletedExceptionally(), "provider change admitted during edit");
+                    check(sent.isEmpty() && !edit.isDone(), "edit credit disturbed");
+                    yield "{\"type\":\"error\",\"id\":7,\"code\":\"forbidden\"}";
+                }
+                case 8 -> {
+                    check(edit.orTimeout(3, TimeUnit.SECONDS).join().state().equals("rejected"), "lost edit outcome");
+                    page = pane.more();
+                    check(!page.isDone(), "refused navigation discarded child cursor");
+                    request(8, "library.children", "{\"itemId\":\"" + ROOT + "\",\"after\":\"next\"}");
+                    yield result(8, children.replace("next\"}", "later\"}"));
+                }
+                case 9 -> {
+                    check(page.orTimeout(3, TimeUnit.SECONDS).join().more(), "child continuation failed");
+                    page = pane.refresh(); request(9, "library.children", scope);
+                    yield result(9, children);
+                }
+                case 10 -> {
+                    check(page.orTimeout(3, TimeUnit.SECONDS).join().more(), "lost refresh scope");
+                    page = pane.back(); request(10, "library.roots", roots);
+                    yield "{\"type\":\"error\",\"id\":10,\"code\":\"not_found\"}";
+                }
+                case 11 -> {
+                    check(page.isCompletedExceptionally() && pane.back().isCompletedExceptionally(), "admitted failure did not retain roots");
+                    page = pane.refresh(); request(11, "library.roots", roots);
+                    yield result(11, "{\"providerId\":\"" + PROVIDER + "\",\"items\":[],\"nextCursor\":null}");
+                }
+                case 12 -> { check(page.orTimeout(3, TimeUnit.SECONDS).join().items().isEmpty(), "roots recovery failed"); yield null; }
+                default -> throw new AssertionError("unexpected read");
+            };
+        }
+
         @Override public String sessions(List<String> ids) { return ids.contains("id") ? "id" : null; }
         @Override public void detail(SessionWatch.Detail snapshot) {
             if (original == null) original = snapshot;
@@ -205,14 +246,19 @@ final class DetailWatchRecoveryTest {
             if (scenario == Scenario.UNSENT_EDIT && text.startsWith("{\"type\":\"cancel\"")) release.orTimeout(5, TimeUnit.SECONDS).join();
         }
 
-        private void expect(String expected) throws IOException {
+        private String receive() throws IOException {
             try {
                 String actual = sent.poll(3, TimeUnit.SECONDS);
-                check(expected.equals(actual), "expected " + expected + "; got " + actual);
+                check(actual != null, "missing outgoing frame at step " + step);
+                return actual;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException(e);
             }
+        }
+        private void expect(String expected) throws IOException {
+            String actual = receive();
+            check(expected.equals(actual), "expected " + expected + "; got " + actual);
         }
         private void request(int id, String op, String body) throws IOException {
             expect("{\"type\":\"request\",\"id\":" + id + ",\"op\":\"" + op + "\",\"timeoutMs\":5000,\"body\":" + body + "}");

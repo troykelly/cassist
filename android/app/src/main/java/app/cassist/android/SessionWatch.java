@@ -66,9 +66,6 @@ final class SessionWatch {
     private final LibraryBrowse library = new LibraryBrowse(new LibraryBrowse.Transport() {
         @Override public CompletableFuture<Map<String, Object>> send(LibraryBrowse.Request request) { return browse(request); }
         @Override public void cancel() { cancelBrowse(); }
-        @Override public boolean awaitingCancelledRead() {
-            synchronized (transmit) { return pending != null && pending.cancelled; }
-        }
     }, this::leaseLive);
     private boolean libraryReady;
     private volatile boolean retired;
@@ -259,8 +256,7 @@ final class SessionWatch {
     private CompletableFuture<Map<String, Object>> browse(LibraryBrowse.Request request) {
         synchronized (transmit) {
             if (!libraryReady || retired || !socket.isOpen() || !live.getAsBoolean() || pending != null || requestId == MAX_SEQUENCE) {
-                var refused = new CompletableFuture<Map<String, Object>>();
-                refused.completeExceptionally(new End("unavailable")); return refused;
+                return null; // No reservation: the pane must keep its current navigation state.
             }
             Pending job = new Pending(++requestId, elapsed.getAsLong());
             pending = job;
