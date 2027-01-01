@@ -882,16 +882,24 @@ fn take_raw(speaker: &mut Speaker) -> Option<(i16, i16)> {
 
 #[test]
 fn sleep_fades_the_commanded_playback_and_the_session_ends() {
+    const FRAMES: u64 = 96_000;
     const FADE: u64 = 960;
     let rig = Rig::new();
     let player = rig.player(STEADY);
     let mut speaker = Speaker::open(&rig);
     // Hold before the first render. The session frontier is 0, and `sleep` adds
     // its second to that frontier. The second includes the 960-frame fade.
+    // `order` only queues: waiting here would deadlock on the hold.
     let held = player.hold_after(Order::Play(rig.track(FRAMES)));
     let instance = player.status().instance.expect("playback");
-    player.sleep(1_000, instance).unwrap();
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance,
+        })
+        .unwrap();
     drop(held);
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
     let silence_at = 48_000u64;
     let mut heard = Vec::new();
     let wait = Instant::now() + HANG;
