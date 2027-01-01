@@ -553,10 +553,7 @@ final class DirectLocalSession implements AutoCloseable {
         if (active == null || !active.browse) return unavailable();
         var library = active.watch.library();
         synchronized (library) {
-            var pending = request.apply(library);
-            long generation = library.generation();
-            return pending.thenComposeAsync(result -> library.current(generation) && active.watch.leaseLive() ?
-                    CompletableFuture.completedFuture(result) : unavailable());
+            return library.deliver(request.apply(library));
         }
     }
 
