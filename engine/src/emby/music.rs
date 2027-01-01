@@ -202,7 +202,11 @@ impl Client {
             };
             url.query_pairs_mut()
                 .append_pair("IncludeItemTypes", query_kind);
-            let result: wire::Envelope = self.get(&url, &self.token, MAX_BODY).await?;
+            let result = self
+                .get_with(&url, &self.token, MAX_BODY, |body| {
+                    wire::Envelope::decode_page(body, page.limit as usize)
+                })
+                .await?;
             let end = result.end_offset(page)?;
             wire::validate_items(&result.items, &self.server)?;
             for row in &result.items {

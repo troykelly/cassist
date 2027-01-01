@@ -191,9 +191,7 @@ impl Library {
             check_path(path)?;
         }
         let directory = self.open_beneath(path, OFlag::O_DIRECTORY)?;
-        let mut listing = scan(&directory, true)?;
-        listing.sort_for_playing();
-        Ok(listing)
+        scan(&directory, true, natural_order)
     }
 
     pub(super) fn track(&self, path: &str) -> Result<Track, &'static str> {
@@ -207,12 +205,7 @@ impl Library {
             check_path(path)?;
         }
         let directory = self.open_beneath(path.unwrap_or("."), OFlag::O_DIRECTORY)?;
-        let mut listing = scan(&directory, true)?;
-        listing
-            .entries
-            .sort_unstable_by(|left, right| left.name.cmp(&right.name));
-        listing.limit();
-        Ok(listing)
+        scan(&directory, true, str::cmp)
     }
 
     fn regular(&self, file: File, format: Format, path: &str) -> Result<Track, &'static str> {
@@ -281,8 +274,7 @@ fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>)
         }
         false => None,
     };
-    let mut listing = scan(directory, false)?;
-    listing.sort_for_playing();
+    let mut listing = scan(directory, false, natural_order)?;
     let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
     if names.is_empty() {
         return Err("nothing_playable");
@@ -321,7 +313,11 @@ fn category(error: Errno) -> &'static str {
 
 /// Reads a directory already opened, never its name again. Leaves out what is
 /// neither playable nor, if they are wanted, a directory.
-fn scan(directory: &File, directories: bool) -> Result<Listing, &'static str> {
+fn scan(
+    directory: &File,
+    directories: bool,
+    order: impl Fn(&str, &str) -> cmp::Ordering,
+) -> Result<Listing, &'static str> {
     let reader = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
         .map_err(|_| "library_io")?;
     let mut listing = Listing {
@@ -347,12 +343,18 @@ fn scan(directory: &File, directories: bool) -> Result<Listing, &'static str> {
             continue;
         };
         if kind.is_dir() && directories || kind.is_file() && format_of(&name).is_some() {
-            listing.entries.push(Entry {
-                name,
-                directory: kind.is_dir(),
-            });
+            listing.retain_first(
+                Entry {
+                    name,
+                    directory: kind.is_dir(),
+                },
+                &order,
+            );
         }
     }
+    listing
+        .entries
+        .sort_unstable_by(|a, b| order(&a.name, &b.name));
     Ok(listing)
 }
 
@@ -363,18 +365,44 @@ fn supported_name(name: OsString) -> Option<String> {
 }
 
 impl Listing {
-    fn sort_for_playing(&mut self) {
-        self.entries
-            .sort_unstable_by(|left, right| natural_order(&left.name, &right.name));
-        self.limit();
-    }
-
-    /// Call after sorting, so that the first entries in order are kept.
-    fn limit(&mut self) {
-        if self.entries.len() > MAX_LISTED {
-            self.entries.truncate(MAX_LISTED);
-            self.truncated = true;
+    // Only build a max heap on the first overflow. Its root is the last
+    // name we would return, so later winners replace it without growing the vector.
+    fn retain_first(&mut self, entry: Entry, order: impl Fn(&str, &str) -> cmp::Ordering) {
+        let entries = &mut self.entries;
+        if entries.len() < MAX_LISTED {
+            entries.push(entry);
+            return;
         }
+        // Scan ceiling truncation is set only when the scan stops.
+        if !self.truncated {
+            self.truncated = true;
+            for parent in (0..entries.len() / 2).rev() {
+                sift_down(entries, parent, &order);
+            }
+        }
+        if order(&entry.name, &entries[0].name).is_lt() {
+            entries[0] = entry;
+            sift_down(entries, 0, &order);
+        }
+    }
+}
+
+fn sift_down(
+    entries: &mut [Entry],
+    mut parent: usize,
+    order: impl Fn(&str, &str) -> cmp::Ordering,
+) {
+    let less = |a: &Entry, b: &Entry| order(&a.name, &b.name).is_lt();
+    while parent < entries.len() / 2 {
+        let mut child = 2 * parent + 1;
+        if child + 1 < entries.len() && less(&entries[child], &entries[child + 1]) {
+            child += 1;
+        }
+        if !less(&entries[parent], &entries[child]) {
+            break;
+        }
+        entries.swap(parent, child);
+        parent = child;
     }
 }
 
@@ -461,6 +489,73 @@ mod tests {
     use super::*;
     use crate::local_player::Scratch;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn bounded_selection_matches_sorting_every_name() {
+        fn check(order: impl Fn(&str, &str) -> cmp::Ordering) {
+            let mut listing = Listing {
+                entries: Vec::new(),
+                truncated: false,
+                unsupported_names: 0,
+            };
+            let mut all = Vec::new();
+            for name in (0..MAX_LISTED).rev().map(|i| format!("z{i}.wav")).chain(
+                [
+                    "z99999.wav",
+                    "A2.wav",
+                    "a02.wav",
+                    "A10.wav",
+                    "a2.wav",
+                    "A002.wav",
+                ]
+                .map(String::from),
+            ) {
+                all.push(name.clone());
+                listing.retain_first(
+                    Entry {
+                        name,
+                        directory: false,
+                    },
+                    &order,
+                );
+                assert_eq!(listing.entries.len(), all.len().min(MAX_LISTED));
+                assert_eq!(listing.truncated, all.len() > MAX_LISTED);
+            }
+            all.sort_unstable_by(|a, b| order(a, b));
+            listing
+                .entries
+                .sort_unstable_by(|a, b| order(&a.name, &b.name));
+            assert!(listing
+                .entries
+                .iter()
+                .map(|e| &e.name)
+                .eq(all.iter().take(MAX_LISTED)));
+        }
+        check(natural_order);
+        check(str::cmp);
+    }
+
+    #[test]
+    fn full_scan_counts_unsupported_names_and_keeps_directory_filter() {
+        let scratch = Scratch::new();
+        for i in 0..=MAX_LISTED {
+            fs::write(scratch.0.join(format!("track{i}.wav")), "").unwrap();
+        }
+        fs::create_dir(scratch.0.join("A")).unwrap();
+        fs::create_dir(scratch.0.join("bad\nname")).unwrap();
+        let directory = open_root(&scratch.0).unwrap();
+        for directories in [false, true] {
+            let listing = scan(&directory, directories, natural_order).unwrap();
+            assert!(listing.truncated);
+            assert_eq!(listing.unsupported_names, 1);
+            assert_eq!(listing.entries.len(), MAX_LISTED);
+            assert_eq!(listing.entries[0].directory, directories);
+            assert_eq!(
+                listing.entries[0].name,
+                if directories { "A" } else { "track0.wav" }
+            );
+        }
+    }
 
     /// Calls the open directly, so that `check_path` cannot hide a missing flag.
     #[test]

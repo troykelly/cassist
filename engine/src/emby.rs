@@ -545,7 +545,11 @@ impl Client {
             }) {
                 return Err(Error::Scope);
             }
-            let result: wire::Envelope = self.get(&url, &self.token, MAX_BODY).await?;
+            let result = self
+                .get_with(&url, &self.token, MAX_BODY, |body| {
+                    wire::Envelope::decode_page(body, page.limit as usize)
+                })
+                .await?;
             let end = result.end_offset(page)?;
             wire::validate_items(&result.items, &self.server)?;
             if result.items.is_empty() && &parent.id != root {
@@ -730,7 +734,11 @@ impl Client {
             }
         }
         let _permit = self.enter()?;
-        let result: wire::Envelope = self.read(url).await?;
+        let result = self
+            .read_with(url, |body| {
+                wire::Envelope::decode_page(body, page.limit as usize)
+            })
+            .await?;
         let end = result.end_offset(page)?;
         let wire::Envelope {
             items,
@@ -800,11 +808,22 @@ impl Client {
     }
 
     async fn read<T: DeserializeOwned>(&self, url: Url) -> Result<T, Error> {
+        self.read_with(url, |body| {
+            serde_json::from_slice(body).map_err(|_| Error::Malformed)
+        })
+        .await
+    }
+
+    async fn read_with<T>(
+        &self,
+        url: Url,
+        decode: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         // Limit the whole operation, not one timeout per hop. Never follow
         // addresses reported by the server, even in this public response.
         tokio::time::timeout(self.wait, async {
             self.check_identity().await?;
-            self.get(&url, &self.token, MAX_BODY).await
+            self.get_with(&url, &self.token, MAX_BODY, decode).await
         })
         .await
         .map_err(|_| Error::Transport(url_source::Error::Timeout))?
@@ -831,6 +850,19 @@ impl Client {
         private: &PrivateHeaders,
         limit: u64,
     ) -> Result<T, Error> {
+        self.get_with(url, private, limit, |body| {
+            serde_json::from_slice(body).map_err(|_| Error::Malformed)
+        })
+        .await
+    }
+
+    async fn get_with<T>(
+        &self,
+        url: &Url,
+        private: &PrivateHeaders,
+        limit: u64,
+        decode: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let (status, body) = url_source::provider_json(
             url,
             &self.rule,
@@ -842,7 +874,7 @@ impl Client {
         )
         .await?;
         match status {
-            StatusCode::OK => serde_json::from_slice(&body).map_err(|_| Error::Malformed),
+            StatusCode::OK => decode(&body),
             StatusCode::UNAUTHORIZED => {
                 self.revoked.store(true, Ordering::Relaxed);
                 Err(Error::Unauthorized)
