@@ -525,25 +525,32 @@ async fn serve(
     }
     // A command still running finishes first; those behind it never run. The
     // lock is free again before the player is dropped, which can take long.
-    let stop = spawn_blocking(move || {
-        shared.preparing.forget();
-        let player = lock_player(&shared).take();
-        let status = player.as_ref().map(Player::status);
-        drop(player);
-        // It may have changed just now.
-        if let Some(status) = status {
-            memory.end(status.volume, status.volume_from);
-        }
-    });
-    finish_stop(stop, end).await.and(result)
+    finish_stop(shared, memory, end).await.and(result)
 }
 
-/// The player is dropped on `stop`. If that does not finish by `end`, the
+/// Drops the player and saves the volume. If that does not finish by `end`, the
 /// installed service is about to be killed, so this says so instead of waiting.
-async fn finish_stop(stop: JoinHandle<()>, end: Instant) -> Result<(), &'static str> {
+async fn finish_stop(
+    shared: Arc<Shared>,
+    memory: Arc<Memory>,
+    end: Instant,
+) -> Result<(), &'static str> {
+    let stop = spawn_blocking(move || stop_player(shared, memory));
     match timeout_at(end, stop).await {
         Ok(Ok(())) => Ok(()),
         _ => Err("shutdown_incomplete"),
+    }
+}
+
+/// The lock is free again before the player is dropped, which can take long.
+fn stop_player(shared: Arc<Shared>, memory: Arc<Memory>) {
+    shared.preparing.forget();
+    let player = lock_player(&shared).take();
+    let status = player.as_ref().map(Player::status);
+    drop(player);
+    // It may have changed just now.
+    if let Some(status) = status {
+        memory.end(status.volume, status.volume_from);
     }
 }
 
@@ -1242,22 +1249,19 @@ mod tests {
                 .is_ok());
             drop(player);
             is_running.recv_timeout(Duration::from_secs(20)).unwrap();
-            let memory = Arc::new(Memory::new(scratch.0.clone(), None));
-            let limit = Duration::from_millis(50);
-            let begun = Instant::now();
-            let stop = spawn_blocking(move || {
-                shared.preparing.forget();
-                let player = lock_player(&shared).take();
-                let status = player.as_ref().map(Player::status);
-                drop(player);
-                if let Some(status) = status {
-                    memory.end(status.volume, status.volume_from);
-                }
+            // Hold waits forever. Drop waits END_LIMIT (4 s) and then returns
+            // without joining, so a budget under that names the stop instead of
+            // waiting it out. The release is on its own thread: a stop that
+            // wrongly waits still ends.
+            let release_held = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(held);
             });
-            let stopped = finish_stop(stop, Instant::now() + limit).await;
+            let memory = Arc::new(Memory::new(scratch.0.clone(), None));
+            let stopped =
+                finish_stop(shared, memory, Instant::now() + Duration::from_millis(50)).await;
             assert_eq!(stopped, Err("shutdown_incomplete"));
-            assert!(begun.elapsed() < Duration::from_secs(1));
-            drop(held);
+            release_held.join().unwrap();
         });
     }
 
