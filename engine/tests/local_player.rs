@@ -1937,7 +1937,9 @@ fn packaged_unconfigured_server_starts_and_restarts_without_playback() {
         let pid = child.id();
         fixture.server = Some(child);
         fixture.wait("unconfigured status", |fixture| {
-            fixture.client(&["status"]).2 == "not_configured\n"
+            // The engine answered, but setup, pairing and playback are unavailable.
+            let (success, stdout, stderr) = fixture.client(&["status"]);
+            !success && stdout.is_empty() && stderr == "not_configured\n"
         });
         fixture.refuse(&["play", "anything"], "not_configured");
         fixture.refuse(
