@@ -128,6 +128,22 @@ pub struct Stats {
     pub scratch_bytes: usize,
 }
 
+/// Logical work of one valid block after kernel sharing, not CPU instructions or time.
+/// Sample counts are scalar `f32` values across all output channels of each kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockWork {
+    pub gain_kernels: usize,
+    pub mix_kernels: usize,
+    /// One multiply per mapped output sample.
+    pub gain_multiplies: usize,
+    /// The first input of each mix initializes its output.
+    pub mix_copied_samples: usize,
+    /// One addition per output sample for each remaining input.
+    pub mix_additions: usize,
+    /// Full plan reservation in bytes, independent of this block's length.
+    pub scratch_bytes: usize,
+}
+
 // Physical PCM location and format, not necessarily the logical edge identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Signal {
@@ -450,6 +466,39 @@ impl Plan {
             kernels: self.work.len(),
             scratch_bytes: std::mem::size_of_val(&*self.scratch),
         }
+    }
+
+    /// Control-side scan of the compiled schedule. Excludes source validation,
+    /// tap delivery, codecs and transport. Returns `None` for an invalid block
+    /// length or an unrepresentable count. Does not inspect or render PCM.
+    pub fn block_work(&self, frames: usize) -> Option<BlockWork> {
+        if !(1..=self.max_frames).contains(&frames) {
+            return None;
+        }
+        let mut counts = BlockWork {
+            gain_kernels: 0,
+            mix_kernels: 0,
+            gain_multiplies: 0,
+            mix_copied_samples: 0,
+            mix_additions: 0,
+            scratch_bytes: self.stats().scratch_bytes,
+        };
+        for work in &self.work {
+            let samples = frames.checked_mul(usize::from(work.result.format.channels))?;
+            match &work.kernel {
+                Kernel::Gain { .. } => {
+                    counts.gain_kernels = counts.gain_kernels.checked_add(1)?;
+                    counts.gain_multiplies = counts.gain_multiplies.checked_add(samples)?;
+                }
+                Kernel::Mix(inputs) => {
+                    let additions = samples.checked_mul(inputs.len().checked_sub(1)?)?;
+                    counts.mix_kernels = counts.mix_kernels.checked_add(1)?;
+                    counts.mix_copied_samples = counts.mix_copied_samples.checked_add(samples)?;
+                    counts.mix_additions = counts.mix_additions.checked_add(additions)?;
+                }
+            }
+        }
+        Some(counts)
     }
 
     /// Execute all unique work once. Validate the entire input block before

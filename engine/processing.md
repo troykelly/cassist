@@ -59,6 +59,17 @@ encoder, transport, sink queue or clock.
 
 ## Bounds and evidence
 
+`Plan::block_work(frames)` counts the compiled schedule once per explicit
+control-side query, not per render. For each distinct kernel let `S` be the
+requested frame count times its output channels. A gain performs `S` scalar
+multiplications. A mix with `N` inputs copies `S` samples and performs
+`(N - 1) × S` additions. Aliased taps add no kernels. Reserved PCM scratch
+is reported in bytes at the compiled maximum block length even for short blocks.
+The scan takes linear time in unique kernels and constant auxiliary space.
+These are logical operations, not measured cycles, memory traffic or an admission
+decision. They exclude input checks, caller buffers, metadata, tap delivery,
+codecs and transport.
+
 Topology limits are 128 nodes and 512 edges. A plan caps blocks at 1,024 frames
 and channels at 8. At most 127 kernels can consume scratch (at least one node must
 be a source in a nonempty DAG), each with at most 32 KiB, for at most 3.969 MiB of
