@@ -40,11 +40,23 @@ final class SessionWatch {
         final String code;
         End(String code) { super("Session watch ended"); this.code = code; }
     }
-    private final WatchSocket socket;
+    interface Wire extends AutoCloseable {
+        boolean isOpen();
+        boolean commandsEcho();
+        boolean audioDetailEcho();
+        String read() throws IOException;
+        void sendText(String text) throws IOException;
+        long firstByteMs(long started, long now);
+        ScheduledFuture<?> expireAfter(long millis);
+        @Override void close();
+    }
+    private final Wire socket;
     private final LongSupplier elapsed;
     private final Consumer consumer;
     private Watch list, detail;
     private String desired;
+    // A selection that disappears has lost its registration even if the same ID reappears.
+    private boolean detailInvalidated;
     private long requestId;
     private final Object transmit = new Object();
     private final ThreadPoolExecutor writer = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
@@ -94,7 +106,7 @@ final class SessionWatch {
         this(socket, elapsed, consumer, new QueueCommand.Guard(), () -> true);
     }
 
-    SessionWatch(WatchSocket socket, LongSupplier elapsed, Consumer consumer, QueueCommand.Guard guard,
+    SessionWatch(Wire socket, LongSupplier elapsed, Consumer consumer, QueueCommand.Guard guard,
                  java.util.function.BooleanSupplier live) {
         this.socket = socket;
         this.elapsed = elapsed;
@@ -174,10 +186,10 @@ final class SessionWatch {
             boolean switchDetail;
             synchronized (transmit) {
                 if (retired) return;
-                switchDetail = pending == null && !Objects.equals(desired, detail == null ? null : detail.session);
-                libraryReady = browse && !switchDetail;
+                switchDetail = pending == null && (detailInvalidated || !Objects.equals(desired, detail == null ? null : detail.session));
+                libraryReady = browse && !switchDetail && !detailInvalidated;
                 commandsReady = commandsAvailable && !switchDetail;
-                if (switchDetail) { currentDetail = null; blockedRevision = null; }
+                if (switchDetail) { detailInvalidated = false; currentDetail = null; blockedRevision = null; }
             }
             if (switchDetail) {
                 if (detail != null) { socket.sendText("{\"type\":\"watchClose\",\"watchId\":\"" + detail.id + "\"}"); detail = null; }
@@ -367,7 +379,7 @@ final class SessionWatch {
     private void event(Map<String, Object> message, long started) throws IOException {
         String type = string(message.get("type"), "watchEvent|watchEnd");
         String id = string(message.get("watchId"), OPAQUE);
-        Watch watch = list.id.equals(id) ? list : detail != null && detail.id.equals(id) ? detail : null;
+        Watch watch = list.id.equals(id) ? list : !detailInvalidated && detail != null && detail.id.equals(id) ? detail : null;
         if (type.equals("watchEnd")) {
             fields(message, "type", "watchId", "code");
             String code = string(message.get("code"), "not_found|resync_required|unavailable");
@@ -391,6 +403,8 @@ final class SessionWatch {
             if (selected != null && !ids.contains(selected)) throw bad();
             synchronized (transmit) {
                 if (!Objects.equals(desired, selected)) {
+                    detailInvalidated = true;
+                    libraryReady = false;
                     currentDetail = null;
                     blockedRevision = null;
                     commandGuard.retire(commandLease);
@@ -399,7 +413,7 @@ final class SessionWatch {
             }
         } else {
             Detail checked = validateDetail(snapshot, watch.session, started);
-            if (!watch.session.equals(desired)) return; // No credit for an obsolete selection.
+            if (detailInvalidated || !watch.session.equals(desired)) return; // No credit for an obsolete selection.
             consumer.detail(checked);
             synchronized (transmit) {
                 if (retired || !live.getAsBoolean()) throw bad();

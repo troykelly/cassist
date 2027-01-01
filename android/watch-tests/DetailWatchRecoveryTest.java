@@ -1,0 +1,142 @@
+package app.cassist.android;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/** Drive the actual watch reader and bounded writer with scripted app frames, without sockets. */
+final class DetailWatchRecoveryTest {
+    private static final String LIST = "A".repeat(22), OLD = "B".repeat(21) + "A", FRESH = "C".repeat(21) + "A";
+    private static final String CAP = """
+        {"engineInstance":"engine","permission":"control","targetSetIds":[],"graphIds":[],"maxSessions":32,"maxQueueEntries":128,
+         "features":{"sessionControl":"unsupported","queueEditing":"available","seek":"unsupported","presentationEvidence":"unsupported",
+                     "graphEditing":"unsupported","sessionWatch":"available","sessionCommands":"available","providerLibrary":"available"}}
+        """;
+    private static final String DETAIL = """
+        {"scope":"detail","revision":"\\\"%s\\\"",
+         "session":{"id":"id","targetSetId":"target","commandedState":"stopped","activeEntryId":null,"contentGeneration":null,
+                    "queue":[{"id":"row","sourceId":"source"}],"cursor":"c","controlAllowed":true},
+         "status":{"sessionId":"id","controlRevision":"\\\"%s\\\"","commandedState":"stopped","activeEntryId":null,
+                   "contentGeneration":null,"presentation":{"state":"unknown"}}}
+        """;
+
+    public static void main(String[] args) throws Exception {
+        new Script(false).run();
+        new Script(true).run();
+        System.out.println("Detail recovery during browse and cancelled browse passed");
+    }
+
+    private static final class Deadline extends FutureTask<Void> implements ScheduledFuture<Void> {
+        Deadline() { super(() -> null); }
+        @Override public long getDelay(TimeUnit unit) { return 0; }
+        @Override public int compareTo(Delayed other) { return 0; }
+    }
+
+    private static final class Script implements SessionWatch.Wire, SessionWatch.Consumer {
+        private final boolean cancel;
+        private final ArrayBlockingQueue<String> sent = new ArrayBlockingQueue<>(8);
+        private final List<String> revisions = new ArrayList<>();
+        private final QueueCommand.Guard guard = new QueueCommand.Guard();
+        private final SessionWatch watch = new SessionWatch(this, () -> 0, this, guard, () -> true);
+        private CompletableFuture<List<LibraryBrowse.Provider>> browse;
+        private volatile boolean open = true;
+        private int step;
+
+        Script(boolean cancel) { this.cancel = cancel; }
+        void run() throws IOException {
+            Object oldLease = new Object();
+            check(guard.claim(oldLease), "seed old write");
+            guard.settle(oldLease, true);
+            watch.run(true, "engine", ignored -> {});
+            check(step == 11 && sent.isEmpty(), "unexpected final wire activity");
+        }
+
+        @Override public String read() throws IOException {
+            return switch (step++) {
+                case 0 -> "{\"type\":\"hello\",\"version\":1,\"engineInstance\":\"engine\",\"connectionId\":\"" + LIST + "\",\"binding\":\"direct_tls\",\"maxInFlight\":1}";
+                case 1 -> { request(1, "engine.capabilities", "{}"); yield result(1, CAP); }
+                case 2 -> { request(2, "session.watch", "{\"scope\":\"list\"}"); yield registered(2, LIST, listSnapshot(true)); }
+                case 3 -> { ack(LIST, 0); requestDetail(3); yield registered(3, OLD, detailSnapshot("original")); }
+                case 4 -> {
+                    ack(OLD, 0);
+                    browse = watch.library().providers();
+                    request(4, "library.providers", "{}");
+                    yield event(LIST, 1, listSnapshot(false));
+                }
+                case 5 -> { ack(LIST, 1); yield event(LIST, 2, listSnapshot(true)); }
+                case 6 -> {
+                    ack(LIST, 2);
+                    yield cancel ? event(OLD, 1, detailSnapshot("obsolete")) : event(LIST, 2, listSnapshot(true));
+                }
+                case 7 -> {
+                    check(revisions.equals(List.of("\"original\"")) && sent.isEmpty(), "obsolete detail was published or ACKed");
+                    check(!watch.acknowledgeUncertainty(), "obsolete detail unlocked recovery");
+                    if (cancel) {
+                        watch.library().reset();
+                        expect("{\"type\":\"cancel\",\"id\":4}");
+                        yield "{\"type\":\"watchEnd\",\"watchId\":\"" + OLD + "\",\"code\":\"resync_required\"}";
+                    }
+                    yield event(LIST, 2, listSnapshot(true));
+                }
+                case 8 -> { check(sent.isEmpty(), "unexpected work while browse held credit"); yield result(4, "{\"providers\":[]}"); }
+                case 9 -> {
+                    check(cancel ? browse.isCompletedExceptionally() : browse.join().isEmpty(), "wrong browse completion");
+                    expect("{\"type\":\"watchClose\",\"watchId\":\"" + OLD + "\"}");
+                    requestDetail(5);
+                    yield registered(5, FRESH, detailSnapshot("fresh"));
+                }
+                case 10 -> {
+                    ack(FRESH, 0);
+                    check(revisions.equals(List.of("\"original\"", "\"fresh\"")), "fresh detail not published exactly once");
+                    check(watch.acknowledgeUncertainty(), "initial fresh detail did not allow explicit recovery");
+                    yield null;
+                }
+                default -> throw new AssertionError("unexpected read");
+            };
+        }
+
+        @Override public String sessions(List<String> ids) { return ids.contains("id") ? "id" : null; }
+        @Override public void detail(SessionWatch.Detail snapshot) { revisions.add(snapshot.revision()); }
+        @Override public boolean isOpen() { return open; }
+        @Override public boolean commandsEcho() { return true; }
+        @Override public boolean audioDetailEcho() { return false; }
+        @Override public void close() { open = false; }
+        @Override public long firstByteMs(long started, long now) { return started; }
+        @Override public ScheduledFuture<?> expireAfter(long millis) { return new Deadline(); }
+        @Override public void sendText(String text) { sent.add(text); }
+
+        private void expect(String expected) throws IOException {
+            try {
+                String actual = sent.poll(3, TimeUnit.SECONDS);
+                check(expected.equals(actual), "expected " + expected + "; got " + actual);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+        }
+        private void request(int id, String op, String body) throws IOException {
+            expect("{\"type\":\"request\",\"id\":" + id + ",\"op\":\"" + op + "\",\"timeoutMs\":5000,\"body\":" + body + "}");
+        }
+        private void requestDetail(int id) throws IOException { request(id, "session.watch", "{\"scope\":\"detail\",\"sessionId\":\"id\"}"); }
+        private void ack(String id, int seq) throws IOException { expect("{\"type\":\"watchAck\",\"watchId\":\"" + id + "\",\"sequence\":" + seq + "}"); }
+    }
+
+    private static String detailSnapshot(String rev) { return DETAIL.formatted(rev, rev); }
+    private static String listSnapshot(boolean selected) {
+        return "{\"scope\":\"list\",\"sessions\":{\"sessionIds\":[" + (selected ? "\"id\"" : "") + "]}}";
+    }
+    private static String result(int id, String body) { return "{\"type\":\"result\",\"id\":" + id + ",\"body\":" + body + "}"; }
+    private static String registered(int id, String watch, String snapshot) {
+        return result(id, "{\"watchId\":\"" + watch + "\",\"sequence\":0,\"snapshot\":" + snapshot + "}");
+    }
+    private static String event(String watch, int seq, String snapshot) {
+        return "{\"type\":\"watchEvent\",\"watchId\":\"" + watch + "\",\"sequence\":" + seq + ",\"snapshot\":" + snapshot + "}";
+    }
+    private static void check(boolean ok, String reason) { if (!ok) throw new AssertionError(reason); }
+}

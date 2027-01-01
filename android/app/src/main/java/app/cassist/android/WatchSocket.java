@@ -32,12 +32,12 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.X509TrustManager;
 
 /** One native direct socket, I/O confined to the watch reader except for cancellation. */
-final class WatchSocket implements AutoCloseable {
+final class WatchSocket implements SessionWatch.Wire {
     private boolean commands;
     private boolean audioDetail;
-    boolean commandsEcho() { return commands; }
-    boolean audioDetailEcho() { return audioDetail; }
-    boolean isOpen() { var selected = binding; return !closed && (selected == null || selected.valid()); }
+    @Override public boolean commandsEcho() { return commands; }
+    @Override public boolean audioDetailEcho() { return audioDetail; }
+    @Override public boolean isOpen() { var selected = binding; return !closed && (selected == null || selected.valid()); }
     private final java.util.function.LongSupplier nanos;
     WatchSocket() { this(System::nanoTime); }
     /** <code>nanos</code> is a monotonic clock. The deadlines do not use it. */
@@ -424,7 +424,7 @@ final class WatchSocket implements AutoCloseable {
     }
 
     /** No timer while a negotiated watch is quiet. A partial message may take at most five seconds. */
-    String read() throws IOException {
+    @Override public String read() throws IOException {
         int size = 0;
         boolean fragmented = false;
         ScheduledFuture<?> deadline = null;
@@ -485,7 +485,7 @@ final class WatchSocket implements AutoCloseable {
         if (++controls > controlLimit) throw protocol();
     }
 
-    void sendText(String text) throws IOException {
+    @Override public void sendText(String text) throws IOException {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         if (bytes.length > 8192) throw protocol();
         ScheduledFuture<?> deadline = expireAfter(5_000);
@@ -535,11 +535,11 @@ final class WatchSocket implements AutoCloseable {
         catch (CharacterCodingException bad) { throw protocol(); }
     }
 
-    long firstByteMs(long started, long now) {
+    @Override public long firstByteMs(long started, long now) {
         return Math.max(started, now - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstByteNanos));
     }
 
-    ScheduledFuture<?> expireAfter(long millis) { return TIMERS.schedule(this::close, millis, TimeUnit.MILLISECONDS); }
+    @Override public ScheduledFuture<?> expireAfter(long millis) { return TIMERS.schedule(this::close, millis, TimeUnit.MILLISECONDS); }
     private static ProtocolException protocol() { return new ProtocolException("Invalid direct WebSocket"); }
     @Override public void close() {
         closed = true;
