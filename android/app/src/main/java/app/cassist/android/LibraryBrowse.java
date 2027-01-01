@@ -22,7 +22,11 @@ final class LibraryBrowse {
     record AudioDetail(Item item, String description, Long productionYear, String seriesTitle,
                        Long seasonNumber, Long episodeNumber, List<String> artists) {}
     record Request(String op, String body, String provider, String parent, String after) {}
-    interface Transport { CompletableFuture<Map<String, Object>> send(Request request); void cancel(); }
+    interface Transport {
+        CompletableFuture<Map<String, Object>> send(Request request);
+        void cancel();
+        default boolean awaitingCancelledRead() { return false; }
+    }
     private final Transport transport;
     private final BooleanSupplier leaseLive;
     private boolean closed, busy, audioDetail;
@@ -40,8 +44,10 @@ final class LibraryBrowse {
 
     synchronized void admitAudioDetail(boolean admitted) { if (!closed) audioDetail = admitted; }
 
+    private boolean blocked() { return busy || transport.awaitingCancelledRead(); }
+
     synchronized boolean canOpenDetail(Item selected) {
-        return !closed && leaseLive.getAsBoolean() && !busy && audioDetail && selected != null && detailIds.contains(selected.id())
+        return !closed && leaseLive.getAsBoolean() && audioDetail && selected != null && !blocked() && detailIds.contains(selected.id())
                 && rows.stream().anyMatch(row -> row == selected);
     }
 
@@ -66,7 +72,7 @@ final class LibraryBrowse {
     }
 
     synchronized CompletableFuture<List<Provider>> providers() {
-        if (closed || busy) return refused();
+        if (closed || blocked()) return refused();
         clear();
         busy = true;
         long own = ++generation;
@@ -83,32 +89,32 @@ final class LibraryBrowse {
     }
 
     synchronized CompletableFuture<Page> roots(Provider selected) {
-        if (closed || busy || providers.stream().noneMatch(row -> row == selected && row.browse())) return refused();
+        if (closed || blocked() || providers.stream().noneMatch(row -> row == selected && row.browse())) return refused();
         ancestors.clear();
         return newPage(selected.id(), null);
     }
 
     synchronized CompletableFuture<Page> children(Item selected) {
-        if (closed || busy || ancestors.size() >= 16
+        if (closed || blocked() || ancestors.size() >= 16
                 || rows.stream().noneMatch(row -> row == selected && row.children())) return refused();
         ancestors.add(selected);
         return newPage(selected.provider(), selected.id());
     }
 
     synchronized CompletableFuture<Page> back() {
-        if (closed || busy || ancestors.isEmpty()) return refused();
+        if (closed || ancestors.isEmpty() || blocked()) return refused();
         ancestors.remove(ancestors.size() - 1);
         return newPage(provider, ancestors.isEmpty() ? null : ancestors.get(ancestors.size() - 1).id());
     }
 
     synchronized CompletableFuture<Page> more() {
-        if (closed || busy || cursor == null || usedCursors.size() >= 16) return refused();
+        if (closed || cursor == null || blocked() || usedCursors.size() >= 16) return refused();
         return page(cursor);
     }
 
     /** Explicitly replace the current scope from its head, including after a page error. */
     synchronized CompletableFuture<Page> refresh() {
-        if (closed || busy || provider == null || !leaseLive.getAsBoolean()) return refused();
+        if (closed || provider == null || !leaseLive.getAsBoolean() || blocked()) return refused();
         clearPage();
         return page(null);
     }

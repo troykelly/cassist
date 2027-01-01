@@ -28,10 +28,10 @@ final class DetailWatchRecoveryTest {
 
     public static void main(String[] args) throws Exception {
         for (Scenario scenario : Scenario.values()) new Script(scenario).run();
-        System.out.println("Detail recovery during browse, cancelled browse and unsent edit passed");
+        System.out.println("Detail recovery and cancelled browse credit checks passed");
     }
 
-    private enum Scenario { BROWSE, CANCEL, UNSENT_EDIT }
+    private enum Scenario { BROWSE, CANCEL, UNSENT_EDIT, CANCEL_THEN_BACK, CANCEL_THEN_PROVIDERS }
 
     private static final class Deadline extends FutureTask<Void> implements ScheduledFuture<Void> {
         Deadline() { super(() -> null); }
@@ -51,6 +51,8 @@ final class DetailWatchRecoveryTest {
         private CompletableFuture<List<LibraryBrowse.Provider>> browse;
         private volatile boolean open = true;
         private int step;
+        private static final String PROVIDER = "P".repeat(22), ROOT = "R".repeat(22);
+        private CompletableFuture<LibraryBrowse.Page> page;
 
         Script(Scenario scenario) { this.scenario = scenario; }
         void run() throws IOException {
@@ -59,10 +61,15 @@ final class DetailWatchRecoveryTest {
             guard.settle(oldLease, true);
             try { watch.run(true, "engine", ignored -> {}); }
             finally { release.complete(null); }
-            check(step == 11 && sent.isEmpty(), "unexpected final wire activity");
+            check(step == (checksCancelledCredit() ? 10 : 11) && sent.isEmpty(), "unexpected final wire activity");
+        }
+
+        private boolean checksCancelledCredit() {
+            return scenario == Scenario.CANCEL_THEN_BACK || scenario == Scenario.CANCEL_THEN_PROVIDERS;
         }
 
         @Override public String read() throws IOException {
+            if (checksCancelledCredit() && step >= 4) return cancelCredit();
             return switch (step++) {
                 case 0 -> "{\"type\":\"hello\",\"version\":1,\"engineInstance\":\"engine\",\"connectionId\":\"" + LIST + "\",\"binding\":\"direct_tls\",\"maxInFlight\":1}";
                 case 1 -> { request(1, "engine.capabilities", "{}"); yield result(1, CAP); }
@@ -131,6 +138,51 @@ final class DetailWatchRecoveryTest {
                     check(revisions.equals(List.of("\"original\"", "\"fresh\"")), "fresh detail not published exactly once");
                     if (scenario == Scenario.UNSENT_EDIT) check(guard.writeState() == QueueCommand.WriteState.CLEAR, "unsent edit left uncertainty");
                     else check(watch.acknowledgeUncertainty(), "initial fresh detail did not allow explicit recovery");
+                    yield null;
+                }
+                default -> throw new AssertionError("unexpected read");
+            };
+        }
+
+        private String cancelCredit() throws IOException {
+            String scope = "{\"itemId\":\"" + ROOT + "\"}";
+            String children = "{\"providerId\":\"" + PROVIDER + "\",\"itemId\":\"" + ROOT + "\",\"items\":[],\"nextCursor\":\"next\"}";
+            var pane = watch.library();
+            return switch (step++) {
+                case 4 -> {
+                    ack(OLD, 0);
+                    browse = pane.providers(); request(4, "library.providers", "{}");
+                    yield result(4, "{\"providers\":[{\"id\":\"" + PROVIDER + "\",\"kind\":\"emby\",\"label\":\"Synthetic\",\"features\":{\"browse\":\"available\",\"search\":\"unsupported\",\"continueListening\":\"unsupported\",\"artwork\":\"unsupported\",\"resolve\":\"unsupported\"}}]}");
+                }
+                case 5 -> {
+                    page = pane.roots(browse.orTimeout(3, TimeUnit.SECONDS).join().get(0));
+                    request(5, "library.roots", "{\"providerId\":\"" + PROVIDER + "\"}");
+                    yield result(5, "{\"providerId\":\"" + PROVIDER + "\",\"items\":[{\"id\":\"" + ROOT + "\",\"providerId\":\"" + PROVIDER + "\",\"kind\":\"folder\",\"title\":\"Folder\",\"subtitle\":null,\"durationMs\":null,\"artworkId\":null,\"children\":\"available\",\"selection\":\"unsupported\"}],\"nextCursor\":null}");
+                }
+                case 6 -> {
+                    page = pane.children(page.orTimeout(3, TimeUnit.SECONDS).join().items().get(0));
+                    request(6, "library.children", scope);
+                    yield result(6, children);
+                }
+                case 7 -> {
+                    check(page.orTimeout(3, TimeUnit.SECONDS).join().more(), "missing first cursor");
+                    var more = pane.deliver(pane.more());
+                    request(7, "library.children", "{\"itemId\":\"" + ROOT + "\",\"after\":\"next\"}");
+                    check(more.cancel(false), "continuation not cancelled");
+                    expect("{\"type\":\"cancel\",\"id\":7}");
+                    var refused = scenario == Scenario.CANCEL_THEN_BACK ? pane.back() : pane.providers();
+                    check(refused.isCompletedExceptionally(), "navigation admitted with cancelled credit");
+                    check(sent.isEmpty(), "unexpected wire activity before terminal");
+                    yield result(7, children.replace("next\"}", "late\"}"));
+                }
+                case 8 -> {
+                    check(pane.more().isCompletedExceptionally(), "cancelled reply restored cursor");
+                    page = pane.refresh();
+                    request(8, "library.children", scope);
+                    yield result(8, children);
+                }
+                case 9 -> {
+                    check(page.orTimeout(3, TimeUnit.SECONDS).join().more(), "refresh lost its child scope");
                     yield null;
                 }
                 default -> throw new AssertionError("unexpected read");

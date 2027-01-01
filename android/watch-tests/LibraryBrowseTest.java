@@ -3,6 +3,7 @@ package app.cassist.android;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 
 /** Adapter-only validation and cancellation, independent of engine feature advertisement. */
 final class LibraryBrowseTest {
@@ -52,7 +53,7 @@ final class LibraryBrowseTest {
         var refreshed = browse.refresh();
         check(wire.requests == before + 1 && wire.last.body().equals("{\"itemId\":\"" + I + "\"}"));
         check(wire.cancels == 1);
-        wire.answer(children(I)); check(refreshed.join().more());
+        wire.answer(children(I)); check(refreshed.get(3, TimeUnit.SECONDS).more());
     }
 
     private static void cancelledDelivery() throws Exception {
@@ -63,7 +64,7 @@ final class LibraryBrowseTest {
         wire.answer(children(I).replace(item(CHILD), item(P)).replace("\"next\"", "\"later\""));
         check(delivery.isCancelled());
         reject(browse.more());
-        var refresh = browse.refresh(); wire.answer(children(I)); check(refresh.join().more());
+        var refresh = browse.refresh(); wire.answer(children(I)); check(refresh.get(3, TimeUnit.SECONDS).more());
 
         var obsolete = browse.deliver(browse.more());
         var late = wire.reply;
@@ -74,11 +75,11 @@ final class LibraryBrowseTest {
         check(obsolete.cancel(false) && wire.cancels == 2 && wire.requests == before);
         late.complete(WatchJson.parse(children(I)));
         wire.answer(children(I).replace(item(CHILD), item(P)).replace("\"next\"", "\"later\""));
-        check(current.join().more());
+        check(current.get(3, TimeUnit.SECONDS).more());
         var next = browse.more();
         check(wire.last.after().equals("later") && wire.requests == before + 1);
         wire.answer("{\"providerId\":\"" + P + "\",\"itemId\":\"" + I + "\",\"items\":[],\"nextCursor\":null}");
-        check(!next.join().more());
+        check(!next.get(3, TimeUnit.SECONDS).more());
     }
 
     private static void artworkReferences() throws Exception {
@@ -193,6 +194,7 @@ final class LibraryBrowseTest {
         return "{\"providers\":[{\"id\":\"" + P + "\",\"kind\":\"audiobookshelf\",\"label\":\"Books\",\"features\":{\"browse\":\"" + feature + "\",\"search\":\"unsupported\",\"continueListening\":\"unsupported\",\"artwork\":\"unsupported\",\"resolve\":\"unsupported\"}}]}";
     }
     private static void reject(CompletableFuture<?> result) {
+        check(result.isCompletedExceptionally());
         try { result.join(); throw new AssertionError("Expected rejection"); } catch (CompletionException expected) { }
     }
     private static void check(boolean ok) { if (!ok) throw new AssertionError("Library pane invariant failed"); }
