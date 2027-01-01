@@ -48,10 +48,11 @@ def archive_binaries(archive, files, prefix):
     archive.seek(0)
 
 
-def check_pid1_stop(docker, owned, cid, helper, engine):
+def check_pid1_stop(docker, owned, cid, helper, engine, *, restart=False, previous=None):
     docker("start", cid)
+    mode = "probe" if not restart else ("probe-second" if previous else "probe-first")
     try:
-        probe = docker("exec", cid, PYTHON, "-IB", helper, "probe", engine, timeout=12)
+        probe = docker("exec", cid, PYTHON, "-IB", helper, mode, engine, timeout=12)
     except subprocess.CalledProcessError:
         # PID 1 may have exited before exec. Never relay arbitrary image logs.
         try:
@@ -62,21 +63,28 @@ def check_pid1_stop(docker, owned, cid, helper, engine):
         except (OSError, subprocess.SubprocessError):
             pass  # Log retrieval is optional; preserve the probe failure.
         raise
-    if probe.stdout != b"engine PID 1 ready\n" or not owned(cid)["State"]["Running"]:
+    receipt = probe.stdout
+    if restart and (not re.fullmatch(rb"engine PID 1 ready [0-9a-f]{64}\n", receipt) or receipt == previous):
+        raise ValueError("missing or repeated PID 1 readiness receipt")
+    if (not restart and receipt != b"engine PID 1 ready\n") or not owned(cid)["State"]["Running"]:
         raise ValueError("engine PID 1 did not report readiness")
     # Unlike stop on an already exited container, sending an explicit signal
     # requires a running target. Do not let a runtime SIGKILL count as success.
     deadline = time.monotonic() + STOP_BOUND
     docker("kill", "--signal=SIGTERM", cid, timeout=STOP_BOUND)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ValueError("engine PID 1 stop deadline expired")
-    result = docker("wait", cid, timeout=remaining)
-    if time.monotonic() > deadline:
-        raise ValueError("engine PID 1 stop deadline expired")
-    state = owned(cid)["State"]
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ValueError("engine PID 1 stop deadline expired")
+        return left
+
+    result = docker("wait", cid, timeout=remaining())
+    state = owned(cid, timeout=remaining())["State"]
+    remaining()
     if result.stdout.strip() != b"0" or state["Status"] != "exited" or state["ExitCode"] != 0:
         raise ValueError("engine PID 1 did not stop cleanly after SIGTERM")
+    return receipt
 
 
 def run(args, scratch):
@@ -100,9 +108,10 @@ def run(args, scratch):
             or image["Config"].get("Volumes")):
         raise ValueError("expected the exact local Linux ARM64 image without volumes")
 
-    def owned(reference):
-        item = inspect_one(docker("container", "inspect", reference))
-        if (not re.fullmatch(HEX, item["Id"]) or item["Name"] != f"/{name}"
+    def owned(reference, timeout=10):
+        item = inspect_one(docker("container", "inspect", reference, timeout=timeout))
+        if (not re.fullmatch(HEX, item["Id"]) or (reference != name and item["Id"] != reference)
+                or item["Name"] != f"/{name}"
                 or item["Config"]["Labels"].get(LABEL) != token):
             raise ValueError("container ownership mismatch")
         return item
@@ -110,9 +119,11 @@ def run(args, scratch):
     with tempfile.TemporaryFile(dir=scratch) as archive:
         engine, helper = f"/{name}-engine", f"/{name}-stop.py"
         files = {"engine": args.engine}
-        if args.pid1_stop:
+        restart = getattr(args, "pid1_restart", False)
+        pid1 = args.pid1_stop or restart
+        if pid1:
             files["stop.py"] = Path(__file__).with_name("oci_stop_fixture.py")
-            entrypoint, command = PYTHON, ("-IB", helper, "launch", engine)
+            entrypoint, command = PYTHON, ("-IB", helper, "launch-twice" if restart else "launch", engine)
             flags = ("--init=false", "--restart=no")
         else:
             files["test"] = args.test_binary
@@ -139,13 +150,16 @@ def run(args, scratch):
                     or not any(option in ("no-new-privileges", "no-new-privileges:true")
                                for option in settings.get("SecurityOpt", []))):
                 raise ValueError("created container does not match the isolation contract")
-            if args.pid1_stop and (settings.get("Init") is not False or settings["PidMode"] not in ("", "private")
-                                   or settings["RestartPolicy"]["Name"] != "no"
-                                   or config["Entrypoint"] != [entrypoint] or config["Cmd"] != list(command)):
+            if pid1 and (settings.get("Init") is not False or settings["PidMode"] not in ("", "private")
+                         or settings["RestartPolicy"]["Name"] != "no"
+                         or config["Entrypoint"] != [entrypoint] or config["Cmd"] != list(command)):
                 raise ValueError("created container does not match the PID 1 contract")
             docker("cp", "-", f"{cid}:/", timeout=30, stdin=archive)
-            if args.pid1_stop:
-                return check_pid1_stop(docker, owned, cid, helper, engine)
+            if pid1:
+                first = check_pid1_stop(docker, owned, cid, helper, engine, restart=restart)
+                if restart:
+                    check_pid1_stop(docker, owned, cid, helper, engine, restart=True, previous=first)
+                return
             docker("start", "--attach", cid, timeout=60)
             state = owned(cid)["State"]
             # An attached client can return no stdout even on a clean exit.
@@ -173,6 +187,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--test-binary", type=Path, help="native lan_service test executable")
     mode.add_argument("--pid1-stop", action="store_true", help="test external SIGTERM with the engine as PID 1")
+    mode.add_argument("--pid1-restart", action="store_true", help="check two clean PID 1 cycles in the same container")
     parser.add_argument("--engine", type=Path, required=True, help="matching native cassist-engine executable")
     args = parser.parse_args()
     if not re.fullmatch(f"sha256:{HEX}", args.image):
@@ -192,7 +207,10 @@ def main():
             run(args, Path(scratch))
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, RuntimeError) as error:
             parser.exit(1, f"OCI lifecycle fixture failed: {error}\n")
-    print("OCI lifecycle fixture: one test passed")
+    if args.pid1_restart:
+        print("OCI lifecycle fixture: two clean PID 1 cycles passed in the same container")
+    else:
+        print("OCI lifecycle fixture: one test passed")
 
 
 if __name__ == "__main__":

@@ -259,6 +259,7 @@ with store.delivery() as turn:
         blob = source.read_bytes()
         source.unlink()
         with self.reopen().delivery() as turn, patch.object(native._LocalSlots, 'submit', side_effect=self.fail):
+            self.assertEqual(turn.recovery_head().pending, op)
             self.assertIs(turn.dispatch_native_stage(op, None, self.adapter), state.StageDispatch.NO_DISPATCH)
             self.assertEqual(self.checkpoint(op)[0], 'new')
             self.assertIn('linux-native-retained', self.checkpoint(op)[1])

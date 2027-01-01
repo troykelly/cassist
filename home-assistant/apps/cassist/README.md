@@ -84,5 +84,17 @@ must both report zero within the bounded stop check. Forced removal is cleanup,
 not evidence. This tests OCI signal delivery, not Docker's `stop` escalation policy,
 Home Assistant Supervisor, persistence, multicast or distribution.
 
+Use `--pid1-restart` instead of `--pid1-stop` to repeat that check once in the
+same container. The runtime's automatic restart policy stays off. Only a clean
+first exit permits a second start. The disposable writable layer retains the
+first public fixture files, so the second launch prepares a separate private
+directory under `/tmp`. Each probe checks its own launch's leaf after PID 1
+has replaced the launcher. The runner rejects a repeated leaf digest. This is
+a new synthetic identity, **not** a test of identity recovery or HAOS upgrades.
+Each cycle has its own eight-second readiness check (12-second outer exec
+timeout) and six-second stop check including final exit inspection. Creation,
+start, and cleanup have separate command timeouts. No additional image, mount,
+privilege or runtime dependency is needed.
+
 The stop check and its failure paths can be exercised without Docker with
 `python3 -B -m unittest discover -s home-assistant/apps/cassist -p test_oci_lifecycle.py`.
