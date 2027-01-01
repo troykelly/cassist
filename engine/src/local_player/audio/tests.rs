@@ -834,18 +834,27 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     assert_eq!(player.sleep(0, kept), Err(Error::SleepRefused));
     assert_eq!(player.cancel_sleep(timer, kept), Ok(()));
 
-    // The replacement is armed before play. Stop is carried out first, with
-    // nothing rendered between it and the new playback, so the old deadline
-    // cannot fire into that playback.
-    let timer = player.sleep(60_000, kept).unwrap();
-    let held = player.hold_after(Order::Stop);
+    // The old timer is armed at 1 s while the owner is held, so its deadline is
+    // one second after the frontier already published. Stop is queued before the
+    // next play and cancels that timer. The new playback then renders 60 s, which
+    // is past that absolute deadline.
+    let held = player.hold();
+    let mut armed = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance: kept,
+        })
+        .unwrap();
+    let mut stopping = player.order(Order::Stop).unwrap();
     drop(speaker);
     let mut speaker = Speaker::open(&rig);
-    let mut started = player.order(Order::Play(rig.track(480_000))).unwrap();
+    let mut started = player.order(Order::Play(rig.track(3_000_000))).unwrap();
     drop(held);
+    let timer = finish(&mut armed).expect("owner").expect("sleep");
+    assert_eq!(finish(&mut stopping), Some(Ok(None)));
     assert_eq!(finish(&mut started), Some(Ok(None)));
     let restarted = player.status().instance.expect("restart");
-    speaker.expect(0..48_000);
+    speaker.expect(0..60_000);
     assert_eq!(
         player.cancel_sleep(timer, restarted),
         Err(Error::SleepStale)
@@ -856,8 +865,10 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     player.stop().unwrap();
     drop(speaker);
 
-    // Two commands finish independently. Sleep's reply carries the id; pause does not.
+    // A fresh speaker, so the two commands are not waiting on the old output.
+    let mut speaker = Speaker::open(&rig);
     player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..1);
     let live = player.status().instance.expect("playback");
     let mut sleep = player
         .order(Order::Sleep {
@@ -941,11 +952,16 @@ fn sleep_survives_the_automatic_advance_to_the_next_file() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
     let mut speaker = Speaker::open(&rig);
-    player
-        .play_folder(rig.album(&[Some(24_000), Some(48_000)]))
-        .unwrap();
+    let held = player.hold_after(Order::PlayFolder(rig.album(&[Some(24_000), Some(48_000)])));
     let first = player.status().instance.expect("first");
-    let timer = player.sleep(60_000, first).unwrap();
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 60_000,
+            instance: first,
+        })
+        .unwrap();
+    drop(held);
+    let timer = finish(&mut sleep).expect("owner").expect("sleep");
     speaker.expect(0..24_000);
     speaker.expect(0..1_000);
     // The second file is another shown instance of the same playback.

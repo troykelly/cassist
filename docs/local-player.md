@@ -72,7 +72,7 @@ An explicit play, play of a folder, stop, or a playback that fails cancels it
 before that playback is discarded.
 `cancelsleep GENERATION` is the same raw command. It cancels that generation
 only while that playback is still active. Another playback, a stop, a failure,
-or another generation is `sleep_stale` or `track_changed` and does not schedule
+or another generation is `not_playing`, `sleep_stale` or `track_changed` and does not schedule
 anything else. There is no installer wrapper and no network command.
 
 Exit status 0 means the server accepted the command. It does not mean the file
