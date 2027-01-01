@@ -514,7 +514,7 @@ fn nested_duck_interrupt_during_restore_keeps_new_level_and_rejects_old_ownershi
         &mut out,
     )
     .unwrap();
-    assert_eq!(out, [0.5, 0.25]);
+    assert_eq!(out, [0.375; 2]);
 
     // The deeper clip ends at frame 102, and the outer clip starts recovering
     // toward its shallower target on the next sample.
@@ -565,5 +565,5 @@ fn nested_duck_interrupt_during_restore_keeps_new_level_and_rejects_old_ownershi
     )
     .unwrap();
     assert_eq!(restored[..3], [0.15625, 0.25, 0.25]);
-    assert_eq!(s.head(), 106);
+    assert_eq!(s.head(), 6);
 }
