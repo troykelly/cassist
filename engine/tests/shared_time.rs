@@ -429,6 +429,52 @@ fn two_speakers_with_different_clocks_agree_on_every_sample() {
 }
 
 #[test]
+fn a_speaker_that_slept_rejoins_without_the_old_sample_times() {
+    let responder = Responder::bind(loopback()).unwrap();
+    let mut follower = Follower::connect(responder.local_addr().unwrap()).unwrap();
+    let first = Timeline {
+        ssrc: 7,
+        timestamp: 1_000,
+        starts: 2 * SECOND,
+    };
+    let sample = first.timestamp + 240;
+    let clocks = (SECOND, 2 * SECOND);
+    assert_eq!(
+        synchronise(&mut follower, &responder, Some(&first), clocks),
+        FRESH
+    );
+    let due = follower.due(first.ssrc, sample, SECOND).unwrap();
+    assert_eq!(due.ns, (SECOND + 5 * MS) as i64);
+
+    // The speaker's clock stood still for ten seconds. The same sender now
+    // has no stream. Its answer contradicts the old offset even after drift.
+    let clocks = (2 * SECOND, 13 * SECOND);
+    assert_eq!(
+        synchronise(&mut follower, &responder, None, clocks),
+        RESTARTED
+    );
+    assert_eq!(follower.offset(clocks.0).unwrap().ns, (11 * SECOND) as i64);
+    assert_eq!(follower.ssrc(), None);
+    assert_eq!(follower.due(first.ssrc, sample, clocks.0), None);
+
+    // The new stream happens to use the old timestamp. Only its own SSRC
+    // can name the sample, and it is due on the speaker's new time line.
+    let next = Timeline {
+        ssrc: 8,
+        starts: 14 * SECOND,
+        ..first
+    };
+    let clocks = (3 * SECOND, next.starts);
+    assert_eq!(
+        synchronise(&mut follower, &responder, Some(&next), clocks),
+        FRESH
+    );
+    assert_eq!(follower.due(first.ssrc, sample, clocks.0), None);
+    let due = follower.due(next.ssrc, sample, clocks.0).unwrap();
+    assert_eq!(due.ns, (clocks.0 + 5 * MS) as i64);
+}
+
+#[test]
 fn a_restarted_sender_is_another_clock() {
     // Another program can take the port in between. That is rare.
     assert!((0..20).any(|_| restarts()));
