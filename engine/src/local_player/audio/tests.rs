@@ -980,6 +980,86 @@ fn sleep_survives_the_automatic_advance_to_the_next_file() {
 }
 
 #[test]
+fn sleep_expires_while_paused_and_stops_without_a_command() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    // Hold before the first render, so the frontier is 0. Pause and a 1 s sleep
+    // are queued before anything is published. The second includes the fade.
+    let held = player.hold_after(Order::Play(rig.track(96_000)));
+    let instance = player.status().instance.expect("playback");
+    let mut pause = player.order(Order::Pause).unwrap();
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance,
+        })
+        .unwrap();
+    drop(held);
+    assert_eq!(finish(&mut pause), Some(Ok(None)));
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    assert_eq!(player.status().state, State::Paused);
+    let at = player.status().rendered_position_ms;
+    // Device silence is published and moves the frontier. The deadline is one
+    // second of it. No stop and no cancel: the timer ends the session.
+    let wait = Instant::now() + HANG;
+    let mut silent = 0u64;
+    while player.status().state != State::Stopped {
+        while let Some((left, right)) = take_raw(&mut speaker) {
+            assert_eq!((left, right), (0, 0), "pause published programme audio");
+            silent += 1;
+        }
+        assert!(
+            Instant::now() < wait,
+            "the pause did not reach the deadline"
+        );
+        assert!(silent <= 48_000, "published past the one-second deadline");
+        if !speaker.receive() {
+            speaker.wait(20);
+        }
+    }
+    assert_eq!(silent, 48_000, "the deadline did not end the pause");
+    assert_eq!(player.status().rendered_position_ms, at);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+#[test]
+fn sleep_expires_after_the_automatic_advance_and_stops_without_a_command() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    // The first file is 24 000 frames. The sleep is 1 s from a frontier of 0,
+    // so the deadline is frame 48 000: the second file has already begun.
+    let held = player.hold_after(Order::PlayFolder(rig.album(&[Some(24_000), Some(96_000)])));
+    let first = player.status().instance.expect("first");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance: first,
+        })
+        .unwrap();
+    drop(held);
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    speaker.expect(0..24_000);
+    let second = player.status().instance.expect("second");
+    assert_ne!(second, first);
+    assert_eq!(player.status().track.as_deref(), Some("album/1"));
+    // The second file restarts its content index at 0. Hear it through the
+    // deadline and no further. Nobody calls stop or cancel.
+    speaker.expect(0..24_000);
+    let wait = Instant::now() + HANG;
+    while player.status().state != State::Stopped {
+        assert!(Instant::now() < wait, "the advanced playback did not stop");
+        speaker.wait(20);
+    }
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    assert_eq!(speaker.silent, 0);
+    rig.assert_no_children();
+}
+
+#[test]
 fn pause_is_silent_and_resume_is_exact() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
