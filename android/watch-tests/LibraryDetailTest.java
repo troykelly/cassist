@@ -10,9 +10,11 @@ final class LibraryDetailTest {
     private static final String P = "ABCDEFGHIJKLMNOPQRSTUV", R = "BCDEFGHIJKLMNOPQRSTUVW", I = "CDEFGHIJKLMNOPQRSTUVWX", F = "DEFGHIJKLMNOPQRSTUVWXY";
     private static final class Wire implements LibraryBrowse.Transport {
         int requests, cancels;
+        boolean refuse;
         LibraryBrowse.Request last;
         CompletableFuture<Map<String, Object>> reply;
         public CompletableFuture<Map<String, Object>> send(LibraryBrowse.Request request) {
+            if (refuse) return null;
             last = request; requests++; return reply = new CompletableFuture<>();
         }
         public void cancel() { cancels++; }
@@ -40,6 +42,10 @@ final class LibraryDetailTest {
         var rows = loading.join().items(); var song = rows.get(0);
         check(browse.canOpenDetail(song) && !browse.canOpenDetail(rows.get(1)) && !browse.canOpenDetail(base));
         reject(browse.detail(base)); reject(browse.detail(rows.get(1))); check(wire.requests==6);
+        wire.refuse = true;
+        check(browse.detail(song).isCompletedExceptionally());
+        check(wire.requests == 6 && browse.canOpenDetail(song));
+        wire.refuse = false;
         var detail = browse.detail(song); check(wire.last.op().equals("library.detail") && wire.last.body().equals("{\"itemId\":\""+I+"\"}"));
         wire.answer(DETAIL); check(detail.join().artists().equals(java.util.List.of("Artist")));
         var stale = browse.detail(song); browse.reset(); wire.answer(DETAIL); reject(stale); check(!browse.canOpenDetail(song)); check(wire.cancels==1);

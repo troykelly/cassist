@@ -126,16 +126,15 @@ An engine selection or expected instance change requires a new owner; repair
 can replace a pin only for the same paired origin and instance, and cannot
 carry unresolved write uncertainty to a different pin.
 
-An explicit library refresh replaces the current provider roots or child page
-chain from its head, including after a cursor expires. It discards prior rows,
-detail eligibility and continuation state before sending one request without
-`after`. Consumers must clear their displayed page on starting refresh and
-drop superseded results. Refresh never runs automatically and is not allowed
-without a current scope, on a retired route, or while another read is in flight.
+An explicit library refresh starts the current provider roots or child traversal
+from its head, including after a cursor expires. Only when the request reserves
+credit does the pane discard prior rows, detail hints and continuation state.
+The request omits `after`. Local refusal leaves the current page and scope intact.
+Refresh never runs automatically and requires a current scope and a live route.
 
-On a live connection, a rejected page discards rows, detail hints and cursors
+On a live connection, an admitted page read that fails discards rows, detail hints and cursors
 but keeps the requested provider and ancestor path for explicit refresh or Back.
-A rejected detail drops only the selected row's hint. Neither failure triggers
+An admitted detail read that fails drops only the selected row's hint. Neither failure triggers
 a retry. Reset, close and lease loss still fence late replies.
 
 ## Checks

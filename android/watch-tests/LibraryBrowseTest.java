@@ -12,12 +12,14 @@ final class LibraryBrowseTest {
     private static final class Wire implements LibraryBrowse.Transport {
         int requests, cancels;
         boolean refuse, failImmediately;
+        Map<String, Object> immediate;
         LibraryBrowse.Request last;
         CompletableFuture<Map<String, Object>> reply;
         public CompletableFuture<Map<String, Object>> send(LibraryBrowse.Request request) {
             if (refuse) return null;
             if (failImmediately) return CompletableFuture.failedFuture(new java.io.IOException("Synthetic page error"));
-            last = request; requests++; return reply = new CompletableFuture<>();
+            last = request; requests++;
+            return reply = immediate == null ? new CompletableFuture<>() : CompletableFuture.completedFuture(immediate);
         }
         public void cancel() { cancels++; }
         void answer(String value) throws Exception { reply.complete(WatchJson.parse(value)); }
@@ -47,11 +49,13 @@ final class LibraryBrowseTest {
 
     private static void localRefusal() throws Exception {
         Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
-        var child = openChildren(browse, wire);
+        var providers = browse.providers(); wire.answer(provider("available"));
+        var provider = providers.join().get(0);
+        var child = openChildren(browse, wire, provider);
         int before = wire.requests;
         wire.refuse = true;
         reject(browse.refresh()); reject(browse.more()); reject(browse.children(child));
-        reject(browse.providers()); reject(browse.back());
+        reject(browse.roots(provider)); reject(browse.providers()); reject(browse.back());
         check(wire.requests == before);
         wire.refuse = false;
         var nested = browse.children(child);
@@ -60,9 +64,10 @@ final class LibraryBrowseTest {
         wire.failImmediately = true;
         reject(browse.back()); // A failed future is still admission, unlike refusal.
         wire.failImmediately = false;
+        wire.immediate = WatchJson.parse(children(I));
         var refresh = browse.refresh();
         check(wire.last.body().equals("{\"itemId\":\"" + I + "\"}"));
-        wire.answer(children(I)); check(refresh.isDone() && refresh.join().more());
+        check(refresh.isDone() && refresh.join().more());
     }
 
     private static void cancelledContinuation() throws Exception {
@@ -201,7 +206,10 @@ final class LibraryBrowseTest {
 
     private static LibraryBrowse.Item openChildren(LibraryBrowse browse, Wire wire) throws Exception {
         var providers = browse.providers(); wire.answer(provider("available"));
-        var roots = browse.roots(providers.join().get(0));
+        return openChildren(browse, wire, providers.join().get(0));
+    }
+    private static LibraryBrowse.Item openChildren(LibraryBrowse browse, Wire wire, LibraryBrowse.Provider provider) throws Exception {
+        var roots = browse.roots(provider);
         wire.answer("{\"providerId\":\"" + P + "\",\"items\":[" + item(I) + "],\"nextCursor\":null}");
         var children = browse.children(roots.join().items().get(0));
         wire.answer(children(I));
