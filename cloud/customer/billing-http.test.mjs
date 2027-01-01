@@ -93,7 +93,10 @@ test('ending a plan: a question first, then the button of the same session, for 
   const p=portal(t), a=await p.signIn('a',id(90)), asked=[], billing={...p.billing,view:()=>({state:'unpaid',end:'month'}),async end(...value) {asked.push(value);}};
   const handle=createBillingHttp({origin,identity,requestTimeoutMs:1000},{clock:()=>start,elapsed:()=>0,login:p.owner.localLogin,billing}), q={...p,handle};
   const ask=await handle(new Request(origin+'/billing/end',{headers:{cookie:a.cookie}})), page=await ask.text();
-  assert.equal(ask.status,200);assert.match(page,/End this plan\?/);assert.deepEqual(asked,[],'looking changes nothing');
+  assert.equal(ask.status,200);assert.match(page,/End this plan\?/);
+  assert.match(page,/If this plan has an open bill, we check and void that bill before the plan can end\./);
+  assert.deepEqual([asked,p.calls,p.db.prepare('SELECT count(*) AS n FROM billing').get().n],[[],[],0],
+    'reviewing neither ends a plan nor contacts Stripe nor creates a billing row');
   assert.equal((await press(q,a,'end',{mark:id(3),plans:'month'})).status,409);assert.equal((await press(q,a,'end',{mark:markIn(page)})).status,400);assert.deepEqual(asked,[]);
   assert.equal((await press(q,a,'end',{mark:markIn(page),plans:'month'})).headers.get('location'),origin+'/billing');assert.deepEqual(asked,[[await nameOf('a'),'month']]);
   assert.equal((await handle(new Request(origin+'/billing/end'))).headers.get('location'),origin+'/','a stranger');

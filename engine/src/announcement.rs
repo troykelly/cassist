@@ -95,14 +95,18 @@ impl Envelope {
         let (ramp, steady) = pcm.split_at_mut(ramp_frames * channels);
         let mut zero_ramp: Option<Range<usize>> = None;
         if ramp_frames != 0 {
-            let slope = (self.target - self.from) / self.steps as f32;
+            // Keep every frame index exact and avoid underflowing a tiny
+            // per-step gain. Round back to PCM gain precision only once.
+            let from = f64::from(self.from);
+            let slope = (f64::from(self.target) - from) / f64::from(self.steps);
+            let lo = self.from.min(self.target);
+            let hi = self.from.max(self.target);
             for (index, frame) in ramp.chunks_exact_mut(channels).enumerate() {
                 self.elapsed += 1;
                 self.current = if self.elapsed == self.steps {
                     self.target
                 } else {
-                    (self.from + slope * self.elapsed as f32)
-                        .clamp(self.from.min(self.target), self.from.max(self.target))
+                    ((from + slope * f64::from(self.elapsed)) as f32).clamp(lo, hi)
                 };
                 if self.current == 0.0 {
                     zero_ramp.get_or_insert(index..index).end = index + 1;
@@ -343,5 +347,44 @@ impl Mixer {
         } else {
             Err(Error::StaleSession)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Envelope;
+
+    #[test]
+    fn long_duck_attack_mutes_only_at_its_final_step() {
+        let steps = 1 << 25;
+        let mut envelope = Envelope {
+            from: 1.0,
+            current: 1.0 / (1 << 24) as f32,
+            target: 0.0,
+            elapsed: steps - 2,
+            steps,
+        };
+        let mut pcm = [1.0; 2];
+        let mut muted = Vec::new();
+        envelope.apply(1, &mut pcm, |span| muted.push(span));
+        assert_eq!(pcm, [1.0 / steps as f32, 0.0]);
+        assert_eq!(muted, vec![1..2]);
+    }
+
+    #[test]
+    fn tiny_duck_release_rounds_the_gain_not_the_slope() {
+        let target = f32::from_bits(3);
+        let mut envelope = Envelope {
+            from: 0.0,
+            current: 0.0,
+            target,
+            elapsed: 0,
+            steps: 8,
+        };
+        let mut pcm = [1.0; 8];
+        let mut muted = Vec::new();
+        envelope.apply(1, &mut pcm, |span| muted.push(span));
+        assert_eq!(pcm.map(f32::to_bits), [0, 1, 1, 2, 2, 2, 3, 3]);
+        assert_eq!(muted, vec![0..1]);
     }
 }

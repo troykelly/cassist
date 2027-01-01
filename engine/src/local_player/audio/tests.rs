@@ -56,6 +56,8 @@ const STEADY: Timing = Timing {
     late_look: false,
     hold_lengths: None,
     clock_ahead: None,
+    terminal_prefix: None,
+    short_write: None,
 };
 /// Silence soon follows when the decoder has nothing.
 const EAGER: Timing = Timing {
@@ -679,6 +681,59 @@ fn plays_every_frame_of_a_long_track_once_then_stops() {
     assert_eq!(speaker.silent, 0);
     let status = player.status();
     assert_eq!((status.track, status.error), (None, None));
+    rig.assert_no_children();
+}
+
+#[test]
+fn terminal_render_drains_only_its_published_prefix_then_can_play_again() {
+    const PREFIX: u64 = 7;
+    const FRAMES: u64 = 4_096;
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        terminal_prefix: Some(PREFIX),
+        ..STEADY
+    });
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(FRAMES)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..PREFIX, "terminal prefix");
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(player.status().error, None);
+    drop(speaker);
+    rig.assert_no_children();
+
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(FRAMES)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..FRAMES, "restart");
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+/// One real write accepts fewer than `PIPE_BUF` bytes of a 1024-frame block,
+/// and splits a frame. The rest of that block is written afterwards. The next
+/// decoder does not start.
+#[test]
+fn a_short_nonblocking_write_still_drains_only_the_published_prefix() {
+    const PREFIX: u64 = 1024;
+    const FRAMES: u64 = 4_096;
+    const SHORT: usize = 1001;
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        terminal_prefix: Some(PREFIX),
+        short_write: Some(SHORT),
+        ..STEADY
+    });
+    let mut speaker = Speaker::open(&rig);
+    player
+        .play_folder(rig.album(&[Some(FRAMES), Some(FRAMES)]))
+        .unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..PREFIX, "short write");
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(player.status().error, None);
+    assert_eq!(rig.started("decoders").len(), 1);
     rig.assert_no_children();
 }
 
