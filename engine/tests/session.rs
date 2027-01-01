@@ -532,11 +532,11 @@ fn nested_duck_interrupt_during_restore_keeps_new_level_and_rejects_old_ownershi
     assert_eq!(out[0], 0.375);
 
     // Interrupt that outer clip mid-release. The following render changes the
-    // primary level and must retarget from the current envelope value.
+    // programme sample amplitude and must retarget from the current envelope value.
     s.interrupt_announcements(owner).unwrap();
 
     // The cancelled handles and another owner cannot mutate the recovery.
-    let mut other = Session::new(limits(1, 8), 0).unwrap();
+    let other = Session::new(limits(1, 8), 0).unwrap();
     let foreign = other.id();
     assert_eq!(s.interrupt_announcements(foreign), Err(Error::WrongOwner));
     assert_eq!(
@@ -558,12 +558,12 @@ fn nested_duck_interrupt_during_restore_keeps_new_level_and_rejects_old_ownershi
         Some(Input {
             epoch,
             start_frame: 103,
-            samples: &[0.5; 3],
+            samples: &[0.25; 3],
         }),
         [None, None],
         &mut restored[..3],
     )
     .unwrap();
-    assert_eq!(restored[..3], [0.3125, 0.5, 0.5]);
+    assert_eq!(restored[..3], [0.15625, 0.25, 0.25]);
     assert_eq!(s.head(), 106);
 }
