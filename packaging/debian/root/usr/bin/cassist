@@ -8,13 +8,11 @@ export PATH
 
 usage() {
     cat <<'TEXT'
-Use the web page of Cassist for everything. These words are for the computer itself:
-  sudo cassist pair --browser --setup   a code for a browser
-  sudo cassist pair           a code for an app
-  sudo cassist paired         the paired devices
-  sudo cassist unpair ID      remove one
-  sudo cassist status         whether it runs, and what it plays
-Also: list, play, pause, resume, stop, next, previous, seek, repeat, shuffle, volume, source
+After installing this package, check local diagnostics:
+  sudo cassist status
+
+If it reports not_configured, the engine answered but playback is not configured.
+First boot does not offer browser setup, pairing or playback.
 TEXT
 }
 

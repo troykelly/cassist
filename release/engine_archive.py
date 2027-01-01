@@ -23,10 +23,12 @@ from release.ha_integration import Refused, require, write_new
 from release.versions import Version
 
 PLATFORMS = {"aarch64-unknown-linux-gnu": ("arm64", 183), "x86_64-unknown-linux-gnu": ("amd64", 62)}
+PLAYGROUND = "cassist-playground.html"
 # In this order.
 MODES = {"cassist-engine": 0o755, "install": 0o755, "release.json": 0o644, "LICENSE": 0o644,
-         "THIRD-PARTY-NOTICES.txt": 0o644, "rust-sbom.json": 0o644}
+         "THIRD-PARTY-NOTICES.txt": 0o644, "rust-sbom.json": 0o644, PLAYGROUND: 0o644}
 INPUTS = [name for name in MODES if name != "release.json"]
+BUILD_INPUTS = [name for name in INPUTS if name != PLAYGROUND]
 CAPABLE = {"schema": 2, "lanListener": True, "helperLimits": {"decoder": True, "output": True}}
 COMMIT = re.compile(r"[0-9a-f]{64}")
 MAX_FILE = 64 * 1024**2
@@ -129,18 +131,21 @@ def main():
     parser.add_argument("--version", required=True, help="CalVer of the release")
     parser.add_argument("--commit", required=True)
     parser.add_argument("--target", required=True, choices=PLATFORMS)
-    parser.add_argument("--input", type=Path, help=f"pack: folder with {', '.join(INPUTS)}")
+    parser.add_argument("--input", type=Path, help=f"pack: folder with {', '.join(BUILD_INPUTS)}")
     parser.add_argument("--output", type=Path, required=True, help="existing folder for the archive, or that holds it")
     args = parser.parse_args()
     try:
         version = Version.parse(args.version)
         path = args.output / f"{folder_name(version, args.target)}.tar"
+        renderer = Path(__file__).resolve().parents[1] / "api/v1/playground.py"
+        playground = subprocess.check_output([sys.executable, "-I", "-S", "-B", renderer], timeout=30)
         if args.action == "pack":
             require(args.input is not None, "--input is needed")
-            require({entry.name for entry in args.input.iterdir()} == set(INPUTS)
-                    and all((args.input / name).is_file() and not (args.input / name).is_symlink() for name in INPUTS),
+            require({entry.name for entry in args.input.iterdir()} == set(BUILD_INPUTS)
+                    and all((args.input / name).is_file() and not (args.input / name).is_symlink() for name in BUILD_INPUTS),
                     "not exactly the expected files")
-            files = {name: (args.input / name).read_bytes() for name in INPUTS}
+            files = {name: (args.input / name).read_bytes() for name in BUILD_INPUTS}
+            files[PLAYGROUND] = playground
             with tempfile.TemporaryDirectory() as scratch:
                 engine = Path(scratch, "cassist-engine")
                 engine.write_bytes(files["cassist-engine"])
@@ -150,8 +155,9 @@ def main():
             require(unpack(data, version, args.commit, args.target) == files, "the archive reads back differently")
             write_new(path, data)
         data = path.read_bytes()
-        unpack(data, version, args.commit, args.target)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        require(unpack(data, version, args.commit, args.target)[PLAYGROUND] == playground,
+                "the playground does not match the checkout")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Engine archive refused: {error if isinstance(error, Refused) else type(error).__name__}\n")
     print(json.dumps({"asset": path.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}))
 

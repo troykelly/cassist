@@ -22,6 +22,10 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'LICENSES/**'
+      - 'api/v1/openapi.json'
+      - 'api/v1/playground.html'
+      - 'api/v1/playground.py'
+      - 'api/v1/tests/exchanges.json'
       - 'custom_components/cassist/**'
       - 'engine/**'
       - 'release/*.py'
@@ -108,6 +112,7 @@ jobs:
       - name: Play a sound with the packed engine on Debian 12
         run: |
           docker run --rm -v "$PWD/release:/src/release:ro" -v "$PWD/engine/tests:/src/engine/tests:ro" \
+            -v "$PWD/api/v1:/src/api/v1:ro" \
             -v "$RUNNER_TEMP/files:/files:ro" -w /src \
             -e ASSET -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$DEBIAN_IMAGE" bash -euo pipefail -c '
               apt-get -qq -o APT::Update::Error-Mode=any update
