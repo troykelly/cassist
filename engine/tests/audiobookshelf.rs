@@ -1,5 +1,5 @@
 use cassist_engine::{
-    abs_progress::Position,
+    abs_progress::{Error as ProgressError, Position},
     audiobookshelf::{BookFilter, BookSort, Client, Error, Flush, Id, PatchStatus, Target},
     url_source::{Error as Transport, HttpSource, HttpsTrust, Limits, OriginRule, PrivateHeaders},
     Config, Input, Programme,
@@ -458,6 +458,34 @@ async fn failures_are_not_absence_and_malformed_metadata_is_rejected() {
     for invalid in ["..", "a/b", "a%2fb", "a?x", "a\\b", "", "a\r\n"] {
         assert!(Id::new(invalid).is_err());
     }
+}
+
+#[tokio::test]
+async fn finished_book_rejects_resume_and_seek_even_before_the_last_frame() {
+    let (server, client) = setup(WAIT).await;
+    let worker = tokio::spawn(async move {
+        let initial = snapshot(remote(1.3, 13.0 / 30.0, 1, true));
+        server.json(ITEM_PATH, initial.clone()).await;
+        server.json(ITEM_PATH, initial).await; // unchanged preflight
+        server.no_request().await;
+    });
+    let mut selection = client.select(book(), RATE).await.unwrap();
+    let mut playback = selection.progress().unwrap();
+    let mut p = programme();
+    let checkpoint = playback.checkpoint();
+    assert_eq!(checkpoint.frame, 13);
+    assert!(checkpoint.finished);
+    assert_eq!(
+        playback.resume(&mut p),
+        Err(Error::Progress(ProgressError::Finished))
+    );
+    assert_eq!(
+        playback.seek(&mut p, Position::Item(5)),
+        Err(Error::Progress(ProgressError::Finished))
+    );
+    assert_eq!(playback.checkpoint(), checkpoint);
+    assert_eq!(playback.flush().await, Ok(Flush::Idle));
+    worker.await.unwrap();
 }
 
 #[tokio::test]

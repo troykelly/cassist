@@ -130,6 +130,30 @@ async fn pinned_relative_redirect_and_short_chunked_reads() {
 }
 
 #[tokio::test]
+async fn eof_releases_grant_permit_before_reader_is_dropped() {
+    let (listener, origin) = listener().await;
+    let grant = source(&origin, vec![rule(&origin)], 1);
+    let server = tokio::spawn(async move {
+        answer(&listener, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na").await;
+        answer(&listener, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb").await;
+    });
+
+    let mut first = grant.open().await.unwrap();
+    let mut dst = [0];
+    assert_eq!(first.read(&mut dst).await, Ok(1));
+    assert_eq!(dst, *b"a");
+    assert_eq!(first.read(&mut dst).await, Ok(0));
+
+    let mut second = grant.open().await.unwrap();
+    assert_eq!(first.read(&mut dst).await, Ok(0));
+    assert!(matches!(grant.open().await, Err(Error::Busy)));
+    assert_eq!(second.read(&mut dst).await, Ok(1));
+    assert_eq!(dst, *b"b");
+    assert_eq!(second.read(&mut dst).await, Ok(0));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn denies_redirect_to_unapproved_port_before_connecting() {
     let (from, origin) = listener().await;
     let (to, other) = listener().await;
@@ -302,6 +326,9 @@ async fn timeouts_and_revocation_close_sockets_without_background_ingest() {
                     .unwrap(),
                 0
             );
+            if !revoke {
+                answer(&listener, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx").await;
+            }
         });
         let mut read = grant.open().await.unwrap();
         assert_eq!(read.read(&mut []).await, Err(Error::InvalidRead));
@@ -327,6 +354,12 @@ async fn timeouts_and_revocation_close_sockets_without_background_ingest() {
         assert_eq!(dst, [0x55; 8]);
         if revoke {
             assert!(matches!(grant.open().await, Err(Error::Revoked)));
+        } else {
+            let mut reopened = grant.open().await.unwrap();
+            assert_eq!(read.read(&mut dst).await, Err(Error::Closed));
+            assert_eq!(dst, [0x55; 8]);
+            assert_eq!(reopened.read(&mut dst).await, Ok(1));
+            assert_eq!(dst[0], b'x');
         }
         server.await.unwrap();
     }
