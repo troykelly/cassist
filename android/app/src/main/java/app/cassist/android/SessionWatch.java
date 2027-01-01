@@ -187,7 +187,9 @@ final class SessionWatch {
             synchronized (transmit) {
                 if (retired) return;
                 switchDetail = pending == null && (detailInvalidated || !Objects.equals(desired, detail == null ? null : detail.session));
-                libraryReady = browse && !switchDetail && !detailInvalidated;
+                // A writer can drop an unsent edit while the reader sleeps. Browse may then use
+                // the free credit; only an actual registration needs to reserve it here.
+                libraryReady = browse && !switchDetail;
                 commandsReady = commandsAvailable && !switchDetail;
                 if (switchDetail) { detailInvalidated = false; currentDetail = null; blockedRevision = null; }
             }
@@ -404,7 +406,6 @@ final class SessionWatch {
             synchronized (transmit) {
                 if (!Objects.equals(desired, selected)) {
                     detailInvalidated = true;
-                    libraryReady = false;
                     currentDetail = null;
                     blockedRevision = null;
                     commandGuard.retire(commandLease);

@@ -27,10 +27,11 @@ final class DetailWatchRecoveryTest {
         """;
 
     public static void main(String[] args) throws Exception {
-        new Script(false).run();
-        new Script(true).run();
-        System.out.println("Detail recovery during browse and cancelled browse passed");
+        for (Scenario scenario : Scenario.values()) new Script(scenario).run();
+        System.out.println("Detail recovery during browse, cancelled browse and unsent edit passed");
     }
+
+    private enum Scenario { BROWSE, CANCEL, UNSENT_EDIT }
 
     private static final class Deadline extends FutureTask<Void> implements ScheduledFuture<Void> {
         Deadline() { super(() -> null); }
@@ -39,7 +40,10 @@ final class DetailWatchRecoveryTest {
     }
 
     private static final class Script implements SessionWatch.Wire, SessionWatch.Consumer {
-        private final boolean cancel;
+        private final Scenario scenario;
+        private final CompletableFuture<Void> release = new CompletableFuture<>();
+        private CompletableFuture<QueueCommand.Outcome> edit;
+        private SessionWatch.Detail original;
         private final ArrayBlockingQueue<String> sent = new ArrayBlockingQueue<>(8);
         private final List<String> revisions = new ArrayList<>();
         private final QueueCommand.Guard guard = new QueueCommand.Guard();
@@ -48,12 +52,13 @@ final class DetailWatchRecoveryTest {
         private volatile boolean open = true;
         private int step;
 
-        Script(boolean cancel) { this.cancel = cancel; }
+        Script(Scenario scenario) { this.scenario = scenario; }
         void run() throws IOException {
             Object oldLease = new Object();
             check(guard.claim(oldLease), "seed old write");
             guard.settle(oldLease, true);
-            watch.run(true, "engine", ignored -> {});
+            try { watch.run(true, "engine", ignored -> {}); }
+            finally { release.complete(null); }
             check(step == 11 && sent.isEmpty(), "unexpected final wire activity");
         }
 
@@ -67,34 +72,65 @@ final class DetailWatchRecoveryTest {
                     ack(OLD, 0);
                     browse = watch.library().providers();
                     request(4, "library.providers", "{}");
+                    if (scenario == Scenario.UNSENT_EDIT) {
+                        check(watch.acknowledgeUncertainty(), "initial recovery refused");
+                        // Hold the sole writer in the previous cancel, outside the transmit lock.
+                        watch.library().reset();
+                        expect("{\"type\":\"cancel\",\"id\":4}");
+                        yield result(4, "{\"providers\":[]}");
+                    }
                     yield event(LIST, 1, listSnapshot(false));
                 }
-                case 5 -> { ack(LIST, 1); yield event(LIST, 2, listSnapshot(true)); }
+                case 5 -> {
+                    if (scenario == Scenario.UNSENT_EDIT) {
+                        check(browse.isCompletedExceptionally(), "reset delivered browse");
+                        edit = watch.edit(original, "row", null, true);
+                        check(!edit.isDone() && guard.writeState() == QueueCommand.WriteState.PENDING, "edit not admitted");
+                        yield event(LIST, 1, listSnapshot(false));
+                    }
+                    ack(LIST, 1); yield event(LIST, 2, listSnapshot(true));
+                }
                 case 6 -> {
+                    if (scenario == Scenario.UNSENT_EDIT) { ack(LIST, 1); yield event(LIST, 2, listSnapshot(true)); }
                     ack(LIST, 2);
-                    yield cancel ? event(OLD, 1, detailSnapshot("obsolete")) : event(LIST, 2, listSnapshot(true));
+                    yield scenario == Scenario.CANCEL ? event(OLD, 1, detailSnapshot("obsolete")) : event(LIST, 2, listSnapshot(true));
                 }
                 case 7 -> {
+                    if (scenario == Scenario.UNSENT_EDIT) {
+                        ack(LIST, 2);
+                        // The reader is now idle. No incoming frame can restore admission for us.
+                        release.complete(null);
+                        check(edit.orTimeout(3, TimeUnit.SECONDS).join().equals(QueueCommand.UNSENT), "edit not dropped");
+                        browse = watch.library().providers();
+                        check(!browse.isDone(), "quiet reader refused browse after unsent edit");
+                        request(6, "library.providers", "{}");
+                        yield event(OLD, 1, detailSnapshot("obsolete"));
+                    }
                     check(revisions.equals(List.of("\"original\"")) && sent.isEmpty(), "obsolete detail was published or ACKed");
                     check(!watch.acknowledgeUncertainty(), "obsolete detail unlocked recovery");
-                    if (cancel) {
+                    if (scenario == Scenario.CANCEL) {
                         watch.library().reset();
                         expect("{\"type\":\"cancel\",\"id\":4}");
                         yield "{\"type\":\"watchEnd\",\"watchId\":\"" + OLD + "\",\"code\":\"resync_required\"}";
                     }
                     yield event(LIST, 2, listSnapshot(true));
                 }
-                case 8 -> { check(sent.isEmpty(), "unexpected work while browse held credit"); yield result(4, "{\"providers\":[]}"); }
+                case 8 -> {
+                    check(sent.isEmpty() && revisions.equals(List.of("\"original\"")), "unexpected ACK, write or stale publication");
+                    yield result(scenario == Scenario.UNSENT_EDIT ? 6 : 4, "{\"providers\":[]}");
+                }
                 case 9 -> {
-                    check(cancel ? browse.isCompletedExceptionally() : browse.join().isEmpty(), "wrong browse completion");
+                    check(scenario == Scenario.CANCEL ? browse.isCompletedExceptionally() : browse.join().isEmpty(), "wrong browse completion");
                     expect("{\"type\":\"watchClose\",\"watchId\":\"" + OLD + "\"}");
-                    requestDetail(5);
-                    yield registered(5, FRESH, detailSnapshot("fresh"));
+                    int id = scenario == Scenario.UNSENT_EDIT ? 7 : 5;
+                    requestDetail(id);
+                    yield registered(id, FRESH, detailSnapshot("fresh"));
                 }
                 case 10 -> {
                     ack(FRESH, 0);
                     check(revisions.equals(List.of("\"original\"", "\"fresh\"")), "fresh detail not published exactly once");
-                    check(watch.acknowledgeUncertainty(), "initial fresh detail did not allow explicit recovery");
+                    if (scenario == Scenario.UNSENT_EDIT) check(guard.writeState() == QueueCommand.WriteState.CLEAR, "unsent edit left uncertainty");
+                    else check(watch.acknowledgeUncertainty(), "initial fresh detail did not allow explicit recovery");
                     yield null;
                 }
                 default -> throw new AssertionError("unexpected read");
@@ -102,14 +138,20 @@ final class DetailWatchRecoveryTest {
         }
 
         @Override public String sessions(List<String> ids) { return ids.contains("id") ? "id" : null; }
-        @Override public void detail(SessionWatch.Detail snapshot) { revisions.add(snapshot.revision()); }
+        @Override public void detail(SessionWatch.Detail snapshot) {
+            if (original == null) original = snapshot;
+            revisions.add(snapshot.revision());
+        }
         @Override public boolean isOpen() { return open; }
         @Override public boolean commandsEcho() { return true; }
         @Override public boolean audioDetailEcho() { return false; }
         @Override public void close() { open = false; }
         @Override public long firstByteMs(long started, long now) { return started; }
         @Override public ScheduledFuture<?> expireAfter(long millis) { return new Deadline(); }
-        @Override public void sendText(String text) { sent.add(text); }
+        @Override public void sendText(String text) {
+            sent.add(text);
+            if (scenario == Scenario.UNSENT_EDIT && text.startsWith("{\"type\":\"cancel\"")) release.orTimeout(5, TimeUnit.SECONDS).join();
+        }
 
         private void expect(String expected) throws IOException {
             try {
