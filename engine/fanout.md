@@ -68,6 +68,16 @@ only required profiles. Read is constant time and does not copy payload bytes.
 There is no dependency, imported media, or proprietary codec. Code uses the
 [engine licence](../LICENSE).
 
+`Fanout::preflight` validates the same layout as construction without allocating
+or minting a producer identity. It reports logical bytes for profile records,
+block ranges and reader slots (excluding inline state and allocator overhead),
+retained PCM bytes for the unique profile rings, and the number of reader slots
+visited per successful publish, including empty slots. More readers sharing a
+profile add metadata and scan work, not another PCM ring. These counts do not
+measure CPU time or account for other engine components. Preflight does not
+reserve resources, guarantee allocation success, or implement measured aggregate
+admission. The per-fan-out caps above are unchanged.
+
 Run `cargo test --locked --offline --test fanout` for wire vectors, isolation,
 read and drop behavior, integration with two overlapping announcement fades
 and independent presentation evidence, and a 50,000-block synthetic wrap and
