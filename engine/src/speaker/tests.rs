@@ -587,7 +587,9 @@ fn packet_with(sequence: u16, timestamp: u32) -> Vec<u8> {
     let mut packet = packet_at(0);
     packet[2..4].copy_from_slice(&sequence.to_be_bytes());
     packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
-    packet[12..14].copy_from_slice(&sequence.to_be_bytes());
+    let sample = sequence.to_be_bytes();
+    packet[12..14].copy_from_slice(&sample);
+    packet[14..16].copy_from_slice(&sample);
     packet
 }
 
@@ -661,7 +663,7 @@ fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
     assert!(buffer.insert(&late_packet));
     assert!(buffer.insert(&early_packet));
     assert_eq!(buffer.latest(late_packet.ssrc), Some(120));
-    // Network order is swapped when the frame is stored.
+    // Both channels carry the sequence. Network order is swapped when stored.
     let sample = |sequence: u16| {
         let [a, b] = sequence.to_be_bytes();
         [b, a, b, a]
