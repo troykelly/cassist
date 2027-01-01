@@ -204,6 +204,11 @@ say whether it changed since the previous release.
 
 ## Check a download
 
+Both Linux engine archives include the [offline API playground](../../api/v1/README.md)
+beside the engine, not in the installed service. To restore a lost page, verify and
+extract the same release archive again. Older archives may lack the page; their
+original checksums and recovery records still apply.
+
 Is the file complete? In a folder with the download and `SHA256SUMS`:
 
 ```sh

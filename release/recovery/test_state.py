@@ -208,6 +208,46 @@ except Busy:
         self.assertEqual((status.decision, status.exposed), ('restored', ()))
         self.assertIsNone(self.store.current('stable'))
 
+    def test_reopen_mid_rollback_reconciles_only_remaining_restore(self):
+        # The store is closed cleanly and opened again in one process. This is no crash or power loss.
+        previous = self.candidate()
+        candidate = self.candidate(n=2, code=2)
+        version = candidate[0].version
+        with self.store.delivery() as turn:
+            self.admit(turn, previous)
+            stable = self.finish(turn, previous)
+            self.admit(turn, candidate)
+            while (first := turn.next_operation(version)).phase == 'stage':
+                self.observe(turn, first, state.Result.MATCH)
+            self.observe(turn, first, state.Result.MATCH)
+            second = turn.next_operation(version)
+            self.observe(turn, second, state.Result.UNHEALTHY)
+
+            restored = turn.next_operation(version)
+            self.assertEqual((restored.phase, restored.target), ('restore', second.target))
+            self.assertEqual(self.observe(turn, restored, state.Result.ABSENT).operation, restored)
+            self.assertIsNone(self.observe(turn, restored, state.Result.MATCH))
+            outstanding = turn.next_operation(version)
+            self.assertEqual((outstanding.phase, outstanding.target), ('restore', first.target))
+            self.assertEqual(self.observe(turn, outstanding, state.Result.ABSENT).operation, outstanding)
+            # The provider applied this restore, but its answer was lost before checkpointing.
+            self.assertEqual(self.store.current('stable'), stable)
+
+        reopened = self.reopen()
+        with reopened.delivery() as turn:
+            self.assertEqual(turn.recovery_head().pending, outstanding)
+            with self.assertRaisesRegex(state.Refused, 'rollback is incomplete'):
+                turn.finish_rollback(version)
+            self.assertEqual(turn.next_operation(version), outstanding)
+            self.assertIsNone(self.observe(turn, outstanding, state.Result.MATCH))  # No new write permit.
+            self.assertIsNone(turn.next_operation(version))  # Neither restore is repeated.
+            self.assertEqual(reopened.current('stable'), stable)
+            turn.finish_rollback(version)
+            self.assertIsNone(turn.recovery_head())
+        status = reopened.status(version)
+        self.assertEqual((status.decision, status.exposed), ('restored', ()))
+        self.assertEqual(reopened.current('stable'), stable)
+
     def test_issued_activation_requires_positive_resolution_after_failure(self):
         candidate = self.candidate()
         version = candidate[0].version

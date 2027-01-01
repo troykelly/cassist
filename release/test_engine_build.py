@@ -172,8 +172,19 @@ class BuildTests(unittest.TestCase):
         modules = [path.removeprefix(f"{ROOT}/") for path in loaded.stdout.splitlines() if path.startswith(f"{ROOT}/")]
         self.assertIn("release/rights/engine.py", modules)
         modules.append(engine_build.INSTALLER)
+        # release.engine_archive starts this program, which reads the other three. No import shows them.
+        modules += ["api/v1/playground.py", "api/v1/playground.html", "api/v1/openapi.json", "api/v1/tests/exchanges.json"]
         self.assertEqual([path for path in modules if not any(re.fullmatch(one, path) for one in filters)
                           and (ROOT / path).stat().st_size], [])
+
+    def test_both_containers_that_handle_the_archive_have_the_playground(self):
+        workflow = (ROOT / ".github/workflows/release-build.yml").read_text()
+        runs = [run for run in workflow.split("docker run ")[1:] if "release/engine_archive.py" in run]
+        self.assertEqual(len(runs), 2)
+        for run, mounts in zip(runs, ({"$PWD:/src:ro"}, {"$PWD/release:/src/release:ro", "$PWD/api/v1:/src/api/v1:ro"})):
+            options = run.split(" bash -euo pipefail -c ", 1)[0]
+            self.assertLessEqual(mounts, set(re.findall(r'-v "([^"]+)"', options)))
+            self.assertIn(" -w /src ", options)
 
     def test_no_file_at_the_top_of_the_repository_changes_the_build(self):
         """Whatever lies there, the build's programs take Python's own modules, and the named compiler."""
