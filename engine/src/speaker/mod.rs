@@ -374,9 +374,8 @@ impl Speaker {
         self.keep_time(now);
         // Not `now`: nothing is known about a time before the latest answer.
         let now_later = self.clock.now()?;
-        // Before any packet of this turn. A packet can still be wanted 700 ms
-        // after it arrived: 500 ms of lead and 200 ms of later output. Twice the
-        // reach is the next bound that still holds it.
+        // Before any packet of this turn. One reach still has a packet that was
+        // sent a full reach ahead. Twice the reach is the next bound.
         self.forget_if_quiet(now_later);
         self.take_music(now_later);
         self.take_repeated(now_later);
@@ -452,24 +451,9 @@ impl Speaker {
         }
     }
 
-    /// The same acceptance as one datagram in `turn`: a packet that is not
-    /// taken does not move when the last good one was kept.
-    pub(super) fn take_one(&mut self, packet: &Packet<'_>, now: u64) -> bool {
-        let taken = self.stream.take(packet, now);
-        if taken {
-            self.kept_at = Some(now);
-        }
-        taken
-    }
-
-    /// Local time of the last packet that was kept.
-    pub(super) fn kept_at(&self) -> Option<u64> {
-        self.kept_at
-    }
-
     /// A quiet stretch longer than twice the reach is another stretch of the
     /// stream, even when the timestamp has wrapped back inside it.
-    pub(super) fn forget_if_quiet(&mut self, now: u64) {
+    fn forget_if_quiet(&mut self, now: u64) {
         let Some(kept) = self.kept_at else {
             return;
         };
