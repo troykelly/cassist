@@ -20,7 +20,7 @@ use super::{
 use crate::lan_service::PlayerLink;
 use nix::fcntl::{Flock, FlockArg};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::{
     fs::{File, Permissions},
     io::{self, Write as _},
@@ -362,9 +362,35 @@ pub(super) fn run(
 
 const UNCONFIGURED: &str = "not_configured";
 
-/// Connections `say_unavailable` has accepted. Tests reset it; production never reads it.
+// Connections this thread's responder has accepted, then whether its drain has begun.
+// A test resets both. Production never reads them, and another test thread has its own.
 #[cfg(test)]
-static ACCEPTED_FOR_TEST: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ACCEPTED_FOR_TEST: Cell<usize> = const { Cell::new(0) };
+    static DRAINING_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Answers until `stop` finishes, then drops its sender and waits for every
+/// answer that has already been accepted. A signal uses this with the three
+/// stop signals. Dropping the responder instead would cancel an accepted reply.
+async fn until_stopped(
+    listener: &UnixListener,
+    user: u32,
+    category: &'static str,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    let (sender, stopped) = oneshot::channel();
+    let mut answering = std::pin::pin!(say_unavailable(listener, user, stopped, category));
+    let mut stopping = std::pin::pin!(async move {
+        stop.await;
+        drop(sender);
+    });
+    tokio::select! {
+        biased;
+        () = &mut stopping => answering.await,
+        () = &mut answering => {}
+    }
+}
 
 async fn serve_unconfigured(user: u32, path: PathBuf) -> Result<(), &'static str> {
     let handler = |kind| signal(kind).map_err(|_| "server_io");
@@ -373,26 +399,14 @@ async fn serve_unconfigured(user: u32, path: PathBuf) -> Result<(), &'static str
     let mut hangup = handler(SignalKind::hangup())?;
     let socket = Socket::bind(path)?;
     let _ = writeln!(io::stderr(), "{UNCONFIGURED}");
-    let (stop, stopped) = oneshot::channel();
-    let mut answering = std::pin::pin!(say_unavailable(
-        &socket.listener,
-        user,
-        stopped,
-        UNCONFIGURED,
-    ));
-    let mut stopping = std::pin::pin!(async {
+    until_stopped(&socket.listener, user, UNCONFIGURED, async {
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
             _ = hangup.recv() => {}
         }
-        drop(stop);
-    });
-    tokio::select! {
-        biased;
-        () = &mut stopping => answering.await,
-        () = &mut answering => {}
-    }
+    })
+    .await;
     Ok(())
 }
 
@@ -697,7 +711,7 @@ async fn say_unavailable(
         match accepted {
             Ok((stream, _)) => {
                 #[cfg(test)]
-                ACCEPTED_FOR_TEST.fetch_add(1, Ordering::Relaxed);
+                ACCEPTED_FOR_TEST.with(|count| count.set(count.get() + 1));
                 connections.spawn(async move {
                     answer_unavailable(stream, user, category).await;
                     drop(permit);
@@ -707,6 +721,8 @@ async fn say_unavailable(
         }
     }
     // One that says nothing must not hold up the player.
+    #[cfg(test)]
+    DRAINING_FOR_TEST.with(|draining| draining.set(true));
     let finish = async { while connections.join_next().await.is_some() {} };
     let _ = timeout(FINISH_LIMIT, finish).await;
 }
@@ -1092,10 +1108,9 @@ mod tests {
             });
     }
 
-    /// The connection is queued before the server is polled. The counter says
-    /// that it was accepted. The line is then left unfinished and the stop is
-    /// signalled. The newline arrives while the bounded read is still open, so
-    /// the reply is written, and an accepted idle peer cannot hold shutdown.
+    /// The connection is queued before the server is polled. This thread's
+    /// counter says that it was accepted. The same select that a signal uses
+    /// then reaches its drain before the unfinished line is completed.
     #[test]
     fn an_accepted_unconfigured_request_is_answered_when_shutdown_begins() {
         let scratch = Scratch::new();
@@ -1105,23 +1120,26 @@ mod tests {
             .build()
             .unwrap();
         let _guard = runtime.enter();
-        ACCEPTED_FOR_TEST.store(0, Ordering::Relaxed);
+        ACCEPTED_FOR_TEST.with(|count| count.set(0));
+        DRAINING_FOR_TEST.with(|draining| draining.set(false));
         let listener = UnixListener::bind(&path).unwrap();
         let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
         client.set_nonblocking(true).unwrap();
         let mut client = UnixStream::from_std(client).unwrap();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let mut answering = std::pin::pin!(say_unavailable(
+        let (fire, stop) = oneshot::channel::<()>();
+        let mut serving = std::pin::pin!(until_stopped(
             &listener,
             current_user().unwrap(),
-            stopped,
             UNCONFIGURED,
+            async {
+                let _ = stop.await;
+            },
         ));
         runtime.block_on(async {
             // The connection is already queued. One poll accepts it and no more.
             let accepted = futures_util::future::poll_fn(|context| {
-                let _ = answering.as_mut().poll(context);
-                if ACCEPTED_FOR_TEST.load(Ordering::Relaxed) == 1 {
+                let _ = serving.as_mut().poll(context);
+                if ACCEPTED_FOR_TEST.with(Cell::get) == 1 {
                     std::task::Poll::Ready(())
                 } else {
                     std::task::Poll::Pending
@@ -1144,26 +1162,29 @@ mod tests {
             timeout(Duration::from_millis(50), begun)
                 .await
                 .expect("the partial line was already answered");
-            drop(stop);
-            // The stop is in. The rest of the line is read inside the existing
-            // request limit, not by waiting out the idle drain.
+            drop(fire);
+            // The stop is in. Poll the real select until its drain begins,
+            // while the request line is still unfinished.
+            let draining = futures_util::future::poll_fn(|context| {
+                let _ = serving.as_mut().poll(context);
+                if DRAINING_FOR_TEST.with(Cell::get) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            timeout(Duration::from_millis(50), draining)
+                .await
+                .expect("shutdown had not reached its drain");
             write.write_all(b"}\n").await.unwrap();
             timeout(IO_LIMIT + Duration::from_millis(50), &mut reply)
                 .await
                 .expect("the accepted request was not answered")
                 .unwrap();
             assert_eq!(line, format!("{}\n", json!({ "error": UNCONFIGURED })));
-            // Nothing further is written. The accepted peer stays idle while
-            // shutdown drains it.
-            drop(write);
-            let idle = client.read_line(&mut line);
-            tokio::pin!(idle);
-            timeout(FINISH_LIMIT + Duration::from_millis(50), async {
-                (&mut answering).await;
-                let _ = timeout(Duration::from_millis(50), &mut idle).await;
-            })
-            .await
-            .expect("an idle accepted connection held shutdown");
+            timeout(FINISH_LIMIT + Duration::from_millis(50), serving)
+                .await
+                .expect("the accepted connection held shutdown");
         });
     }
 
