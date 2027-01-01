@@ -109,6 +109,9 @@ pub(super) struct Timing {
     /// Seconds by which the position is compared with a later time.
     #[cfg(test)]
     pub(super) clock_ahead: Option<&'static std::sync::atomic::AtomicU64>,
+    /// Publish only this many frames of the first decoded block in a test.
+    #[cfg(test)]
+    pub(super) terminal_prefix: Option<u64>,
 }
 
 impl Timing {
@@ -126,6 +129,8 @@ impl Timing {
         hold_lengths: None,
         #[cfg(test)]
         clock_ahead: None,
+        #[cfg(test)]
+        terminal_prefix: None,
     };
 
     #[cfg(test)]
@@ -560,8 +565,10 @@ impl Owner {
                     WAKE_TOKEN => woken = true,
                     OUTPUT_TOKEN => self.output_event(event.events()),
                     DECODER_TOKEN => {
-                        if let Err(error) = self.fill() {
-                            self.trouble(error);
+                        if !self.render_ended() {
+                            if let Err(error) = self.fill() {
+                                self.trouble(error);
+                            }
                         }
                     }
                     _ => {}
@@ -590,7 +597,11 @@ impl Owner {
             timeout = match self.advance() {
                 Ok(timeout) => timeout,
                 Err(error) => {
-                    self.trouble(error);
+                    if self.render_ended() {
+                        self.fail(error);
+                    } else {
+                        self.trouble(error);
+                    }
                     // Go straight on to the next track, if there is one.
                     self.active.is_some().then_some(Duration::ZERO)
                 }
@@ -927,6 +938,10 @@ impl Owner {
     fn begin_output(&mut self, paused: bool, old: Option<Active>) -> Result<(), Error> {
         self.decoded.clear();
         self.block.clear();
+        if self.render_ended() {
+            self.session =
+                Session::new(limits(), self.session.head()).map_err(|_| Error::Internal)?;
+        }
         let unused = old.filter(|active| !active.fed);
         let output = match unused {
             Some(active) => active.output,
@@ -1432,9 +1447,14 @@ impl Owner {
                 }
             }
         }
-        self.prepare()?;
+        if !self.render_ended() {
+            self.prepare()?;
+        }
         for _ in 0..BLOCKS_PER_TURN {
             if self.block.pending().is_empty() {
+                if self.render_ended() {
+                    return self.finish_output();
+                }
                 let ahead = self.paced.saturating_duration_since(Instant::now());
                 if !ahead.is_zero() {
                     return self.wait(false, ahead);
@@ -1449,21 +1469,10 @@ impl Owner {
                         self.prepare()?;
                         continue;
                     }
-                    Next::Finished => {
-                        if let Some(active) = self.active.as_mut() {
-                            if !active.fed {
-                                self.end();
-                                return Ok(None);
-                            }
-                            // Its hang-up would otherwise wake every wait.
-                            if let Some(source) = &mut active.source {
-                                source.decoder.watch(false)?;
-                            }
-                            active.output.finish_input();
-                            active.draining = Some(Instant::now());
-                        }
-                        return Ok(Some(EXIT_POLL));
-                    }
+                    Next::Finished => return self.finish_output(),
+                }
+                if self.block.pending().is_empty() && self.render_ended() {
+                    return self.finish_output();
                 }
             }
             let Some(active) = self.active.as_mut() else {
@@ -1491,21 +1500,46 @@ impl Owner {
         self.wait(true, limit)
     }
 
+    fn render_ended(&self) -> bool {
+        self.session.state() != crate::session::State::Live
+    }
+
+    fn finish_output(&mut self) -> Result<Option<Duration>, Error> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(None);
+        };
+        if !active.fed {
+            self.end();
+            return Ok(None);
+        }
+        // Its hang-up would otherwise wake every wait.
+        if let Some(source) = &mut active.source {
+            source.decoder.watch(false)?;
+        }
+        active.output.finish_input();
+        active.draining = Some(Instant::now());
+        Ok(Some(EXIT_POLL))
+    }
+
     /// Every wait while a track plays or is being opened goes through here.
     /// This pass may have noticed the end of a decoder only after it called
     /// `prepare`, so do that again: never wait for a file nobody is opening.
     /// An answer taken here has yet to wake the owner, so it is not slept on.
     fn wait(&mut self, output: bool, limit: Duration) -> Result<Option<Duration>, Error> {
-        self.prepare()?;
+        if !self.render_ended() {
+            self.prepare()?;
+        }
         self.watch(output)?;
         Ok(Some(limit))
     }
 
     fn watch(&mut self, output: bool) -> Result<(), Error> {
+        let ended = self.render_ended();
         if let Some(active) = self.active.as_mut() {
             active.output.watch(output)?;
             if let Some(source) = &mut active.source {
-                let wanted = source.decoder_ended.is_none() && self.decoded.free() >= REFILL_BYTES;
+                let wanted =
+                    !ended && source.decoder_ended.is_none() && self.decoded.free() >= REFILL_BYTES;
                 source.decoder.watch(wanted)?;
             }
         }
@@ -1629,6 +1663,15 @@ impl Owner {
             start_frame: source.next_frame,
             samples: &self.block.content[..samples],
         });
+        #[cfg(test)]
+        if frames > 0 {
+            if let Some(prefix) = self.timing.terminal_prefix.take() {
+                let owner = self.session.id();
+                self.session
+                    .schedule(owner, self.session.head() + prefix, NonZeroU32::MIN, None)
+                    .expect("valid test timer");
+            }
+        }
         let rendered = self
             .session
             .render(
@@ -1638,11 +1681,14 @@ impl Owner {
                 &mut self.block.rendered[..samples],
             )
             .map_err(|_| Error::Internal)?;
-        self.block.encode(samples);
         let now = Instant::now();
-        let length = Duration::from_secs(1) * (samples / CHANNELS) as u32 / SAMPLE_RATE;
-        self.paced =
-            self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
+        let published = (rendered.frames.end - rendered.frames.start) as usize;
+        if published != 0 {
+            self.block.encode(published * CHANNELS);
+            let length = Duration::from_secs(1) * published as u32 / SAMPLE_RATE;
+            self.paced =
+                self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
+        }
         if let Some(source) = source.filter(|_| rendered.primary_frames > 0) {
             source.next_frame += rendered.primary_frames;
             self.round.1 += rendered.primary_frames;

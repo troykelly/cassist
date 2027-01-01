@@ -56,6 +56,7 @@ const STEADY: Timing = Timing {
     late_look: false,
     hold_lengths: None,
     clock_ahead: None,
+    terminal_prefix: None,
 };
 /// Silence soon follows when the decoder has nothing.
 const EAGER: Timing = Timing {
@@ -679,6 +680,33 @@ fn plays_every_frame_of_a_long_track_once_then_stops() {
     assert_eq!(speaker.silent, 0);
     let status = player.status();
     assert_eq!((status.track, status.error), (None, None));
+    rig.assert_no_children();
+}
+
+#[test]
+fn terminal_render_drains_only_its_published_prefix_then_can_play_again() {
+    const PREFIX: u64 = 7;
+    const FRAMES: u64 = 4_096;
+    let rig = Rig::new();
+    let player = rig.player(Timing {
+        terminal_prefix: Some(PREFIX),
+        ..STEADY
+    });
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(FRAMES)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..PREFIX, "terminal prefix");
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(player.status().error, None);
+    drop(speaker);
+    rig.assert_no_children();
+
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(FRAMES)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..FRAMES, "restart");
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(player.status().error, None);
     rig.assert_no_children();
 }
 
