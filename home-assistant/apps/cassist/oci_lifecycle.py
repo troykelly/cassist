@@ -12,12 +12,15 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
 
 
 HEX = r"[0-9a-f]{64}"
 LABEL = "app.cassist.oci-fixture"
 TEST = "foreground::oci_supervisor_lifecycle"
+PYTHON = "/usr/bin/python3"
+STOP_BOUND = 6
 
 
 def inspect_one(result):
@@ -30,18 +33,50 @@ def passed(output):
             and bool(re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.M)))
 
 
-def archive_binaries(archive, paths, prefix):
+def archive_binaries(archive, files, prefix):
     with tarfile.open(fileobj=archive, mode="w") as tar:
-        for source, name in zip(paths, ("test", "engine"), strict=True):
+        for name, source in files.items():
             with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as binary:
                 info = os.fstat(binary.fileno())
-                if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or not info.st_size:
-                    raise ValueError("both inputs must be nonempty regular executables")
+                if (not stat.S_ISREG(info.st_mode) or not info.st_size
+                        or name != "stop.py" and not info.st_mode & 0o111):
+                    raise ValueError("invalid fixture input")
                 member = tarfile.TarInfo(f"{prefix}-{name}")
                 member.size = info.st_size
                 member.mode = 0o555
                 tar.addfile(member, binary)
     archive.seek(0)
+
+
+def check_pid1_stop(docker, owned, cid, helper, engine):
+    docker("start", cid)
+    try:
+        probe = docker("exec", cid, PYTHON, "-IB", helper, "probe", engine, timeout=12)
+    except subprocess.CalledProcessError:
+        # PID 1 may have exited before exec. Never relay arbitrary image logs.
+        try:
+            if owned(cid)["State"]["Status"] == "exited":
+                logs = docker("logs", "--tail", "1", cid, timeout=2)
+                if b"cassist-oci: synthetic identity unavailable\n" in (logs.stdout, logs.stderr):
+                    raise ValueError("PID 1 fixture needs working Python cryptography or /usr/bin/openssl in the pinned image") from None
+        except (OSError, subprocess.SubprocessError):
+            pass  # Log retrieval is optional; preserve the probe failure.
+        raise
+    if probe.stdout != b"engine PID 1 ready\n" or not owned(cid)["State"]["Running"]:
+        raise ValueError("engine PID 1 did not report readiness")
+    # Unlike stop on an already exited container, sending an explicit signal
+    # requires a running target. Do not let a runtime SIGKILL count as success.
+    deadline = time.monotonic() + STOP_BOUND
+    docker("kill", "--signal=SIGTERM", cid, timeout=STOP_BOUND)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("engine PID 1 stop deadline expired")
+    result = docker("wait", cid, timeout=remaining)
+    if time.monotonic() > deadline:
+        raise ValueError("engine PID 1 stop deadline expired")
+    state = owned(cid)["State"]
+    if result.stdout.strip() != b"0" or state["Status"] != "exited" or state["ExitCode"] != 0:
+        raise ValueError("engine PID 1 did not stop cleanly after SIGTERM")
 
 
 def run(args, scratch):
@@ -73,15 +108,25 @@ def run(args, scratch):
         return item
 
     with tempfile.TemporaryFile(dir=scratch) as archive:
-        archive_binaries(archive, (args.test_binary, args.engine), name)
+        engine, helper = f"/{name}-engine", f"/{name}-stop.py"
+        files = {"engine": args.engine}
+        if args.pid1_stop:
+            files["stop.py"] = Path(__file__).with_name("oci_stop_fixture.py")
+            entrypoint, command = PYTHON, ("-IB", helper, "launch", engine)
+            flags = ("--init=false", "--restart=no")
+        else:
+            files["test"] = args.test_binary
+            entrypoint, command = f"/{name}-test", (TEST, "--ignored", "--exact", "--nocapture")
+            flags = (f"--env=CASSIST_OCI_TEST_ENGINE={engine}",)
+        archive_binaries(archive, files, name)
         cid = None
         try:
             docker(
                 "create", "--name", name, "--label", f"{LABEL}={token}", "--cidfile", str(cidfile),
                 "--pull=never", "--platform=linux/arm64", "--network=none", "--user=65532:65532",
                 "--cap-drop=ALL", "--security-opt=no-new-privileges", "--no-healthcheck",
-                "--workdir=/tmp", "--env=TMPDIR=/tmp", f"--env=CASSIST_OCI_TEST_ENGINE=/{name}-engine",
-                "--entrypoint", f"/{name}-test", args.image, TEST, "--ignored", "--exact", "--nocapture",
+                "--workdir=/tmp", "--env=TMPDIR=/tmp", *flags,
+                "--entrypoint", entrypoint, args.image, *command,
             )
             cid = cidfile.read_text(encoding="ascii").strip()
             if not re.fullmatch(HEX, cid):
@@ -94,7 +139,13 @@ def run(args, scratch):
                     or not any(option in ("no-new-privileges", "no-new-privileges:true")
                                for option in settings.get("SecurityOpt", []))):
                 raise ValueError("created container does not match the isolation contract")
+            if args.pid1_stop and (settings.get("Init") is not False or settings["PidMode"] not in ("", "private")
+                                   or settings["RestartPolicy"]["Name"] != "no"
+                                   or config["Entrypoint"] != [entrypoint] or config["Cmd"] != list(command)):
+                raise ValueError("created container does not match the PID 1 contract")
             docker("cp", "-", f"{cid}:/", timeout=30, stdin=archive)
+            if args.pid1_stop:
+                return check_pid1_stop(docker, owned, cid, helper, engine)
             docker("start", "--attach", cid, timeout=60)
             state = owned(cid)["State"]
             # An attached client can return no stdout even on a clean exit.
@@ -103,20 +154,25 @@ def run(args, scratch):
                 raise ValueError("expected exactly one passing OCI lifecycle test")
         finally:
             # The unique label and name protect even recovery after a failed create.
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
                 item = owned(name)
                 docker("rm", "--force", item["Id"])
             except (subprocess.SubprocessError, ValueError, KeyError) as error:
                 raise RuntimeError(f"cannot confirm cleanup of {name} (known ID: {cid})") from error
+            finally:
+                signal.signal(signal.SIGINT, interrupt)
+                signal.signal(signal.SIGTERM, term)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", type=Path, required=True, help="local Docker daemon Unix socket")
     parser.add_argument("--image", required=True, help="full local sha256 image ID")
-    parser.add_argument("--test-binary", type=Path, required=True, help="native lan_service test executable")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--test-binary", type=Path, help="native lan_service test executable")
+    mode.add_argument("--pid1-stop", action="store_true", help="test external SIGTERM with the engine as PID 1")
     parser.add_argument("--engine", type=Path, required=True, help="matching native cassist-engine executable")
     args = parser.parse_args()
     if not re.fullmatch(f"sha256:{HEX}", args.image):
