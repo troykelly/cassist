@@ -850,7 +850,10 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     let mut speaker = Speaker::open(&rig);
     let mut started = player.order(Order::Play(rig.track(3_000_000))).unwrap();
     drop(held);
-    let timer = finish(&mut armed).expect("owner").expect("sleep");
+    let timer = finish(&mut armed)
+        .expect("owner")
+        .expect("sleep")
+        .expect("generation");
     assert_eq!(finish(&mut stopping), Some(Ok(None)));
     assert_eq!(finish(&mut started), Some(Ok(None)));
     let restarted = player.status().instance.expect("restart");
@@ -961,7 +964,10 @@ fn sleep_survives_the_automatic_advance_to_the_next_file() {
         })
         .unwrap();
     drop(held);
-    let timer = finish(&mut sleep).expect("owner").expect("sleep");
+    let timer = finish(&mut sleep)
+        .expect("owner")
+        .expect("sleep")
+        .expect("generation");
     speaker.expect(0..24_000);
     speaker.expect(0..1_000);
     // The second file is another shown instance of the same playback.
