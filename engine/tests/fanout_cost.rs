@@ -14,6 +14,53 @@ const SCOPE: Scope = Scope {
 };
 const MODES: [(usize, bool); 5] = [(1, false), (2, false), (16, false), (2, true), (16, true)];
 
+#[test]
+fn preflight_matches_fixed_and_right_sized_rings_for_the_same_readers() {
+    let profiles: [Profile; 16] =
+        std::array::from_fn(|i| Profile::l16(&[(i / 4) as u8, (i % 4) as u8]).unwrap());
+    let pcm = [0.25; BLOCK * CHANNELS];
+    for (sinks, distinct) in MODES {
+        let active = if distinct { sinks } else { 1 };
+        // Compare the timed probe's fixed roster with only the slots and maps in use.
+        for (slots, maps) in [(16, 16), (sinks, active)] {
+            let config = Config {
+                scope: SCOPE,
+                format: Format {
+                    channels: CHANNELS as u8,
+                    rate: 48_000.try_into().unwrap(),
+                },
+                max_frames: BLOCK,
+                history_blocks: 8,
+                max_subscribers: slots,
+            };
+            let configured = &profiles[..maps];
+            let cost = Fanout::preflight(&config, configured).unwrap();
+            let mut f = Fanout::new(config, 0, configured).unwrap();
+            let subscriptions: Vec<_> = (0..sinks)
+                .map(|i| {
+                    f.join(SCOPE, configured[if distinct { i } else { 0 }])
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(f.subscribers(), sinks);
+            assert_eq!(cost.reader_slots_per_publish, slots);
+            assert_eq!(cost.retained_pcm_bytes, 8 * BLOCK * 4 * maps);
+            assert_eq!(f.payload_capacity_bytes(), cost.retained_pcm_bytes);
+
+            let stats = f.publish(f.producer(), 0, &pcm).unwrap();
+            assert_eq!(stats.dropped_subscribers, 0);
+            assert_eq!(stats.encodes, active);
+            assert_eq!(stats.encoded_bytes, BLOCK * 4 * active);
+            for sub in subscriptions {
+                let Read::Block(payload) = f.next(sub).unwrap() else {
+                    panic!("missing reader block")
+                };
+                assert_eq!(payload.bytes.len(), BLOCK * 4);
+            }
+        }
+    }
+}
+
 fn run(sinks: usize, distinct: bool) -> f64 {
     // Same 16 profiles configured for every mode; distinct encodes use
     // different two-channel maps of the same four-channel synthetic signal.
