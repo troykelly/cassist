@@ -672,12 +672,9 @@ fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
     assert_eq!(buffer.frame(120), Some(sample(0)));
 }
 
-/// After 17 895 697 packets the timestamp is 16 frames behind, still inside
-/// reach. The quiet stretch is forgotten before the new packets, so the old
-/// frame is gone and the new ones play at full scale.
+/// The old frame stays until twice the reach, and is gone on that nanosecond.
 #[test]
-fn music_returns_when_the_timestamp_wraps_back_inside_reach() {
-    const INTERVALS: u64 = 17_895_697;
+fn a_quiet_stretch_ends_at_twice_the_reach() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
     speaker.ask(&responder, 0);
@@ -685,29 +682,50 @@ fn music_returns_when_the_timestamp_wraps_back_inside_reach() {
         .stream
         .take(&Packet::parse(&packet_at(0)).unwrap(), 0));
     let first = TIMELINE.timestamp;
+    let bound = 2 * REACH_NS as u64;
+    speaker.stream.forget_if_quiet(bound - 1);
+    assert_eq!(speaker.stream.kept_at, Some(0));
     assert!(speaker.stream.buffer.frame(first).is_some());
-    // One reach later the old frame is still the stream.
-    let quiet = REACH_NS as u64;
-    speaker.stream.forget_if_quiet(quiet);
-    assert!(speaker.stream.buffer.frame(first).is_some());
-    // A day later the timestamp looks 16 frames behind. The old frame is gone
-    // before the new packets arrive, and those play.
-    let now = INTERVALS * 5 * MS;
-    speaker.stream.forget_if_quiet(now);
+    speaker.stream.forget_if_quiet(bound);
+    assert_eq!(speaker.stream.kept_at, None);
     assert!(speaker.stream.buffer.frame(first).is_none());
     assert!(speaker.stream.cursor.is_none());
-    speaker.ask(&responder, now as i64);
-    for next in INTERVALS..INTERVALS + 20 {
+}
+
+/// A long gap whose timestamp wraps back inside reach is a new stretch. Both
+/// counts do that: 17 895 697 is 16 frames behind, and 17 895 570 is 30 496
+/// frames behind, still inside the 30 720 frame reach.
+#[test]
+fn music_returns_when_the_timestamp_wraps_back_inside_reach() {
+    for intervals in [17_895_570_u64, 17_895_697] {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+        speaker.ask(&responder, 0);
         assert!(speaker
             .stream
-            .take(&Packet::parse(&packet_at(next)).unwrap(), now));
+            .take(&Packet::parse(&packet_at(0)).unwrap(), 0));
+        let first = TIMELINE.timestamp;
+        assert!(speaker.stream.buffer.frame(first).is_some());
+        let now = intervals * 5 * MS;
+        speaker.stream.forget_if_quiet(now);
+        assert!(speaker.stream.buffer.frame(first).is_none(), "{intervals}");
+        assert!(speaker.stream.cursor.is_none(), "{intervals}");
+        speaker.ask(&responder, now as i64);
+        for next in intervals..intervals + 20 {
+            assert!(
+                speaker
+                    .stream
+                    .take(&Packet::parse(&packet_at(next)).unwrap(), now),
+                "{intervals}"
+            );
+        }
+        let mut block = [0; BLOCK_BYTES];
+        let heard = (now + LEAD_NS + 10 * MS) as i64;
+        speaker.stream.fill(Some(heard), now, &mut block);
+        assert!(speaker.stream.cursor.is_some(), "{intervals}");
+        assert_eq!(block[800..802], 8_192_i16.to_le_bytes(), "{intervals}");
+        assert_eq!(block[802..804], 8_192_i16.to_le_bytes(), "{intervals}");
     }
-    let mut block = [0; BLOCK_BYTES];
-    let heard = (now + LEAD_NS + 10 * MS) as i64;
-    speaker.stream.fill(Some(heard), now, &mut block);
-    assert!(speaker.stream.cursor.is_some());
-    assert_eq!(block[800..802], 8_192_i16.to_le_bytes());
-    assert_eq!(block[802..804], 8_192_i16.to_le_bytes());
 }
 
 /// Packet 28 is due 640 ms after the player started. Taken 1 ms later, it still

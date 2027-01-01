@@ -91,11 +91,10 @@ impl Buffer {
             // the sequence to the timestamp. A step that is not a whole packet,
             // or a sequence that wraps the wrong way, is not this stream.
             let frames = PACKET_FRAMES as i32;
-            let steps = ahead(latest.1).div_euclid(frames);
-            if ahead(latest.1).rem_euclid(frames) != 0 || {
-                let sequence = latest.0.wrapping_add(steps as u16);
-                packet.sequence != sequence
-            } {
+            let delta = ahead(latest.1);
+            let steps = delta.div_euclid(frames);
+            let sequence = latest.0.wrapping_add(steps as u16);
+            if delta.rem_euclid(frames) != 0 || packet.sequence != sequence {
                 return false;
             }
         } else {

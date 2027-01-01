@@ -210,7 +210,9 @@ impl Stream {
     }
 
     /// A quiet stretch longer than twice the reach is another stretch of the
-    /// stream, even when the timestamp has wrapped back inside it.
+    /// stream, even when the timestamp has wrapped back inside it. The first
+    /// packet that was kept is the grid until then: a damaged one can refuse
+    /// the true packets for this whole bound, which is 1 280 ms, and no longer.
     fn forget_if_quiet(&mut self, now: u64) {
         let Some(kept) = self.kept_at else {
             return;
