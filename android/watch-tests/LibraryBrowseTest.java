@@ -56,7 +56,7 @@ final class LibraryBrowseTest {
             reject(browse.children(previous)); reject(browse.more());
             check(wire.requests == before);
             var refresh = browse.refresh();
-            wire.answer(artworkPage(I, "\"" + "Z".repeat(40) + "0-_\""));
+            wire.answer(artworkPage(I, "\"" + "Z".repeat(39) + "z0-_\""));
             previous = refresh.join().items().get(0);
             check(previous.title().equals("Books") && wire.requests == before + 1);
         }
