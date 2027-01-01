@@ -127,6 +127,12 @@ test('before a plan ends he reads which one, what it costs and that it is final,
   assert.deepEqual(forms(page),['/billing/end']);assert.match(page,/name="plans" value="month,year"/);assert.match(page,/class="button primary" href="\/billing"/);assert.match(page,/<button class="outline">/);
 });
 
+test('the cancellation review does not assume an open bill exists',()=>{
+  const single=text(endPage('month',mark)), multiple=text(endPage('month,year',mark));
+  assert.match(single,/If this plan has an open bill, we check and void that bill before the plan can end\. A new card will not be charged for the ended plan\./);
+  assert.match(multiple,/If any named plan has an open bill, we check it and void it before the plan can end\. A new card will not be charged for the ended plans\./);
+});
+
 test('no page names an address or a person who helps: nobody reads that mail yet',async()=>{
   for (const page of all()) assert.doesNotMatch(page,/support|mailto:|@|write to us|contact us/i);
   for (const code of ['wait','tomorrow','confirming','unavailable','two','changed','unsure']) assert.doesNotMatch(text(billingPage(states.none,mark,{code,after:until})),/support|@|write to/i);
