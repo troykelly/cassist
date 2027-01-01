@@ -580,17 +580,36 @@ fn packet_at(index: u64) -> Vec<u8> {
     packet
 }
 
-/// The second packet of a stream cannot wear the first packet's timestamp.
-/// Its sequence would land in the first slot and replace the good frame.
+/// One packet with this sequence and the timestamp of its first frame.
+fn packet_with(sequence: u16, timestamp: u32) -> Vec<u8> {
+    let start = RtpStart {
+        ssrc: TIMELINE.ssrc,
+        sequence,
+        timestamp,
+    };
+    let mut packetizer = Packetizer::new(format().unwrap(), 0, start);
+    let mut packet = Vec::new();
+    let mark = i16::from(sequence);
+    let pcm = [f32::from(mark) / 32_768.0; PACKET_FRAMES * 2];
+    let keep = |bytes: &[u8]| packet = bytes.to_vec();
+    packetizer
+        .push(0..PACKET_FRAMES as u64, &pcm, keep)
+        .unwrap();
+    packet
+}
+
+/// Sequence 8 with the timestamp of sequence 7 lands in the second slot.
+/// It must not replace that frame or move the stream.
 #[test]
 fn an_inconsistent_timestamp_does_not_replace_the_frame() {
     let mut buffer = Buffer::new();
-    let first = Packet::parse(&packet_at(0)).unwrap();
-    let second = Packet::parse(&packet_at(1)).unwrap();
+    let first_bytes = packet_at(0);
+    let second_bytes = packet_at(1);
+    let first = Packet::parse(&first_bytes).unwrap();
+    let second = Packet::parse(&second_bytes).unwrap();
     assert!(buffer.insert(&first));
     assert!(buffer.insert(&second));
-    let mut forged = packet_at(0);
-    // Sequence of packet 1, timestamp of packet 0, and a payload neither owns.
+    let mut forged = first_bytes.clone();
     forged[2..4].copy_from_slice(&second.sequence.to_be_bytes());
     forged[12] = 0xff;
     let bad = Packet::parse(&forged).unwrap();
@@ -605,10 +624,29 @@ fn an_inconsistent_timestamp_does_not_replace_the_frame() {
     assert_eq!(buffer.latest(first.ssrc), Some(second.timestamp));
 }
 
+/// One sequence ahead, but the timestamp has moved the other way.
+#[test]
+fn a_forward_sequence_with_an_older_timestamp_is_refused() {
+    let mut buffer = Buffer::new();
+    let first_bytes = packet_at(0);
+    let first = Packet::parse(&first_bytes).unwrap();
+    assert!(buffer.insert(&first));
+    let kept = buffer.frame(first.timestamp);
+    let mut forged = packet_at(1);
+    let timestamp = first.timestamp.wrapping_sub(PACKET_FRAMES as u32);
+    forged[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    let bad = Packet::parse(&forged).unwrap();
+    assert!(!buffer.insert(&bad));
+    assert_eq!(buffer.latest(first.ssrc), Some(first.timestamp));
+    assert_eq!(buffer.frame(first.timestamp), kept);
+    assert!(kept.is_some());
+}
+
 #[test]
 fn a_timestamp_off_the_packet_grid_is_refused() {
     let mut buffer = Buffer::new();
-    let first = Packet::parse(&packet_at(0)).unwrap();
+    let first_bytes = packet_at(0);
+    let first = Packet::parse(&first_bytes).unwrap();
     assert!(buffer.insert(&first));
     let mut forged = packet_at(1);
     let timestamp = first.timestamp.wrapping_add(1);
@@ -618,24 +656,23 @@ fn a_timestamp_off_the_packet_grid_is_refused() {
     assert!(buffer.frame(first.timestamp).is_some());
 }
 
+/// Sequence 65535 then 0, timestamps crossing `u32` as well: the later packet
+/// arrives first, and the earlier one still has its own frame.
 #[test]
 fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
     let mut buffer = Buffer::new();
-    let late = Packet::parse(&packet_at(0)).unwrap();
-    let next = Packet::parse(&packet_at(1)).unwrap();
-    assert!(buffer.insert(&next));
-    assert!(buffer.insert(&late));
-    assert_eq!(buffer.latest(next.ssrc), Some(next.timestamp));
-    assert!(buffer.frame(late.timestamp).is_some());
-    assert!(buffer.frame(next.timestamp).is_some());
-    // One whole round of the sequence, still one packet of timestamp behind.
-    let around = u16::MAX as u64 + 1;
-    let wrapped = Packet::parse(&packet_at(around)).unwrap();
-    let after = Packet::parse(&packet_at(around + 1)).unwrap();
-    assert!(buffer.insert(&after));
-    assert!(buffer.insert(&wrapped));
-    assert_eq!(buffer.latest(after.ssrc), Some(after.timestamp));
-    assert!(buffer.frame(wrapped.timestamp).is_some());
+    let early = packet_with(u16::MAX, u32::MAX - 119);
+    let late = packet_with(0, 120);
+    let late_packet = Packet::parse(&late).unwrap();
+    let early_packet = Packet::parse(&early).unwrap();
+    assert!(buffer.insert(&late_packet));
+    assert!(buffer.insert(&early_packet));
+    assert_eq!(buffer.latest(late_packet.ssrc), Some(120));
+    let early_frame = buffer.frame(u32::MAX - 119);
+    let late_frame = buffer.frame(120);
+    assert!(early_frame.is_some());
+    assert!(late_frame.is_some());
+    assert_ne!(early_frame, late_frame);
 }
 
 #[test]

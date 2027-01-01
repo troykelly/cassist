@@ -80,22 +80,20 @@ impl Buffer {
         let same = self
             .latest
             .filter(|latest| latest.2 == packet.ssrc && ahead(latest.1).unsigned_abs() < REACH);
-        if same.is_none() {
-            self.slots.iter_mut().for_each(|slot| slot.used = false);
-        } else {
+        if let Some(latest) = same {
             // Same stream and within reach. The fixed 240-frame profile ties
             // the sequence to the timestamp. A step that is not a whole packet,
             // or a sequence that wraps the wrong way, is not this stream.
-            let latest = same.unwrap();
             let frames = PACKET_FRAMES as i32;
             let steps = ahead(latest.1).div_euclid(frames);
-            if ahead(latest.1).rem_euclid(frames) != 0 {
+            if ahead(latest.1).rem_euclid(frames) != 0 || {
+                let sequence = latest.0.wrapping_add(steps as u16);
+                packet.sequence != sequence
+            } {
                 return false;
             }
-            let sequence = latest.0.wrapping_add(steps as u16);
-            if packet.sequence != sequence {
-                return false;
-            }
+        } else {
+            self.slots.iter_mut().for_each(|slot| slot.used = false);
         }
         // An older packet must not lead the stream back.
         if same.is_none_or(|latest| ahead(latest.1) > 0) {
