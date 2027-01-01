@@ -7,6 +7,8 @@ This is package-private, SDK-independent Java source, not a runnable Android app
 
 List and selected detail are independent watches. A caller selects only from the validated list and accepts a detail snapshot before the protocol ACKs it. The socket closes on terminal or transport failure; the caller must also retire the lease and clear protected projections on route, authority or lifecycle change. It must not carry refs between leases. These sources do not implement Android network selection, credentials, lifecycle or rendering. A quiet watch has no app heartbeat, polling or status fetch. The queue uses source identifiers because the projection has no source titles; no side REST requests recover them.
 
+If a selection change drops an unsent edit on a quiet watch, explicit browse can use the freed credit without replaying the edit; the obsolete detail stays fenced until the reader renews it.
+
 `DirectLocalSession` composes those pieces for one selected engine. It accepts
 trusted paired inputs separately from an already bound LAN socket factory. The
 trusted adapter captures the current `Authority` generation when starting a
@@ -124,16 +126,15 @@ An engine selection or expected instance change requires a new owner; repair
 can replace a pin only for the same paired origin and instance, and cannot
 carry unresolved write uncertainty to a different pin.
 
-An explicit library refresh replaces the current provider roots or child page
-chain from its head, including after a cursor expires. It discards prior rows,
-detail eligibility and continuation state before sending one request without
-`after`. Consumers must clear their displayed page on starting refresh and
-drop superseded results. Refresh never runs automatically and is not allowed
-without a current scope, on a retired route, or while another read is in flight.
+An explicit library refresh starts the current provider roots or child traversal
+from its head, including after a cursor expires. Only when the request reserves
+credit does the pane discard prior rows, detail hints and continuation state.
+The request omits `after`. Local refusal leaves the current page and scope intact.
+Refresh never runs automatically and requires a current scope and a live route.
 
-On a live connection, a rejected page discards rows, detail hints and cursors
+On a live connection, an admitted page read that fails discards rows, detail hints and cursors
 but keeps the requested provider and ancestor path for explicit refresh or Back.
-A rejected detail drops only the selected row's hint. Neither failure triggers
+An admitted detail read that fails drops only the selected row's hint. Neither failure triggers
 a retry. Reset, close and lease loss still fence late replies.
 
 ## Checks

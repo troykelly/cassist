@@ -22,7 +22,11 @@ final class LibraryBrowse {
     record AudioDetail(Item item, String description, Long productionYear, String seriesTitle,
                        Long seasonNumber, Long episodeNumber, List<String> artists) {}
     record Request(String op, String body, String provider, String parent, String after) {}
-    interface Transport { CompletableFuture<Map<String, Object>> send(Request request); void cancel(); }
+    interface Transport {
+        // null means no credit was reserved. Even an already failed future denotes an admitted read.
+        CompletableFuture<Map<String, Object>> send(Request request);
+        void cancel();
+    }
     private final Transport transport;
     private final BooleanSupplier leaseLive;
     private boolean closed, busy, audioDetail;
@@ -41,16 +45,18 @@ final class LibraryBrowse {
     synchronized void admitAudioDetail(boolean admitted) { if (!closed) audioDetail = admitted; }
 
     synchronized boolean canOpenDetail(Item selected) {
-        return !closed && leaseLive.getAsBoolean() && !busy && audioDetail && selected != null && detailIds.contains(selected.id())
+        return !closed && leaseLive.getAsBoolean() && audioDetail && selected != null && !busy && detailIds.contains(selected.id())
                 && rows.stream().anyMatch(row -> row == selected);
     }
 
     synchronized CompletableFuture<AudioDetail> detail(Item selected) {
         if (!canOpenDetail(selected)) return refused();
+        var reply = transport.send(new Request("library.detail", "{\"itemId\":\"" + selected.id() + "\"}",
+                selected.provider(), selected.id(), null));
+        if (reply == null) return refused();
         busy = true;
         long own = ++generation;
-        return transport.send(new Request("library.detail", "{\"itemId\":\"" + selected.id() + "\"}",
-                selected.provider(), selected.id(), null)).handle((value, error) -> {
+        return expose(reply.handle((value, error) -> {
                     synchronized (this) {
                         requireCurrent(own);
                         busy = false;
@@ -62,16 +68,17 @@ final class LibraryBrowse {
                         detailIds.remove(selected.id());
                         throw new java.util.concurrent.CompletionException(error);
                     }
-                });
+                }), own);
     }
 
     synchronized CompletableFuture<List<Provider>> providers() {
         if (closed || busy) return refused();
+        var reply = transport.send(new Request("library.providers", "{}", null, null, null));
+        if (reply == null) return refused();
         clear();
         busy = true;
         long own = ++generation;
-        return transport.send(new Request("library.providers", "{}", null, null, null))
-                .handle((value, error) -> {
+        return expose(reply.handle((value, error) -> {
                     synchronized (this) {
                         requireCurrent(own);
                         busy = false;
@@ -79,42 +86,77 @@ final class LibraryBrowse {
                         providers = checked(() -> decodeProviders(value));
                         return providers;
                     }
-                });
+                }), own);
     }
 
     synchronized CompletableFuture<Page> roots(Provider selected) {
         if (closed || busy || providers.stream().noneMatch(row -> row == selected && row.browse())) return refused();
-        ancestors.clear();
-        return newPage(selected.id(), null);
+        return page(selected.id(), null, null, ancestors::clear);
     }
 
     synchronized CompletableFuture<Page> children(Item selected) {
         if (closed || busy || ancestors.size() >= 16
                 || rows.stream().noneMatch(row -> row == selected && row.children())) return refused();
-        ancestors.add(selected);
-        return newPage(selected.provider(), selected.id());
+        return page(selected.provider(), selected.id(), null, () -> ancestors.add(selected));
     }
 
     synchronized CompletableFuture<Page> back() {
-        if (closed || busy || ancestors.isEmpty()) return refused();
-        ancestors.remove(ancestors.size() - 1);
-        return newPage(provider, ancestors.isEmpty() ? null : ancestors.get(ancestors.size() - 1).id());
+        if (closed || ancestors.isEmpty() || busy) return refused();
+        int last = ancestors.size() - 1;
+        return page(provider, last == 0 ? null : ancestors.get(last - 1).id(), null, () -> ancestors.remove(last));
     }
 
     synchronized CompletableFuture<Page> more() {
-        if (closed || busy || cursor == null || usedCursors.size() >= 16) return refused();
-        return page(cursor);
+        if (closed || cursor == null || busy || usedCursors.size() >= 16) return refused();
+        return page(provider, parent, cursor, null);
     }
 
     /** Explicitly replace the current scope from its head, including after a page error. */
     synchronized CompletableFuture<Page> refresh() {
-        if (closed || busy || provider == null || !leaseLive.getAsBoolean()) return refused();
-        clearPage();
-        return page(null);
+        if (closed || provider == null || !leaseLive.getAsBoolean() || busy) return refused();
+        return page(provider, parent, null, null);
     }
 
-    synchronized long generation() { return generation; }
-    synchronized boolean current(long own) { return !closed && leaseLive.getAsBoolean() && own == generation; }
+    private synchronized boolean current(long own) { return !closed && leaseLive.getAsBoolean() && own == generation; }
+
+    synchronized <T> CompletableFuture<T> deliver(CompletableFuture<T> pending) {
+        if (pending.isCompletedExceptionally()) return pending;
+        long own = generation;
+        return expose(pending.thenApplyAsync(value -> { requireCurrent(own); return value; }), own);
+    }
+
+    private <T> CompletableFuture<T> expose(CompletableFuture<T> settlement, long own) {
+        var result = new CompletableFuture<T>() {
+            private boolean decided;
+
+            void publish(T value, Throwable error) {
+                synchronized (LibraryBrowse.this) {
+                    if (decided) return;
+                    decided = true;
+                }
+                if (error == null) complete(value);
+                else completeExceptionally(error);
+            }
+
+            @Override public boolean cancel(boolean interrupt) {
+                synchronized (LibraryBrowse.this) {
+                    if (decided || isDone()) return isCancelled();
+                    decided = true;
+                    if (current(own)) {
+                        generation++;
+                        clearPage(); // Keep scope for an explicit refresh, not the old cursor or rows.
+                        if (busy) {
+                            busy = false;
+                            transport.cancel();
+                        }
+                    }
+                }
+                return super.cancel(false);
+            }
+        };
+        settlement.whenComplete(result::publish);
+        return result;
+    }
 
     // A pane switch must call reset before using the same connection for new navigation.
     synchronized void reset() { generation++; clear(); transport.cancel(); }
@@ -125,18 +167,19 @@ final class LibraryBrowse {
     }
     private void clearPage() { rows = Collections.emptyList(); detailIds.clear(); cursor = null; usedCursors.clear(); seenIds.clear(); }
 
-    private CompletableFuture<Page> newPage(String nextProvider, String nextParent) {
-        provider = nextProvider; parent = nextParent; clearPage(); return page(null);
-    }
-
-    private CompletableFuture<Page> page(String after) {
+    private CompletableFuture<Page> page(String nextProvider, String nextParent, String after, Runnable navigate) {
+        Request request = new Request(nextParent == null ? "library.roots" : "library.children",
+                (nextParent == null ? "{\"providerId\":\"" + nextProvider : "{\"itemId\":\"" + nextParent) + "\""
+                        + (after == null ? "}" : ",\"after\":\"" + after + "\"}"), nextProvider, nextParent, after);
+        var reply = transport.send(request);
+        if (reply == null) return refused();
+        // Commit under the pane lock before observing even a synchronously settled reply.
+        if (navigate != null) navigate.run();
+        provider = nextProvider; parent = nextParent;
+        if (after == null) clearPage(); else detailIds.clear();
         busy = true;
-        detailIds.clear();
         long own = ++generation;
-        Request request = new Request(parent == null ? "library.roots" : "library.children",
-                (parent == null ? "{\"providerId\":\"" + provider : "{\"itemId\":\"" + parent) + "\""
-                        + (after == null ? "}" : ",\"after\":\"" + after + "\"}"), provider, parent, after);
-        return transport.send(request).handle((value, error) -> {
+        return expose(reply.handle((value, error) -> {
             synchronized (this) {
                 requireCurrent(own);
                 busy = false;
@@ -148,7 +191,7 @@ final class LibraryBrowse {
                     throw new java.util.concurrent.CompletionException(failure);
                 }
             }
-        });
+        }), own);
     }
 
     private Page acceptPage(Request request, Map<String, Object> result) throws IOException {

@@ -77,6 +77,7 @@ android/check-routing
 android/check-watch
 android/check-simulation
 android/platform/check
+python3 -B android/play/test_sdk.py
 android/play/check
 python3 -B -m unittest discover -s android/native-build -v
 python3 -B -m unittest discover -s android/watch-tests/engine -p test_fixture_reuse.py -v
