@@ -371,8 +371,9 @@ thread_local! {
 }
 
 /// Answers until `stop` finishes, then drops its sender and waits for every
-/// answer that has already been accepted. A signal uses this with the three
-/// stop signals. Dropping the responder instead would cancel an accepted reply.
+/// accepted answer. That wait is bounded by `FINISH_LIMIT` inside
+/// `say_unavailable`. A signal uses this with the three stop signals. Dropping
+/// the responder instead would cancel an accepted reply.
 async fn until_stopped(
     listener: &UnixListener,
     user: u32,
@@ -1110,7 +1111,8 @@ mod tests {
 
     /// The connection is queued before the server is polled. This thread's
     /// counter says that it was accepted. The same select that a signal uses
-    /// then reaches its drain before the unfinished line is completed.
+    /// reaches its drain before the line is finished, and the reply and that
+    /// select then finish together inside the bounded drain.
     #[test]
     fn an_accepted_unconfigured_request_is_answered_when_shutdown_begins() {
         let scratch = Scratch::new();
@@ -1136,15 +1138,18 @@ mod tests {
             },
         ));
         runtime.block_on(async {
-            // The connection is already queued. One poll accepts it and no more.
-            let accepted = futures_util::future::poll_fn(|context| {
-                let _ = serving.as_mut().poll(context);
-                if ACCEPTED_FOR_TEST.with(Cell::get) == 1 {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            });
+            // The connection is already queued. Poll until this thread accepts it.
+            let accepted =
+                futures_util::future::poll_fn(|context| match serving.as_mut().poll(context) {
+                    std::task::Poll::Ready(()) => panic!("the server ended before accepting"),
+                    std::task::Poll::Pending => {
+                        if ACCEPTED_FOR_TEST.with(Cell::get) == 1 {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    }
+                });
             timeout(Duration::from_millis(50), accepted)
                 .await
                 .expect("the queued stream was not accepted");
@@ -1165,26 +1170,33 @@ mod tests {
             drop(fire);
             // The stop is in. Poll the real select until its drain begins,
             // while the request line is still unfinished.
-            let draining = futures_util::future::poll_fn(|context| {
-                let _ = serving.as_mut().poll(context);
-                if DRAINING_FOR_TEST.with(Cell::get) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            });
+            let draining =
+                futures_util::future::poll_fn(|context| match serving.as_mut().poll(context) {
+                    std::task::Poll::Ready(()) => panic!("the server ended before its drain"),
+                    std::task::Poll::Pending => {
+                        if DRAINING_FOR_TEST.with(Cell::get) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    }
+                });
             timeout(Duration::from_millis(50), draining)
                 .await
                 .expect("shutdown had not reached its drain");
-            write.write_all(b"}\n").await.unwrap();
-            timeout(IO_LIMIT + Duration::from_millis(50), &mut reply)
-                .await
-                .expect("the accepted request was not answered")
-                .unwrap();
+            // The wrapper stays polled while the line is finished and read, so
+            // both must end inside the same bounded drain.
+            let answered = async {
+                write.write_all(b"}\n").await.unwrap();
+                reply.await.unwrap()
+            };
+            timeout(
+                FINISH_LIMIT + Duration::from_millis(50),
+                futures_util::future::join(serving, answered),
+            )
+            .await
+            .expect("the accepted reply or its drain did not finish");
             assert_eq!(line, format!("{}\n", json!({ "error": UNCONFIGURED })));
-            timeout(FINISH_LIMIT + Duration::from_millis(50), serving)
-                .await
-                .expect("the accepted connection held shutdown");
         });
     }
 
