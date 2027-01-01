@@ -44,10 +44,6 @@ impl TimerId {
     pub(crate) fn get(self) -> u64 {
         self.0
     }
-
-    pub(crate) fn from_wire(id: u64) -> Self {
-        Self(id)
-    }
 }
 
 /// Identity for PCM from an approved local input, scoped to its session.

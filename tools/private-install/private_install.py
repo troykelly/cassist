@@ -3096,6 +3096,27 @@ class Installer:
                     f'Some systems add it at the next login. {use}')
         return f'To control the player, run: {BINARY} player status'
 
+    def player_sleep(self, after_ms):
+        """Ask the installed player to fade out after after_ms of programme time.
+
+        Prints the timer generation on success. not_playing, sleep_refused and
+        sleep_stale are the player's own answers and are printed unchanged.
+        """
+        return self._player('sleep', str(int(after_ms)))
+
+    def player_cancel_sleep(self, timer):
+        """Cancel the generation printed by player_sleep, if it is still current."""
+        return self._player('cancelsleep', str(int(timer)))
+
+    def _player(self, *words):
+        binary = self.current / BINARY
+        code, out, err = self.run([str(binary), 'player', *words], 30)
+        if out:
+            self.say(out.strip())
+        if code != 0:
+            self.say(err.strip() or f'player {words[0]} failed')
+        return code == 0
+
     def remove_command(self):
         """Remove our link. Stops an uninstall only if the link is known to be there and cannot be removed."""
         for path in self.commands():

@@ -88,8 +88,9 @@ pub(in crate::local_player) struct Refused {
     pub(in crate::local_player) command: Command,
 }
 
-/// `None` until the command has been carried out.
-type Answer = Option<Result<(), Error>>;
+/// `None` until the command has been carried out. `Ok(Some(id))` is only the
+/// generation from `sleep`. Every other command answers `Ok(None)`.
+type Answer = Option<Result<Option<u64>, Error>>;
 
 /// Tells one caller when its command is finished. Dropping this frees it and
 /// does not cancel the command.
@@ -280,7 +281,7 @@ mod tests {
                 Command::Stop => 0,
                 _ => unreachable!(),
             });
-            place.answer.send_replace(Some(Ok(())));
+            place.answer.send_replace(Some(Ok(None)));
         }
         ran
     }

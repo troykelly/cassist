@@ -503,7 +503,7 @@ impl Player {
         self.hand_over(command).map_err(|refused| refused.refusal)
     }
 
-    fn wait(&self, command: Order) -> Result<(), Error> {
+    fn wait(&self, command: Order) -> Result<Option<u64>, Error> {
         let mut completion = self.order(command)?;
         finish(&mut completion).unwrap_or(Err(Error::Unavailable))
     }
@@ -547,8 +547,9 @@ impl Player {
         })
     }
 
-    fn sleep(&self, after_ms: u64, instance: u64) -> Result<(), Error> {
-        self.wait(Order::Sleep { after_ms, instance })
+    fn sleep(&self, after_ms: u64, instance: u64) -> Result<u64, Error> {
+        self.wait(Order::Sleep { after_ms, instance })?
+            .ok_or(Error::Internal)
     }
 
     fn cancel_sleep(&self, timer: u64, instance: u64) -> Result<(), Error> {
@@ -591,7 +592,7 @@ fn seek_to(position_ms: u64) -> Order {
 fn finish_within(
     completion: &mut Completion,
     limit: Duration,
-) -> Option<Option<Result<(), Error>>> {
+) -> Option<Option<Result<Option<u64>, Error>>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -601,7 +602,7 @@ fn finish_within(
 }
 
 /// `None` if the owner thread ended first.
-fn finish(completion: &mut Completion) -> Option<Result<(), Error>> {
+fn finish(completion: &mut Completion) -> Option<Result<Option<u64>, Error>> {
     finish_within(completion, HANG).expect("no answer")
 }
 
@@ -763,38 +764,72 @@ fn an_early_or_late_end_plays_what_was_decoded() {
 }
 
 #[test]
-fn sleep_is_accepted_for_the_playback_at_the_command_and_not_the_next() {
+fn sleep_returns_its_generation_and_ends_with_the_playback() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
     let mut speaker = Speaker::open(&rig);
     player.play(rig.track(480_000)).unwrap();
     speaker.expect(0..5_000);
     let instance = player.status().instance.expect("playback");
-    player.sleep(1_000, instance).unwrap();
-    let timer = player.sleep_timer(instance).expect("generation");
-    // Zero leaves no programme frame for the one-frame fade.
     assert_eq!(player.sleep(0, instance), Err(Error::SleepRefused));
-    assert_eq!(player.sleep_timer(instance), Some(timer));
-    // A delay that cannot become programme frames changes nothing.
     assert_eq!(player.sleep(u64::MAX, instance), Err(Error::SleepRefused));
-    assert_eq!(player.sleep_timer(instance), Some(timer));
-    // The accepted generation cancels. Another number does not.
+    let timer = player.sleep(1_000, instance).unwrap();
+    // The command itself returns the generation. A second sleep replaces it
+    // and the first generation is then stale.
+    let replaced = player.sleep(2_000, instance).unwrap();
+    assert_ne!(replaced, timer);
+    assert_eq!(player.cancel_sleep(timer, instance), Err(Error::SleepStale));
+    assert_eq!(player.cancel_sleep(replaced, instance), Ok(None));
     assert_eq!(
-        player.cancel_sleep(timer.wrapping_add(1), instance),
+        player.cancel_sleep(replaced, instance),
         Err(Error::SleepStale)
     );
-    assert_eq!(player.sleep_timer(instance), Some(timer));
-    player.cancel_sleep(timer, instance).unwrap();
-    assert_eq!(player.sleep_timer(instance), None);
-    // The next playback is not the one named by the first command.
+
+    let timer = player.sleep(1_000, instance).unwrap();
+    // Pause renders no programme frames, so the deadline does not move with wall time.
+    player.pause().unwrap();
+    let at = player.status().rendered_position_ms;
+    let _ = speaker.silence(5_000);
+    assert_eq!(player.status().rendered_position_ms, at);
+    player.resume().unwrap();
+
+    // Explicit play cancels the timer before the next playback begins.
     player.play(rig.track(480_000)).unwrap();
     let next = player.status().instance.expect("next playback");
     assert_ne!(next, instance);
-    assert_eq!(player.sleep(1_000, instance), Err(Error::TrackChanged));
-    assert_eq!(player.sleep_timer(next), None);
     assert_eq!(player.cancel_sleep(timer, next), Err(Error::SleepStale));
+    assert_eq!(player.sleep(1_000, instance), Err(Error::TrackChanged));
+
+    let timer = player.sleep(1_000, next).unwrap();
     player.stop().unwrap();
-    assert_eq!(player.sleep(1_000, next), Err(Error::TrackChanged));
+    assert_eq!(player.cancel_sleep(timer, next), Err(Error::NothingPlaying));
+    assert_eq!(player.sleep(1_000, next), Err(Error::NothingPlaying));
+
+    // A playback that fails cancels the timer before it is forgotten.
+    let mut album = rig.album(&[Some(480_000)]);
+    rig.spoil(&mut album, 0, "late");
+    player.play_folder(album).unwrap();
+    let failed = player.status().instance.expect("playback");
+    let timer = player.sleep(1_000, failed).unwrap();
+    let _ = speaker.until(&player, State::Failed);
+    assert_eq!(player.status().state, State::Failed);
+    assert_eq!(
+        player.cancel_sleep(timer, failed),
+        Err(Error::NothingPlaying)
+    );
+
+    // Two commands finish independently. Sleep's reply carries the id; pause does not.
+    player.play(rig.track(480_000)).unwrap();
+    let live = player.status().instance.expect("playback");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance: live,
+        })
+        .unwrap();
+    let mut pause = player.order(Order::Pause).unwrap();
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    assert_eq!(finish(&mut pause), Some(Ok(None)));
 }
 
 #[test]
@@ -1448,7 +1483,7 @@ fn commands_without_a_track_are_refused() {
     assert_eq!(player.resume(), Err(Error::NotActive));
     assert_eq!(player.seek(0), Err(Error::NotActive));
     assert_eq!(player.seek(u64::MAX), Err(Error::InvalidPosition));
-    assert_eq!(player.stop(), Ok(()));
+    assert_eq!(player.stop(), Ok(None));
     assert_eq!(player.status().state, State::Stopped);
 }
 
@@ -2248,7 +2283,7 @@ fn a_stale_seek_does_not_move_a_file_being_opened() {
     assert_eq!(player.seek_instance(900, 1), Err(Error::TrackChanged));
     let status = player.status();
     assert_eq!((status.rendered_position_ms, status.seeks), (0, 0));
-    assert_eq!(player.seek_instance(50, 2), Ok(()));
+    assert_eq!(player.seek_instance(50, 2), Ok(None));
     let status = player.status();
     assert_eq!((status.rendered_position_ms, status.seeks), (50, 1));
     stuck.release();
@@ -2281,7 +2316,7 @@ fn a_stale_seek_never_reaches_the_next_file() {
     assert_eq!(player.seek_instance(50, first), Err(Error::TrackChanged));
     speaker.expect(SECOND + 5_000..SECOND + 100_000);
     let second = first + 1;
-    assert_eq!(player.seek_instance(1_000, second), Ok(()));
+    assert_eq!(player.seek_instance(1_000, second), Ok(None));
     // Backwards, so this is only heard because of the seek.
     while speaker.content() != SECOND + 48_000 {}
     assert_eq!(player.status().instance, Some(second));
@@ -2397,12 +2432,12 @@ fn a_late_answer_still_arrives_and_nothing_else_waits_for_it() {
     assert_eq!(player.status().state, State::Playing);
     let mut seek = player.order(seek_to(3_000)).unwrap();
     drop(held);
-    assert_eq!(finish(&mut seek), Some(Ok(())));
+    assert_eq!(finish(&mut seek), Some(Ok(None)));
     let status = player.status();
     assert_eq!((status.state, status.seeks), (State::Paused, 2));
     assert_eq!(status.rendered_position_ms, 3_000);
     // The answer to the earlier one was not lost.
-    assert_eq!(finish(&mut pause), Some(Ok(())));
+    assert_eq!(finish(&mut pause), Some(Ok(None)));
     player.stop().unwrap();
     rig.assert_no_children();
 }
@@ -2422,7 +2457,7 @@ fn a_refused_command_never_runs() {
     assert_eq!(player.order(seek_to(9_000)).err(), Some(Refusal::Full));
     assert_eq!(player.order(Order::Pause).err(), Some(Refusal::Full));
     drop(held);
-    assert_eq!(finish(&mut last.unwrap()), Some(Ok(())));
+    assert_eq!(finish(&mut last.unwrap()), Some(Ok(None)));
     let status = player.status();
     assert_eq!((status.state, status.seeks), (State::Playing, 4));
     // With the queue full again, two stops are still taken, and run once.
@@ -2433,7 +2468,7 @@ fn a_refused_command_never_runs() {
     let mut stops = [Order::Stop, Order::Stop].map(|stop| player.order(stop).unwrap());
     drop(held);
     for stop in &mut stops {
-        assert_eq!(finish(stop), Some(Ok(())));
+        assert_eq!(finish(stop), Some(Ok(None)));
     }
     assert_eq!(player.status().state, State::Stopped);
     rig.assert_no_children();

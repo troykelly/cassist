@@ -881,7 +881,6 @@ async fn execute(
     request: Request,
 ) -> Result<Response, &'static str> {
     let mut listing = None;
-    let sleep = matches!(request, Request::Sleep { .. });
     let _press = matches!(request, Request::Play { .. }).then(|| Press::new(shared));
     let command = match request {
         Request::List { path } => {
@@ -952,17 +951,9 @@ async fn execute(
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
     };
-    carry_out(shared, permit, command)
+    let timer = carry_out(shared, permit, command)
         .await
         .map_err(|error| error.category())?;
-    let timer = if sleep {
-        let instance = current_playback(shared).ok_or("track_changed")?;
-        lock_player(shared)
-            .as_ref()
-            .and_then(|player| player.sleep_timer(instance))
-    } else {
-        None
-    };
     Ok(Response {
         listing,
         timer,
@@ -984,7 +975,7 @@ async fn carry_out(
     shared: &Arc<Shared>,
     permit: &Arc<OwnedSemaphorePermit>,
     command: Command,
-) -> Result<(), Error> {
+) -> Result<Option<u64>, Error> {
     let mut completion = match preparing::hand_over(shared, command) {
         Ok(completion) => completion,
         Err((refusal, command)) => {

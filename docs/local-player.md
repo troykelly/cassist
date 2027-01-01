@@ -55,18 +55,25 @@ read it. Both numbers are only for the player's own volume: Cassist never raises
 device by itself.
 
 `sleep MILLISECONDS` fades the playback that is current when the command is
-accepted to silence. The count is programme time rendered after acceptance, not
-wall time and not a position in the file. Pause does not move it, because this
-player renders no programme frames while paused. The fade is one programme
-frame, which is the longest this player allows. A delay of 0, or a delay that
-does not fit in programme frames, is refused with `sleep_refused` and changes
+accepted to silence. The count is programme time from the session frontier at
+acceptance, not wall time and not a position in the file. Pause writes device
+silence and does not render programme frames, so the deadline does not move
+while paused. A gap while the decoder is behind does the same: that silence is
+not programme time. Rendered programme audio does advance it. The fade is 20 ms
+(960 frames at 48 kHz) and must fit before the deadline, so a delay under 20 ms,
+or one that does not fit in programme frames, is `sleep_refused` and changes
 nothing. Nothing playing is `not_playing`. On success the command prints one
-line, the timer generation, and no other field is added to an older command.
+line, the timer generation returned by that same command. No other command adds
+the field. A later `sleep` on the same playback cancels the previous timer
+before it schedules the next. Automatic advance or repeat inside that playback
+keeps the timer. An explicit play, play of a folder, stop, or a playback that
+fails cancels it before the playback state is discarded.
 `cancelsleep GENERATION` cancels that timer only while the same playback is
-still current. Another playback, a stop, or a generation that is not the
-current one is `sleep_stale` or `track_changed` and does not schedule or cancel
-anything else. This is the local command only. It does not change network
-control or claim that a speaker has gone quiet.
+still current and the generation is the one last accepted. Another playback, a
+stop, a failure, or a generation that is not current is `sleep_stale` or
+`track_changed` and does not schedule or cancel anything else. This is the
+local command only. It does not change network control or claim that a speaker
+has gone quiet.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
