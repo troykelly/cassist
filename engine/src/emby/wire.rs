@@ -1,7 +1,7 @@
 use std::{collections::HashSet, fmt, marker::PhantomData, sync::Arc};
 
 use serde::{
-    de::{self, SeqAccess, Visitor},
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
 
@@ -110,6 +110,137 @@ pub(super) struct Envelope {
     #[serde(deserialize_with = "required_items")]
     pub items: Vec<Entry>,
     pub total_record_count: u32,
+}
+
+impl Envelope {
+    pub(super) fn decode_page(body: &[u8], limit: usize) -> Result<Self, Error> {
+        let mut exceeded = false;
+        let mut json = serde_json::Deserializer::from_slice(body);
+        PageDecoder(Rows {
+            limit,
+            exceeded: &mut exceeded,
+        })
+        .deserialize(&mut json)
+        .and_then(|page| json.end().map(|()| page))
+        .map_err(|_| {
+            if exceeded {
+                Error::Limit
+            } else {
+                Error::Malformed
+            }
+        })
+    }
+}
+
+struct Rows<'a> {
+    limit: usize,
+    exceeded: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Rows<'_> {
+    type Value = Vec<Entry>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Rows<'_> {
+    type Value = Vec<Entry>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a page of Emby items")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while items.len() < self.limit {
+            match seq.next_element()? {
+                Some(item) => items.push(item),
+                None => return Ok(items),
+            }
+        }
+        // Stop as soon as another item starts, without decoding or skipping its contents.
+        seq.next_element_seed(RejectExtra(self.exceeded))?;
+        Ok(items)
+    }
+}
+
+struct RejectExtra<'a>(&'a mut bool);
+
+impl<'de> DeserializeSeed<'de> for RejectExtra<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        *self.0 = true;
+        Err(de::Error::custom("Emby page exceeds requested limit"))
+    }
+}
+
+struct PageDecoder<'a>(Rows<'a>);
+
+impl<'de> DeserializeSeed<'de> for PageDecoder<'_> {
+    type Value = Envelope;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_struct("Envelope", &["Items", "TotalRecordCount"], self)
+    }
+}
+
+impl<'de> Visitor<'de> for PageDecoder<'_> {
+    type Value = Envelope;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an Emby page envelope")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Envelope, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier)]
+        enum Field {
+            Items,
+            TotalRecordCount,
+            #[serde(other)]
+            Other,
+        }
+        let (mut items, mut total) = (None, None);
+        let mut rows = Some(self.0);
+        while let Some(field) = map.next_key()? {
+            match field {
+                Field::Items => {
+                    let rows = rows
+                        .take()
+                        .ok_or_else(|| de::Error::duplicate_field("Items"))?;
+                    items = Some(map.next_value_seed(rows)?);
+                }
+                Field::TotalRecordCount => {
+                    if total.is_some() {
+                        return Err(de::Error::duplicate_field("TotalRecordCount"));
+                    }
+                    total = Some(map.next_value()?);
+                }
+                Field::Other => {
+                    map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Envelope {
+            items: items.ok_or_else(|| de::Error::missing_field("Items"))?,
+            total_record_count: total
+                .ok_or_else(|| de::Error::missing_field("TotalRecordCount"))?,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Envelope, A::Error> {
+        Ok(Envelope {
+            items: seq
+                .next_element_seed(self.0)?
+                .ok_or_else(|| de::Error::missing_field("Items"))?,
+            total_record_count: seq
+                .next_element()?
+                .ok_or_else(|| de::Error::missing_field("TotalRecordCount"))?,
+        })
+    }
 }
 
 // Share field definitions without flattening. serde flatten would buffer
