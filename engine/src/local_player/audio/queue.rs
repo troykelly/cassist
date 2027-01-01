@@ -89,7 +89,9 @@ impl Queue {
         let modes = if is_copy { Modes::default() } else { modes };
         if modes.shuffle != self.modes.shuffle {
             let name = self.order[self.current];
-            self.order = (0..self.len()).collect();
+            for (place, entry) in self.order.iter_mut().enumerate() {
+                *entry = place;
+            }
             self.current = name;
             if modes.shuffle {
                 self.order.swap(0, name);
@@ -381,6 +383,38 @@ mod tests {
         queue.set_modes(Modes::default());
         assert_eq!(queue.label(queue.current), last);
         assert_eq!(queue.label(0), "album/0.flac");
+    }
+
+    #[test]
+    fn live_shuffle_reuses_the_order_and_preserves_attempts_by_name() {
+        let mut queue = self::queue(5);
+        let order = queue.order.as_ptr();
+        queue.request(2, false);
+        let current = queue.take().unwrap();
+        queue.arrive(current);
+        let next = queue.take().unwrap();
+        queue.set_failed(next, Some(Error::DecoderFailed));
+        queue.set_failed(current, Some(Error::DecoderFailed));
+        let tried = queue.tried.clone();
+        let failed = queue.failed.clone();
+
+        queue.set_modes(modes(Repeat::Off, true));
+        assert_eq!(queue.order.as_ptr(), order);
+        assert_eq!((queue.current, queue.candidate), (0, None));
+        assert_eq!(queue.order[0], current);
+        assert_eq!(queue.fruitless, 0);
+        assert_eq!(queue.order[queue.last_skipped().unwrap().0], next);
+        queue.go_on();
+        assert_eq!(queue.candidate, Some(1));
+
+        queue.set_modes(Modes::default());
+        assert_eq!(queue.order.as_ptr(), order);
+        assert_eq!(queue.order, [0, 1, 2, 3, 4]);
+        assert_eq!((queue.current, queue.candidate), (current, Some(current)));
+        assert_eq!(queue.attempts, 2);
+        assert_eq!(queue.tried, tried);
+        assert_eq!(queue.failed, failed);
+        assert_eq!(queue.last_skipped(), Some((next, Error::DecoderFailed)));
     }
 
     #[test]
