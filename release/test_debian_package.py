@@ -558,9 +558,6 @@ class FileTests(unittest.TestCase):
         self.assertFalse(words["root"] & words["_cassist"])
         # Else a program of the service's account would stand where root stands, perhaps beside the key.
         self.assertLess(text.index("\n    cd /\n"), text.index("setpriv --reuid=_cassist"))
-        done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", "serve"], capture_output=True, text=True)
-        self.assertEqual((done.returncode, done.stdout), (2, ""))
-        self.assertIn("Use the web page", done.stderr)
         for words in (["backup"], ["restore"], ["backup", "/tmp/x"], ["restore", "--with-pairings", "/tmp/x"]):
             done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", *words], capture_output=True, text=True)
             # The same words as those of the engine.
@@ -570,6 +567,19 @@ class FileTests(unittest.TestCase):
         for path in (SOURCE / "root").rglob("*"):  # Nothing tells an owner to do what the first release cannot.
             if path.is_file():
                 self.assertNotRegex(path.read_text(), r"(?i)(restore|bring back|make) (a|your|the) backup", path.name)
+
+    def test_the_wrapper_guides_first_boot_without_invoking_the_engine(self):
+        text = (SOURCE / "root/usr/bin/cassist").read_text()
+        # A nonexistent engine makes an accidental dispatch fail even as root.
+        text = text.replace("engine=/usr/lib/cassist/cassist-engine", "engine=/dev/null/cassist-engine", 1)
+        help_call = subprocess.run(["sh", "-c", text, "cassist", "--help"], capture_output=True, text=True)
+        unknown = subprocess.run(["sh", "-c", text, "cassist", "serve"], capture_output=True, text=True)
+        self.assertEqual((help_call.returncode, help_call.stderr), (0, ""))
+        self.assertEqual((unknown.returncode, unknown.stdout, unknown.stderr), (2, "", help_call.stdout))
+        self.assertIn("sudo cassist status", help_call.stdout)
+        self.assertIn("not_configured, the engine answered", help_call.stdout)
+        self.assertIn("does not offer browser setup, pairing or playback", help_call.stdout)
+        self.assertNotIn("pair --browser --setup", help_call.stdout)
 
 
 if __name__ == "__main__":

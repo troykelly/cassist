@@ -27,8 +27,9 @@ PACKAGES = {"release", "release.authority", "release.inventory", "release.flow"}
 # three workflows, and the records. The owner approves every change to these paths and to nothing else.
 # .github/CODEOWNERS must name exactly them. Both are compared at every start.
 OWNER = "@troykelly"
-# What release-build.yml runs or reads from release/. A path with "/" at its end is a whole folder.
-BUILD = {"release/checkout.py", "release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
+# Release tools and playground inputs. A path with "/" at its end is a whole folder.
+BUILD = {"api/v1/playground.py", "api/v1/playground.html", "api/v1/openapi.json", "api/v1/tests/exchanges.json",
+         "release/checkout.py", "release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
          "release/ha_integration.py", "release/rights/__init__.py", "release/rights/engine.py",
          "release/rights/selections.json", "release/rights/upstream/"}
 OWNED = BUILD | {path for path in MODULES.values() if path} | {

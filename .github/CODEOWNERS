@@ -8,6 +8,10 @@
 /.github/workflows/release-build.yml @troykelly
 /.github/workflows/release-publish.yml @troykelly
 /.github/workflows/release.yml @troykelly
+/api/v1/openapi.json @troykelly
+/api/v1/playground.html @troykelly
+/api/v1/playground.py @troykelly
+/api/v1/tests/exchanges.json @troykelly
 /cloud/customer/staging/ @troykelly
 /hacs.json @troykelly
 /release/__init__.py @troykelly

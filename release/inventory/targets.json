@@ -159,6 +159,10 @@
     "engine-linux-amd64": {
       "status": "ready",
       "delivery": [
+        "api/v1/playground.py",
+        "api/v1/playground.html",
+        "api/v1/openapi.json",
+        "api/v1/tests/exchanges.json",
         "release/engine_build.py",
         "release/engine_archive.py",
         ".github/workflows/release-build.yml",
@@ -183,6 +187,10 @@
     "engine-linux-arm64": {
       "status": "ready",
       "delivery": [
+        "api/v1/playground.py",
+        "api/v1/playground.html",
+        "api/v1/openapi.json",
+        "api/v1/tests/exchanges.json",
         "release/engine_build.py",
         "release/engine_archive.py",
         ".github/workflows/release-build.yml",
