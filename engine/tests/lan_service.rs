@@ -1624,13 +1624,25 @@ async fn answer_provider(
                 assert!(url
                     .query_pairs()
                     .any(|(k, v)| k == "IncludeItemTypes" && v == "MusicAlbum"));
-                json!({"Items":[{"Id":"emby-album","Type":"MusicAlbum","Name":"Synthetic album","ParentId":"emby-folder"}],"TotalRecordCount":1})
+                if matches!(mode, 43 | 44) {
+                    let mut items: Vec<_> = (0..101).map(|i| json!({"Id":format!("extra-album-{i}"),"Type":"MusicAlbum","ParentId":"emby-folder"})).collect();
+                    if mode == 44 {
+                        items[100] = json!({"Id":false});
+                    }
+                    json!({"Items":items,"TotalRecordCount":101})
+                } else {
+                    json!({"Items":[{"Id":"emby-album","Type":"MusicAlbum","Name":"Synthetic album","ParentId":"emby-folder"}],"TotalRecordCount":1})
+                }
             } else if parent == "emby-album" {
                 assert!(url
                     .query_pairs()
                     .any(|(k, v)| k == "IncludeItemTypes" && v == "Audio"));
-                let total = if mode == 25 { 100 } else { 33 };
-                let items: Vec<_> = (0..total).map(|i| {
+                let total = match mode {
+                    43 | 44 => 101,
+                    25 => 100,
+                    _ => 33,
+                };
+                let mut items: Vec<_> = (0..total).map(|i| {
                     let mut row = json!({"Id":format!("emby-track-{i}"),"Type":"Audio","MediaType":"Audio","Name":if mode == 17 {"Changed track"} else {"Synthetic track"},"ParentId":if mode==15 {"wrong-parent"} else {"emby-album"}});
                     // The physically valid page deliberately contains absent,
                     // different and matching logical album IDs. A foreign
@@ -1642,6 +1654,9 @@ async fn answer_provider(
                     }
                     row
                 }).collect();
+                if mode == 44 {
+                    items[100] = json!({"Id":false});
+                }
                 json!({"Items":items,"TotalRecordCount":total})
             } else if mode == 42 {
                 assert_eq!(parent, "1");
@@ -2590,7 +2605,8 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
         "not_found"
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 6);
-    let albums = app_call(&mut first, 7, "library.children", body, 5000);
+    let albums = app_call(&mut first, 7, "library.children", body.clone(), 5000);
+    let folder_body = body;
     assert_eq!(albums["body"]["items"][0]["kind"], "album");
     assert_eq!(albums["body"]["detailItemIds"], json!([]));
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 10);
@@ -2692,12 +2708,29 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
         assert!(Instant::now() < release);
         thread::sleep(Duration::from_millis(5));
     }
+    let album_body = json!({"itemId":albums["body"]["items"][0]["id"]});
+    for (index, mode) in [43, 44].into_iter().enumerate() {
+        upstream.mode.store(mode, Ordering::SeqCst);
+        for (offset, (body, calls)) in [(&folder_body, 4), (&album_body, 5)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 19 + (2 * index + offset) as u32;
+            let before = upstream.calls.load(Ordering::SeqCst);
+            let reply = app_call(&mut first, id, "library.children", (*body).clone(), 5000);
+            assert_eq!(
+                reply,
+                json!({"type":"error","id":id,"code":"unavailable","retryAfterMs":1000})
+            );
+            assert_eq!(upstream.calls.load(Ordering::SeqCst) - before, calls);
+        }
+    }
     upstream.mode.store(25, Ordering::SeqCst);
     let album = &albums["body"]["items"][0]["id"];
     let mut ids = std::collections::HashSet::new();
     let mut request = json!({"itemId":album});
     let first_track = song["itemId"].clone();
-    for (id, expected) in [(19, 32), (20, 32), (21, 32), (22, 4)] {
+    for (id, expected) in [(23, 32), (24, 32), (25, 32), (26, 4)] {
         let reply = app_call(&mut first, id, "library.children", request, 5000);
         let hints = reply["body"]["detailItemIds"].as_array().unwrap();
         assert_eq!(hints.len(), expected);
@@ -2710,7 +2743,7 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
     let calls = upstream.calls.load(Ordering::SeqCst);
     let invalid = json!({"itemId":album,"after":"x"});
     assert_eq!(
-        app_call(&mut first, 23, "library.children", invalid, 5000)["code"],
+        app_call(&mut first, 27, "library.children", invalid, 5000)["code"],
         "cursor_expired"
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
@@ -2719,7 +2752,7 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
     // budget, evicting the two navigation locators and early track hints.
     upstream.mode.store(9, Ordering::SeqCst);
     let mut request = json!({"itemId":old_root});
-    for id in 24..=26 {
+    for id in 28..=30 {
         let reply = app_call(&mut first, id, "library.children", request, 5000);
         assert_eq!(reply["body"]["detailItemIds"].as_array().unwrap().len(), 32);
         request = json!({"itemId":old_root,"after":reply["body"]["nextCursor"]});
@@ -2727,7 +2760,7 @@ fn app_wss_physical_music_rejects_other_socket_and_detail_locators_before_io() {
     let calls = upstream.calls.load(Ordering::SeqCst);
     let evicted = app_call(
         &mut first,
-        27,
+        31,
         "library.detail",
         json!({"itemId":first_track}),
         5000,
