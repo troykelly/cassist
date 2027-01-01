@@ -39,9 +39,19 @@ fn revocation_drops_pending_data_and_reopt_in_starts_empty() {
     let mut policy = TelemetryPolicy::default();
     policy.set_registration_opt_in(true);
     policy.set_telemetry_opt_in(true);
-    policy.record(Diagnostic::RenderUnderrun);
+    let record_both = |policy: &mut TelemetryPolicy| {
+        policy.record(Diagnostic::RenderUnderrun);
+        policy.record(Diagnostic::SchedulerReset);
+    };
+    record_both(&mut policy);
+    assert_eq!(
+        policy.flush(|body| *body == [1, 1, 1]),
+        FlushOutcome::Accepted
+    );
+
+    record_both(&mut policy);
     policy.set_telemetry_opt_in(false);
-    policy.record(Diagnostic::RenderUnderrun);
+    record_both(&mut policy);
     assert!(policy.registration_opted_in());
     assert_eq!(
         policy.flush(|_| panic!("send after revocation")),
@@ -53,12 +63,15 @@ fn revocation_drops_pending_data_and_reopt_in_starts_empty() {
         policy.flush(|_| panic!("stale aggregate")),
         FlushOutcome::Idle
     );
-    policy.record(Diagnostic::SchedulerReset);
+    policy.record(Diagnostic::RenderUnderrun);
+    for _ in 0..4 {
+        policy.record(Diagnostic::SchedulerReset);
+    }
     policy.set_telemetry_opt_in(true);
     policy.set_registration_opt_in(false);
     assert!(policy.telemetry_opted_in());
     assert_eq!(
-        policy.flush(|body| *body == [1, 0, 1]),
+        policy.flush(|body| *body == [1, 1, 2]),
         FlushOutcome::Accepted
     );
 }
