@@ -131,6 +131,11 @@ detail eligibility and continuation state before sending one request without
 drop superseded results. Refresh never runs automatically and is not allowed
 without a current scope, on a retired route, or while another read is in flight.
 
+On a live connection, a rejected page discards rows, detail hints and cursors
+but keeps the requested provider and ancestor path for explicit refresh or Back.
+A rejected detail drops only the selected row's hint. Neither failure triggers
+a retry. Reset, close and lease loss still fence late replies.
+
 ## Checks
 
 - `android/check-watch` runs the production Java socket and projection code over JVM TLS loopback, testing pin and SAN rejection, negotiation, framing, ACKs, idle traffic, validation and stale versus current loss during a held setup. It runs in `bin/check` with the route policy check.

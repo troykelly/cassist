@@ -54,12 +54,13 @@ final class LibraryBrowse {
                     synchronized (this) {
                         requireCurrent(own);
                         busy = false;
-                        if (error != null) {
-                            // An expired/invisible locator is not durable eligibility.
-                            detailIds.remove(selected.id());
-                            throw new java.util.concurrent.CompletionException(error);
+                        if (error == null) {
+                            try { return decodeDetail(selected, value); }
+                            catch (IOException invalid) { error = invalid; }
                         }
-                        return checked(() -> decodeDetail(selected, value));
+                        // A rejected detail retires only the selected hint, not its validated page.
+                        detailIds.remove(selected.id());
+                        throw new java.util.concurrent.CompletionException(error);
                     }
                 });
     }
@@ -140,7 +141,12 @@ final class LibraryBrowse {
                 requireCurrent(own);
                 busy = false;
                 if (error != null) { clearPage(); throw new java.util.concurrent.CompletionException(error); }
-                return checked(() -> acceptPage(request, value));
+                try { return acceptPage(request, value); }
+                catch (IOException failure) {
+                    // Keep the current scope for an explicit refresh, but retire its rows and cursor.
+                    clearPage();
+                    throw new java.util.concurrent.CompletionException(failure);
+                }
             }
         });
     }
