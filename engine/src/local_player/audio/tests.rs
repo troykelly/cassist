@@ -786,11 +786,14 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     );
 
     let timer = player.sleep(1_000, instance).unwrap();
-    // Pause renders no programme frames, so the deadline does not move with wall time.
+    // Pause keeps the displayed content position. The device still receives
+    // silence, and that published block moves the session frontier, so a
+    // deadline measured from the frontier can pass during the pause.
     player.pause().unwrap();
     let at = player.status().rendered_position_ms;
     let _ = speaker.silence(5_000);
     assert_eq!(player.status().rendered_position_ms, at);
+    assert_eq!(player.cancel_sleep(timer, instance), Ok(None));
     player.resume().unwrap();
 
     // Explicit play cancels the timer before the next playback begins.
@@ -817,6 +820,32 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
         player.cancel_sleep(timer, failed),
         Err(Error::NothingPlaying)
     );
+    // The failed status still names the instance. That is not a live playback.
+    assert_eq!(player.status().instance, Some(failed));
+    assert_eq!(player.sleep(1_000, failed), Err(Error::NothingPlaying));
+
+    // A replacement that the timer refuses leaves the accepted generation.
+    player.play(rig.track(480_000)).unwrap();
+    let kept = player.status().instance.expect("playback");
+    let timer = player.sleep(1_000, kept).unwrap();
+    assert_eq!(player.sleep(0, kept), Err(Error::SleepRefused));
+    assert_eq!(player.cancel_sleep(timer, kept), Ok(None));
+
+    // Stop drops the timer. A new play that runs past the old deadline does
+    // not revive it, and a new sleep is a new generation.
+    let timer = player.sleep(20, kept).unwrap();
+    player.stop().unwrap();
+    player.play(rig.track(480_000)).unwrap();
+    let restarted = player.status().instance.expect("restart");
+    speaker.expect(0..5_000);
+    assert_eq!(
+        player.cancel_sleep(timer, restarted),
+        Err(Error::SleepStale)
+    );
+    let again = player.sleep(1_000, restarted).unwrap();
+    assert_ne!(again, timer);
+    assert_eq!(player.cancel_sleep(again, restarted), Ok(None));
+    player.stop().unwrap();
 
     // Two commands finish independently. Sleep's reply carries the id; pause does not.
     player.play(rig.track(480_000)).unwrap();

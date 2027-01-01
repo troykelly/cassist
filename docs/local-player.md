@@ -56,17 +56,18 @@ device by itself.
 
 `sleep MILLISECONDS` fades the playback that is current when the command is
 accepted to silence. The count is programme time from the session frontier at
-acceptance, not wall time and not a position in the file. Pause writes device
-silence and does not render programme frames, so the deadline does not move
-while paused. A gap while the decoder is behind does the same: that silence is
-not programme time. Rendered programme audio does advance it. The fade is 20 ms
+acceptance, not wall time and not a position in the file. The session advances
+on every render block that is published, including a block of device silence
+while paused or while the decoder is behind. Only a wait that publishes
+nothing, such as the wait before the first sound, leaves the frontier where it
+is. The fade is 20 ms
 (960 frames at 48 kHz) and must fit before the deadline, so a delay under 20 ms,
 or one that does not fit in programme frames, is `sleep_refused` and changes
 nothing. Nothing playing is `not_playing`. On success the command prints one
 line, the timer generation returned by that same command. No other command adds
 the field. A later `sleep` on the same playback cancels the previous timer
 before it schedules the next. Automatic advance or repeat inside that playback
-keeps the timer. An explicit play, play of a folder, stop, or a playback that
+keeps the timer. A failed replacement leaves the previous timer in place. An explicit play, play of a folder, stop, or a playback that
 fails cancels it before the playback state is discarded.
 `cancelsleep GENERATION` cancels that timer only while the same playback is
 still current and the generation is the one last accepted. Another playback, a

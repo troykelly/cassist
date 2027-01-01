@@ -658,11 +658,11 @@ impl Owner {
     /// position and not wall time. `instance` was read when the request was
     /// accepted. A playback that has since been replaced is not scheduled.
     fn sleep(&mut self, after_ms: u64, instance: u64) -> Result<u64, Error> {
-        let shown = self.board.lock().view.instance;
-        if shown.is_none() {
+        // Failure keeps the shown instance and clears `active`. Stop clears both.
+        if self.active.is_none() {
             return Err(Error::NothingPlaying);
         }
-        if shown != Some(instance) {
+        if self.board.lock().view.instance != Some(instance) {
             return Err(Error::TrackChanged);
         }
         let frames = after_ms
@@ -678,9 +678,10 @@ impl Owner {
             return Err(Error::SleepRefused);
         }
         let owner = self.session.id();
-        // schedule replaces the plan without cancelling the previous id.
-        // Cancel first so a replaced timer cannot stay armed after this one.
-        self.end_sleep();
+        // `schedule` keeps the previous plan when the new deadline is refused,
+        // including while recovery from that plan is still running. Do not
+        // cancel first. On success the old plan is already gone, so only the
+        // stored id is replaced.
         let timer = self
             .session
             .schedule(owner, deadline, Self::SLEEP_FADE, None)
@@ -691,11 +692,10 @@ impl Owner {
     }
 
     fn cancel_sleep(&mut self, timer: u64, instance: u64) -> Result<(), Error> {
-        let shown = self.board.lock().view.instance;
-        if shown.is_none() {
+        if self.active.is_none() {
             return Err(Error::NothingPlaying);
         }
-        if shown != Some(instance) {
+        if self.board.lock().view.instance != Some(instance) {
             return Err(Error::TrackChanged);
         }
         let Some(accepted) = self.sleep.as_ref() else {
