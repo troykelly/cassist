@@ -93,19 +93,42 @@ fn replacement_waits_for_bounded_recovery_and_rejects_old_ticket() {
 
 #[test]
 fn replacement_cancel_keeps_original_recovery_deadline() {
-    let (owner, mut timer) = timer(0, 1);
-    timer.schedule(owner, 8, frames(8), None).unwrap();
-    timer.render(0..4, &mut [1.; 4], None).unwrap();
+    let (owner, mut timer) = timer(0, 2);
+    let old = LocalAmbience::from_approved_input(owner).unwrap();
+    let new = LocalAmbience::from_approved_input(owner).unwrap();
+    // Separate channels expose each gain independently; the new source must never play.
+    let mut prefix = [1., 0.].repeat(4);
+    let ambience = [0., 1.].repeat(8);
+    timer.schedule(owner, 8, frames(8), Some(old)).unwrap();
+    timer
+        .render(0..4, &mut prefix, Some(old.block(0, &ambience[..8])))
+        .unwrap();
     assert_eq!(
-        timer.schedule(owner, 10, frames(4), None),
+        timer.schedule(owner, 10, frames(4), Some(new)),
         Err(Error::InvalidDeadline)
     );
-    let replacement = timer.schedule(owner, 12, frames(4), None).unwrap();
-    timer.render(4..5, &mut [1.], None).unwrap();
+    let replacement = timer.schedule(owner, 12, frames(4), Some(new)).unwrap();
+    let mut first = [1., 0.];
+    timer
+        .render(4..5, &mut first, Some(old.block(4, &[0., 1.])))
+        .unwrap();
+    assert_eq!(first, [0.5, 0.5]);
     timer.cancel(owner, replacement).unwrap();
-    let mut block = [1.; 8];
-    assert_eq!(timer.render(5..13, &mut block, None), Ok(None));
-    assert_eq!(block, [0.625, 0.75, 0.875, 1., 1., 1., 1., 1.]);
+    let mut block = [1., 0.].repeat(8);
+    assert_eq!(
+        timer.render_with_ambience(
+            5..13,
+            &mut block,
+            [
+                Some(new.block(5, &[-1.; 16])),
+                Some(old.block(5, &ambience))
+            ],
+        ),
+        Ok(None)
+    );
+    assert_eq!(&block[..6], &[0.625, 0.375, 0.75, 0.25, 0.875, 0.125]);
+    // Unity at frame 8 and no replacement fade through its former deadline.
+    assert_eq!(&block[6..], &[1., 0., 1., 0., 1., 0., 1., 0., 1., 0.]);
     assert_eq!(timer.cancel(owner, replacement), Err(Error::StaleTimer));
 }
 
