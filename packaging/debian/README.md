@@ -27,8 +27,9 @@ nothing and publishes nothing. The same input gives the same bytes.
 | `postinst` | Makes the user and first-install state directory with permission for a future key. On upgrade it asks `deb-systemd-invoke` to stop the old LAN socket, respecting local policy |
 | `prerm`, `postrm` | `apt remove` keeps settings and pairings, `apt purge` deletes them. Only files that Cassist makes, by name, and never through a link or in anything that is mounted in our folders. What stays is named |
 
-`sudo cassist status` reports `not_configured` with a nonzero exit status; playback and pairing
-are refused. This does not signal playback or systemd readiness. Ordinary `player serve` still
+On first boot, use `sudo cassist status` to check local diagnostics. A `not_configured`
+reply has a nonzero exit status: the engine answered, but browser setup, pairing and playback
+are unavailable. This does not signal playback or systemd readiness. Ordinary `player serve` still
 requires valid playback options. The existing key and state protections remain in force.
 
 Ports 443 and 80 follow when the engine serves them, `Type=notify` and the watchdog when it speaks
