@@ -580,21 +580,13 @@ fn packet_at(index: u64) -> Vec<u8> {
     packet
 }
 
-/// One packet with this sequence and the timestamp of its first frame.
+/// One packet with this sequence and timestamp. The first sample carries the
+/// sequence, so the two sides of a wrap are not the same PCM.
 fn packet_with(sequence: u16, timestamp: u32) -> Vec<u8> {
-    let start = RtpStart {
-        ssrc: TIMELINE.ssrc,
-        sequence,
-        timestamp,
-    };
-    let mut packetizer = Packetizer::new(format().unwrap(), 0, start);
-    let mut packet = Vec::new();
-    let mark = i16::from(sequence);
-    let pcm = [f32::from(mark) / 32_768.0; PACKET_FRAMES * 2];
-    let keep = |bytes: &[u8]| packet = bytes.to_vec();
-    packetizer
-        .push(0..PACKET_FRAMES as u64, &pcm, keep)
-        .unwrap();
+    let mut packet = packet_at(0);
+    packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+    packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+    packet[12..14].copy_from_slice(&sequence.to_be_bytes());
     packet
 }
 
@@ -668,11 +660,13 @@ fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
     assert!(buffer.insert(&late_packet));
     assert!(buffer.insert(&early_packet));
     assert_eq!(buffer.latest(late_packet.ssrc), Some(120));
-    let early_frame = buffer.frame(u32::MAX - 119);
-    let late_frame = buffer.frame(120);
-    assert!(early_frame.is_some());
-    assert!(late_frame.is_some());
-    assert_ne!(early_frame, late_frame);
+    // Network order is swapped when the frame is stored.
+    let sample = |sequence: u16| {
+        let [a, b] = sequence.to_be_bytes();
+        [b, a, b, a]
+    };
+    assert_eq!(buffer.frame(u32::MAX - 119), Some(sample(u16::MAX)));
+    assert_eq!(buffer.frame(120), Some(sample(0)));
 }
 
 #[test]
