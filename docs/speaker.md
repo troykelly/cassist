@@ -126,6 +126,12 @@ does not apply here.
   music.
 - Nothing is encrypted or authenticated. Anyone in the local network can listen and can
   forge the music or the time. Use it only in a network that you trust.
+- The speaker uses one fixed profile: 240 frames in each packet. While packets stay
+  inside 640 ms of the last one it kept, their sequence and timestamp have to move
+  together by whole packets. That only keeps one stretch of this profile in order.
+  It does not check who sent them. A first packet with a wrong sequence is that
+  grid until the next packet is 640 ms away, which is before the 1 280 ms quiet
+  bound. Those later packets then begin again.
 - `aplay` runs with [the same limits](local-player.md#limits-of-ffmpeg-and-aplay) as in the
   player. The speaker itself has all rights of the user who starts it, and reads what
   comes from the network.

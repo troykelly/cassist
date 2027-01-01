@@ -651,6 +651,32 @@ fn a_timestamp_off_the_packet_grid_is_refused() {
     assert!(buffer.frame(first.timestamp).is_some());
 }
 
+/// A first packet with the wrong sequence is the grid only inside one reach.
+/// The next 127 honest packets are refused. At exactly one reach the old grid
+/// ends, so that packet and the one after it are a new stretch.
+#[test]
+fn a_damaged_first_sequence_ends_at_one_reach() {
+    let mut buffer = Buffer::new();
+    let seeded = Packet::parse(&packet_with(0, TIMELINE.timestamp)).unwrap();
+    let honest = Packet::parse(&packet_at(0)).unwrap();
+    assert_ne!(seeded.sequence, honest.sequence);
+    assert_eq!(seeded.timestamp, honest.timestamp);
+    assert!(buffer.insert(&seeded));
+    for index in 1..PACKETS as u64 {
+        let packet = Packet::parse(&packet_at(index)).unwrap();
+        assert!(!buffer.insert(&packet), "{index}");
+        assert_eq!(buffer.latest(TIMELINE.ssrc), Some(TIMELINE.timestamp));
+        assert!(buffer.frame(packet.timestamp).is_none(), "{index}");
+    }
+    for index in [PACKETS as u64, PACKETS as u64 + 1] {
+        let packet = Packet::parse(&packet_at(index)).unwrap();
+        assert!(buffer.insert(&packet), "{index}");
+        assert_eq!(buffer.latest(TIMELINE.ssrc), Some(packet.timestamp));
+        assert!(buffer.frame(packet.timestamp).is_some(), "{index}");
+    }
+    assert!(buffer.frame(TIMELINE.timestamp).is_none());
+}
+
 /// Sequence 65535 then 0, timestamps crossing `u32` as well: the later packet
 /// arrives first, and the earlier one still has its own frame.
 #[test]
