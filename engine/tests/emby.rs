@@ -753,14 +753,63 @@ async fn emby_scoped_search_requires_every_nested_hit_to_have_proof() {
         server.client().search(root, "song", request).await,
         Err(Error::Scope)
     ));
-    let ((), limit) = tokio::join!(
-        server.search_rows(&[], page(vec![a, b], 2)),
-        client.search(root, "song", PageRequest::new(0, 1).unwrap())
-    );
-    assert!(matches!(limit, Err(Error::Limit)));
+    for extra in [b, json!({"Id": false})] {
+        let ((), limit) = tokio::join!(
+            server.search_rows(&[("Limit", "1")], page(vec![a.clone(), extra], 2)),
+            client.search(root, "song", PageRequest::new(0, 1).unwrap())
+        );
+        assert!(matches!(limit, Err(Error::Limit)));
+    }
     assert!(timeout(Duration::from_millis(20), server.listener.accept())
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn emby_children_bound_models_without_relaxing_page_validation() {
+    let server = Server::new().await;
+    let client = server.client();
+    let ((), views) = tokio::join!(
+        server.json(VIEWS, &[], page(vec![view()], 1)),
+        client.libraries()
+    );
+    let views = views.unwrap();
+    let root = &views[0].reference;
+    let request = PageRequest::new(0, 1).unwrap();
+    for (body, expected) in [
+        (
+            &br#"{"Items":[{"Id":"song-1","ParentId":"lib-1"},{"Id":false}],"TotalRecordCount":2}"#
+                [..],
+            Error::Limit,
+        ),
+        (
+            &br#"{"Items":[{"Id":false}],"TotalRecordCount":1}"#[..],
+            Error::Malformed,
+        ),
+        (
+            &br#"{"Items":[{"Id":"song-1","ParentId":"lib-1"}],"TotalRecordCount":0}"#[..],
+            Error::CatalogChanged,
+        ),
+        (
+            &br#"{"Items":[],"TotalRecordCount":0} false"#[..],
+            Error::Malformed,
+        ),
+        (
+            &br#"{"Items":[],"Items":[],"TotalRecordCount":0}"#[..],
+            Error::Malformed,
+        ),
+    ] {
+        let ((), result) = tokio::join!(
+            async {
+                server.identity("server-1").await;
+                server
+                    .response(ITEMS, &[("Limit", "1")], true, "200 OK", body)
+                    .await;
+            },
+            client.children(root, request)
+        );
+        assert!(matches!(result, Err(error) if error == expected));
+    }
 }
 
 #[tokio::test]
