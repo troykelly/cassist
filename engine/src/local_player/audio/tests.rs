@@ -906,10 +906,14 @@ fn drain_raw_until(
     let mut heard = Vec::new();
     loop {
         let reached = player.status().state == state;
-        while speaker.receive() {
+        // Empty what is already buffered before reading the FIFO again.
+        loop {
             while let Some(sample) = take_raw(speaker) {
                 heard.push(sample);
                 assert!(heard.len() <= limit, "more output than the deadline");
+            }
+            if !speaker.receive() {
+                break;
             }
         }
         if reached {
