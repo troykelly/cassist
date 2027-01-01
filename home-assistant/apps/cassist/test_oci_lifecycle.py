@@ -17,15 +17,23 @@ import oci_stop_fixture as fixture
 
 class StopFixture(unittest.TestCase):
     def drive(self, *, probe=b"engine PID 1 ready\n", running=True, exit_code=0,
-              wait=b"0\n", init=False, timeout=False, signal_failure=False, foreign=False, log=None):
+              wait=b"0\n", init=False, timeout=False, signal_failure=False, foreign=False, log=None,
+              restart=False, second=None, fail_second=None):
         cid = "a" * 64
         image = "sha256:" + "b" * 64
         actions = []
         item = {}
+        starts = 0
 
         def run(argv, **options):
+            nonlocal starts
             words = argv[5:]
             actions.append(words)
+            if words[0] == "start":
+                starts += 1
+                self.assertEqual(words, ["start", cid])
+            if starts == 2 and words[0] == fail_second:
+                raise subprocess.TimeoutExpired(argv, options["timeout"])
             response = b""
             if words[0] == "info":
                 response = b"linux arm64\n"
@@ -45,8 +53,12 @@ class StopFixture(unittest.TestCase):
                 self.assertIn("--init=false", words)
                 self.assertIn("--restart=no", words)
                 self.assertIn("--network=none", words)
+                self.assertEqual(words[-2], "launch-twice" if restart else "launch")
                 Path(arg("--cidfile")).write_text(cid, encoding="ascii")
             elif words[:2] == ["container", "inspect"]:
+                if actions[-2][0] == "wait" and words[2] == cid:
+                    self.assertGreater(options["timeout"], 0)
+                    self.assertLessEqual(options["timeout"], runner.STOP_BOUND)
                 observed = {**item, "Name": "/unrelated"} if foreign else item
                 response = json.dumps([observed]).encode()
             elif words[0] == "cp":
@@ -55,11 +67,12 @@ class StopFixture(unittest.TestCase):
             elif words[0] == "start":
                 item["State"] = {"Running": running}
             elif words[0] == "exec":
-                self.assertEqual(words[5:7], ["probe", f'{item["Name"]}-engine'])
+                mode = ("probe-first", "probe-second")[starts - 1] if restart else "probe"
+                self.assertEqual(words[5:7], [mode, f'{item["Name"]}-engine'])
                 if log is not None:
                     item["State"] = {"Running": False, "Status": "exited", "ExitCode": 1}
                     raise subprocess.CalledProcessError(128, argv, stderr=b"private diagnostic")
-                response = probe
+                response = second if starts == 2 else probe
             elif words[0] == "logs":
                 self.assertEqual(words, ["logs", "--tail", "1", cid])
                 self.assertEqual(options["timeout"], 2)
@@ -88,7 +101,8 @@ class StopFixture(unittest.TestCase):
             engine = scratch / "engine"
             engine.write_bytes(b"synthetic executable")
             engine.chmod(0o500)
-            args = SimpleNamespace(socket="/not/a/socket", image=image, engine=engine, pid1_stop=True)
+            args = SimpleNamespace(socket="/not/a/socket", image=image, engine=engine,
+                                   pid1_stop=not restart, pid1_restart=restart)
             try:
                 runner.run(args, scratch)
             except (ValueError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -113,6 +127,77 @@ class StopFixture(unittest.TestCase):
                 self.assertIsInstance(error, ValueError)
                 self.assertNotIn("kill", [a[0] for a in actions])
                 self.assert_cleaned(actions)
+
+    def test_restart_requires_two_distinct_ready_cycles_on_one_container(self):
+        first = b"engine PID 1 ready " + b"a" * 64 + b"\n"
+        second = b"engine PID 1 ready " + b"b" * 64 + b"\n"
+        actions, error = self.drive(restart=True, probe=first, second=second)
+        self.assertIsNone(error)
+        cycle = ["start", "exec", "container", "kill", "wait", "container"]
+        self.assertEqual([a[0] for a in actions], ["info", "image", "create", "container", "cp"]
+                         + cycle * 2 + ["container", "rm"])
+        for stale in (first, b"engine PID 1 ready\n", second + b"extra"):
+            actions, error = self.drive(restart=True, probe=first, second=stale)
+            self.assertIsInstance(error, ValueError)
+            self.assertEqual(sum(a[0] == "kill" for a in actions), 1)
+            self.assert_cleaned(actions)
+        for command in ("start", "exec", "kill", "wait"):
+            actions, error = self.drive(restart=True, probe=first, second=second, fail_second=command)
+            self.assertIsInstance(error, subprocess.TimeoutExpired)
+            self.assert_cleaned(actions)
+        actions, error = self.drive(restart=True, probe=first, second=second, exit_code=137)
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(sum(a[0] == "start" for a in actions), 1)
+        self.assert_cleaned(actions)
+
+    def test_final_inspection_cannot_outlive_the_stop_budget(self):
+        with patch.object(runner.time, "monotonic", side_effect=[0, 1, 2, runner.STOP_BOUND + 1]):
+            actions, error = self.drive()
+        self.assertIsInstance(error, ValueError)
+        self.assertIn("deadline expired", str(error))
+        self.assert_cleaned(actions)
+
+    def test_restart_uses_fresh_exclusive_directories_and_generation_specific_probes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+
+            def prepare(engine, path):
+                path.mkdir(mode=0o700)
+                (path / "profile.casl").open("xb").close()
+
+            with patch.object(fixture, "launch", side_effect=prepare), patch.object(fixture, "probe") as probe:
+                for generation in ("first", "second"):
+                    fixture.dispatch("launch-twice", "engine", root)
+                    fixture.dispatch("probe-" + generation, "engine", root)
+                    expected = root if generation == "first" else root.with_name("state-second")
+                    probe.assert_called_with("engine", expected, receipt=True)
+                    self.assertTrue((expected / "profile.casl").is_file())
+                with self.assertRaises(FileExistsError):
+                    fixture.dispatch("launch-twice", "engine", root)
+
+    def test_only_an_exact_timely_leaf_yields_a_receipt(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(fixture.os.path, "samefile", return_value=True),
+              patch.object(fixture.ssl, "SSLContext") as context,
+              patch.object(fixture.socket, "create_connection") as connect,
+              patch("builtins.print") as report):
+            scratch = Path(directory)
+            leaf = b"synthetic public fixture leaf"
+            (scratch / "leaf.der").write_bytes(leaf)
+            (scratch / "port").write_text("12345", encoding="ascii")
+            peer = context.return_value.wrap_socket.return_value.__enter__.return_value
+            peer.getpeercert.return_value = b"stale"
+            with self.assertRaisesRegex(ValueError, "unexpected fixture leaf"):
+                fixture.probe("engine", scratch, receipt=True)
+            peer.getpeercert.return_value = leaf
+            with patch.object(fixture.time, "monotonic", side_effect=[0, 1, 7.5, 7.75, 8.1]):
+                with self.assertRaises(TimeoutError):
+                    fixture.probe("engine", scratch, receipt=True)
+            connect.assert_called_with((fixture.HOST, 12345), timeout=0.5)
+            connect.return_value.__enter__.return_value.settimeout.assert_called_with(0.25)
+            report.assert_not_called()
+            fixture.probe("engine", scratch, receipt=True)
+            report.assert_called_once_with("engine PID 1 ready " + hashlib.sha256(leaf).hexdigest())
 
     def test_stop_failure_or_killed_exit_never_counts_as_success(self):
         for options, exception in (({"signal_failure": True}, subprocess.CalledProcessError),
