@@ -248,6 +248,65 @@ fn bounded_history_never_lets_a_lost_sink_hold_render_or_inflate_progress() {
 }
 
 #[test]
+fn replacing_an_active_roster_does_not_credit_abandoned_frames() {
+    let mut programme = Programme::new(config(8, 2), 0).unwrap();
+    let epoch = programme.select(0).unwrap();
+    let old = programme.arm(2.try_into().unwrap()).unwrap();
+    let first = programme
+        .render(
+            Some(Input {
+                epoch,
+                start_frame: 0,
+                samples: &[0.25; 4],
+            }),
+            &mut [0.; 4],
+        )
+        .unwrap();
+    assert_eq!(first, 0..2);
+    programme.presented(old, 0, first).unwrap();
+    programme.presented(old, 1, 0..1).unwrap();
+    assert_eq!(programme.presented_through(), Some(1));
+    let confirmed = Some(Checkpoint {
+        epoch,
+        next_source_frame: 1,
+        confirmed_frames: 1,
+    });
+    assert_eq!(programme.checkpoint(), confirmed);
+
+    let new = programme.arm(1.try_into().unwrap()).unwrap();
+    assert_eq!(programme.head(), 2);
+    assert_eq!(programme.presented_through(), None);
+    assert_eq!(programme.suspend(old), Err(Error::StaleCohort));
+    assert_eq!(programme.presented(old, 1, 1..2), Err(Error::StaleCohort));
+    let next = programme
+        .render(
+            Some(Input {
+                epoch,
+                start_frame: 2,
+                samples: &[0.25; 2],
+            }),
+            &mut [0.; 2],
+        )
+        .unwrap();
+    assert_eq!(next, 2..3);
+    assert_eq!(
+        programme.presented(new, 0, 1..3),
+        Err(Error::InvalidPresentation)
+    );
+    assert_eq!(programme.checkpoint(), confirmed);
+    programme.presented(new, 0, next).unwrap();
+    assert_eq!(programme.presented_through(), Some(3));
+    assert_eq!(
+        programme.checkpoint(),
+        Some(Checkpoint {
+            epoch,
+            next_source_frame: 3,
+            confirmed_frames: 2,
+        })
+    );
+}
+
+#[test]
 fn crosses_wire_wrap_without_wrap_of_programme_and_fails_closed_at_u64_limit() {
     let mut programme = Programme::new(config(2, 1), u64::from(u32::MAX) - 1).unwrap();
     let mut output = [1.; 8];
