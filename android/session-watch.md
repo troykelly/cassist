@@ -7,6 +7,8 @@ This is package-private, SDK-independent Java source, not a runnable Android app
 
 List and selected detail are independent watches. A caller selects only from the validated list and accepts a detail snapshot before the protocol ACKs it. The socket closes on terminal or transport failure; the caller must also retire the lease and clear protected projections on route, authority or lifecycle change. It must not carry refs between leases. These sources do not implement Android network selection, credentials, lifecycle or rendering. A quiet watch has no app heartbeat, polling or status fetch. The queue uses source identifiers because the projection has no source titles; no side REST requests recover them.
 
+If a selection change drops an unsent edit on a quiet watch, explicit browse can use the freed credit without replaying the edit; the obsolete detail stays fenced until the reader renews it.
+
 `DirectLocalSession` composes those pieces for one selected engine. It accepts
 trusted paired inputs separately from an already bound LAN socket factory. The
 trusted adapter captures the current `Authority` generation when starting a
