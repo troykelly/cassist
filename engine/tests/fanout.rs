@@ -8,22 +8,21 @@ const SCOPE: Scope = Scope {
     permission: Permission(9),
 };
 
-fn setup(start: u64, depth: usize, subscribers: usize) -> Fanout {
-    Fanout::new(
-        Config {
-            scope: SCOPE,
-            format: Format {
-                rate: 48_000.try_into().unwrap(),
-                channels: 2,
-            },
-            max_frames: 4,
-            history_blocks: depth,
-            max_subscribers: subscribers,
+fn config(depth: usize, subscribers: usize) -> Config {
+    Config {
+        scope: SCOPE,
+        format: Format {
+            rate: 48_000.try_into().unwrap(),
+            channels: 2,
         },
-        start,
-        &[stereo(), swapped()],
-    )
-    .unwrap()
+        max_frames: 4,
+        history_blocks: depth,
+        max_subscribers: subscribers,
+    }
+}
+
+fn setup(start: u64, depth: usize, subscribers: usize) -> Fanout {
+    Fanout::new(config(depth, subscribers), start, &[stereo(), swapped()]).unwrap()
 }
 
 fn stereo() -> Profile {
@@ -208,47 +207,74 @@ fn drops_stop_unused_encodes_and_cancel_takes_priority_over_drain() {
 }
 
 #[test]
+fn preflight_counts_reader_work_and_profile_storage_separately() {
+    let one = Fanout::preflight(&config(2, 1), &[stereo()]).unwrap();
+    let two = Fanout::preflight(&config(2, 2), &[stereo()]).unwrap();
+    let many = Fanout::preflight(&config(2, MAX_SUBSCRIBERS), &[stereo()]).unwrap();
+    assert_eq!(one.reader_slots_per_publish, 1);
+    assert_eq!(two.reader_slots_per_publish, 2);
+    assert_eq!(many.reader_slots_per_publish, MAX_SUBSCRIBERS);
+    let per_reader = two.logical_metadata_bytes - one.logical_metadata_bytes;
+    assert!(per_reader > 0);
+    assert_eq!(
+        many.logical_metadata_bytes,
+        one.logical_metadata_bytes + per_reader * (MAX_SUBSCRIBERS - 1)
+    );
+    assert_eq!(one.retained_pcm_bytes, 32);
+    assert_eq!(two.retained_pcm_bytes, one.retained_pcm_bytes);
+    assert_eq!(many.retained_pcm_bytes, one.retained_pcm_bytes);
+
+    let profiles = [stereo(), Profile::l16(&[0]).unwrap()];
+    let distinct = Fanout::preflight(&config(2, 2), &profiles).unwrap();
+    assert_eq!(
+        distinct.reader_slots_per_publish,
+        two.reader_slots_per_publish
+    );
+    assert!(distinct.logical_metadata_bytes > two.logical_metadata_bytes);
+    assert_eq!(distinct.retained_pcm_bytes, 48);
+    let fanout = Fanout::new(config(2, 2), 0, &profiles).unwrap();
+    assert_eq!(fanout.payload_capacity_bytes(), distinct.retained_pcm_bytes);
+}
+
+#[test]
 fn validates_profile_and_budget_bounds_and_does_not_wrap_the_timeline() {
     assert_eq!(Profile::l16(&[]), Err(Error::Profile));
     assert_eq!(Profile::l16(&[MAX_SUBSCRIBERS as u8]), Err(Error::Profile));
-    let config = || Config {
-        scope: SCOPE,
-        format: Format {
-            rate: 48_000.try_into().unwrap(),
-            channels: 2,
-        },
-        max_frames: 4,
-        history_blocks: 2,
-        max_subscribers: 1,
-    };
-    assert!(matches!(
-        Fanout::new(config(), 0, &[stereo(), stereo()]),
-        Err(Error::DuplicateProfile)
-    ));
-    assert!(matches!(
-        Fanout::new(config(), 0, &[Profile::l16(&[2]).unwrap()]),
-        Err(Error::Profile)
-    ));
     let too_much: [_; MAX_PROFILES] = std::array::from_fn(|i| {
         Profile::l16(&[0, 1, 2, 3, 4, 5, (i / 8) as u8, (i % 8) as u8]).unwrap()
     });
-    assert!(matches!(
-        Fanout::new(
-            Config {
-                format: Format {
-                    channels: 8,
-                    ..config().format
-                },
-                max_frames: 1024,
-                history_blocks: MAX_HISTORY_BLOCKS,
-                ..config()
-            },
-            0,
-            &too_much
+    let oversized_pcm = Config {
+        format: Format {
+            channels: 8,
+            ..config(2, 1).format
+        },
+        max_frames: 1024,
+        history_blocks: MAX_HISTORY_BLOCKS,
+        ..config(2, 1)
+    };
+    for (cfg, profiles, error) in [
+        (
+            config(2, 1),
+            &[stereo(), stereo()][..],
+            Error::DuplicateProfile,
         ),
-        Err(Error::Capacity)
-    ));
-    let mut f = Fanout::new(config(), u64::MAX - 1, &[stereo()]).unwrap();
+        (
+            config(2, 1),
+            &[Profile::l16(&[2]).unwrap()][..],
+            Error::Profile,
+        ),
+        (config(2, 1), &[][..], Error::Capacity),
+        (
+            config(2, MAX_SUBSCRIBERS + 1),
+            &[stereo()][..],
+            Error::Capacity,
+        ),
+        (oversized_pcm, &too_much[..], Error::Capacity),
+    ] {
+        assert_eq!(Fanout::preflight(&cfg, profiles), Err(error));
+        assert_eq!(Fanout::new(cfg, 0, profiles).err(), Some(error));
+    }
+    let mut f = Fanout::new(config(2, 1), u64::MAX - 1, &[stereo()]).unwrap();
     let sub = f.join(SCOPE, stereo()).unwrap();
     assert_eq!(
         f.publish(f.producer(), u64::MAX - 1, &[1.; 4]),
