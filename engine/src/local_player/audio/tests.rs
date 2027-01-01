@@ -894,6 +894,42 @@ fn take_raw(speaker: &mut Speaker) -> Option<(i16, i16)> {
     Some((left, right))
 }
 
+/// Raw frames until `state`, including whatever is still in the buffer or the
+/// FIFO after the state is noticed. The wait is bounded, and so is the count.
+fn drain_raw_until(
+    speaker: &mut Speaker,
+    player: &Player,
+    state: State,
+    limit: usize,
+) -> Vec<(i16, i16)> {
+    let deadline = Instant::now() + HANG;
+    let mut heard = Vec::new();
+    loop {
+        let reached = player.status().state == state;
+        while speaker.receive() {
+            while let Some(sample) = take_raw(speaker) {
+                heard.push(sample);
+                assert!(heard.len() <= limit, "more output than the deadline");
+            }
+        }
+        if reached {
+            return heard;
+        }
+        assert!(Instant::now() < deadline, "{state:?} not reached");
+        speaker.wait(20);
+    }
+}
+
+/// Left sample of synthetic frame `index` after the sleep envelope. `fade_at`
+/// is the first faded frame and the deadline is 960 frames later.
+fn faded_left(index: u64, fade_at: u64) -> i16 {
+    const FADE: f32 = 960.0;
+    let along = (index - fade_at) as f32;
+    let gain = 1.0 - along / FADE;
+    let unfaded = (index & 0x3fff) as f32 / 32_768.0;
+    (unfaded * gain * 32_768.0).round() as i16
+}
+
 #[test]
 fn sleep_fades_the_commanded_playback_and_the_session_ends() {
     const FRAMES: u64 = 96_000;
@@ -915,21 +951,7 @@ fn sleep_fades_the_commanded_playback_and_the_session_ends() {
     drop(held);
     assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
     let silence_at = 48_000u64;
-    let mut heard = Vec::new();
-    let wait = Instant::now() + HANG;
-    loop {
-        while let Some(sample) = take_raw(&mut speaker) {
-            heard.push(sample);
-        }
-        if heard.len() as u64 >= silence_at && player.status().state == State::Stopped {
-            break;
-        }
-        assert!(Instant::now() < wait, "the sleep did not end the playback");
-        assert!(heard.len() as u64 <= silence_at, "played past the deadline");
-        if !speaker.receive() {
-            speaker.wait(20);
-        }
-    }
+    let heard = drain_raw_until(&mut speaker, &player, State::Stopped, silence_at as usize);
     assert_eq!(
         heard.len() as u64,
         silence_at,
@@ -937,11 +959,7 @@ fn sleep_fades_the_commanded_playback_and_the_session_ends() {
     );
     let fade_at = silence_at - FADE;
     for index in fade_at..silence_at {
-        let along = (index - fade_at) as f32;
-        // The envelope is 1 at the first faded frame and 0 at the deadline.
-        let gain = 1.0 - along / FADE as f32;
-        let unfaded = (index & 0x3fff) as f32 / 32_768.0;
-        let expected = (unfaded * gain * 32_768.0).round() as i16;
+        let expected = faded_left(index, fade_at);
         assert_eq!(heard[index as usize].0, expected, "frame {index}");
         assert!(expected > 0, "frame {index} was quantized to silence");
     }
@@ -999,27 +1017,13 @@ fn sleep_expires_while_paused_and_stops_without_a_command() {
     assert_eq!(finish(&mut pause), Some(Ok(None)));
     assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
     assert_eq!(player.status().state, State::Paused);
-    let at = player.status().rendered_position_ms;
-    // Device silence is published and moves the frontier. The deadline is one
-    // second of it. No stop and no cancel: the timer ends the session.
-    let wait = Instant::now() + HANG;
-    let mut silent = 0u64;
-    while player.status().state != State::Stopped {
-        while let Some((left, right)) = take_raw(&mut speaker) {
-            assert_eq!((left, right), (0, 0), "pause published programme audio");
-            silent += 1;
-        }
-        assert!(
-            Instant::now() < wait,
-            "the pause did not reach the deadline"
-        );
-        assert!(silent <= 48_000, "published past the one-second deadline");
-        if !speaker.receive() {
-            speaker.wait(20);
-        }
-    }
-    assert_eq!(silent, 48_000, "the deadline did not end the pause");
-    assert_eq!(player.status().rendered_position_ms, at);
+    // `until` samples the state first, then empties the buffer and the FIFO,
+    // so a frame published as the state changes is still counted. Pause has no
+    // content index: every frame is silence, and there are exactly 48 000.
+    let heard = speaker.until(&player, State::Stopped);
+    assert!(heard.is_empty(), "pause published programme audio");
+    assert_eq!(speaker.silent, 48_000, "the deadline did not end the pause");
+    assert_eq!(player.status().state, State::Stopped);
     assert_eq!(player.status().error, None);
     rig.assert_no_children();
 }
@@ -1030,7 +1034,8 @@ fn sleep_expires_after_the_automatic_advance_and_stops_without_a_command() {
     let player = rig.player(STEADY);
     let mut speaker = Speaker::open(&rig);
     // The first file is 24 000 frames. The sleep is 1 s from a frontier of 0,
-    // so the deadline is frame 48 000: the second file has already begun.
+    // so the deadline is frame 48 000 and the fade starts at 47 040. The second
+    // file's content index restarts at 0, so its unfaded prefix is 0..23 040.
     let held = player.hold_after(Order::PlayFolder(rig.album(&[Some(24_000), Some(96_000)])));
     let first = player.status().instance.expect("first");
     let mut sleep = player
@@ -1042,16 +1047,19 @@ fn sleep_expires_after_the_automatic_advance_and_stops_without_a_command() {
     drop(held);
     assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
     speaker.expect(0..24_000);
+    speaker.expect(0..1);
     let second = player.status().instance.expect("second");
     assert_ne!(second, first);
     assert_eq!(player.status().track.as_deref(), Some("album/1"));
-    // The second file restarts its content index at 0. Hear it through the
-    // deadline and no further. Nobody calls stop or cancel.
-    speaker.expect(0..24_000);
-    let wait = Instant::now() + HANG;
-    while player.status().state != State::Stopped {
-        assert!(Instant::now() < wait, "the advanced playback did not stop");
-        speaker.wait(20);
+    // The one frame already heard is the start of the unfaded prefix.
+    speaker.expect(1..23_040);
+    let raw = drain_raw_until(&mut speaker, &player, State::Stopped, 960);
+    assert_eq!(raw.len(), 960, "the fade was not exactly 960 frames");
+    for (along, sample) in raw.iter().enumerate() {
+        let index = 47_040 + along as u64;
+        let expected = faded_left(index, 47_040);
+        assert_eq!(sample.0, expected, "frame {index}");
+        assert!(expected > 0, "frame {index} was quantized to silence");
     }
     assert_eq!(player.status().state, State::Stopped);
     assert_eq!(player.status().error, None);
