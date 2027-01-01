@@ -215,10 +215,13 @@ impl SessionOutput {
     }
 
     pub(crate) fn reservation_roster(&self, scope: Scope, profile: Profile) -> Option<Cohort> {
+        // Reservations carry the original cohort, not a slot incarnation.
+        // Only a full reset can make a rebound slot eligible again.
         (!self.revoked
             && self.scope == scope
             && matches!(self.receivers.as_slice(), [slot]
-                if slot.profile == profile && !slot.failed && slot.subscription.is_some()))
+                if slot.profile == profile && slot.incarnation == 0
+                    && !slot.failed && slot.subscription.is_some()))
         .then_some(self.roster)
     }
 

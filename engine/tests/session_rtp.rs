@@ -351,8 +351,10 @@ fn rejoin_keeps_survivor_partial_packet_and_unread_audio_without_credit() {
                     assert_eq!(&packet.header()[4..8], &timestamp.to_be_bytes());
                     assert_eq!(&packet.header()[8..12], &ssrc.to_be_bytes());
                     assert_eq!(packet.payload().len(), 192);
-                    for (frame, sample) in packet.payload().chunks_exact(4).zip(expected) {
-                        assert_eq!(frame, [sample[0], sample[1], sample[0], sample[1]]);
+                    let (frames, remainder) = packet.payload().as_chunks::<4>();
+                    assert!(remainder.is_empty());
+                    for (frame, sample) in frames.iter().zip(expected) {
+                        assert_eq!(*frame, [sample[0], sample[1], sample[0], sample[1]]);
                     }
                     emitted += 1;
                     Ok(())
