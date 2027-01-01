@@ -34,7 +34,45 @@ final class LibraryBrowseTest {
         browse.close(); reject(browse.providers()); check(wire.requests == 5);
         malformedContinuation();
         malformedRootsAndBack();
+        artworkReferences();
         System.out.println("Library pane validation and fencing checks passed");
+    }
+
+    private static void artworkReferences() throws Exception {
+        Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
+        var providers = browse.providers(); wire.answer(provider("available"));
+        var selected = providers.join().get(0);
+        var page = browse.roots(selected);
+        wire.answer(artworkPage(I, "\"" + "A".repeat(22) + "\""));
+        var previous = page.join().items().get(0);
+        check(previous.title().equals("Books") && wire.requests == 2);
+
+        for (String invalid : new String[]{"\"" + "A".repeat(21) + "\"", "\"" + "A".repeat(44) + "\"",
+                "42", "\"https://art.example.invalid/cover\""}) {
+            var continuation = browse.more();
+            wire.answer(artworkPage(CHILD, invalid));
+            reject(continuation);
+            int before = wire.requests;
+            reject(browse.children(previous)); reject(browse.more());
+            check(wire.requests == before);
+            var refresh = browse.refresh();
+            wire.answer(artworkPage(I, "\"" + "Z".repeat(43) + "\""));
+            previous = refresh.join().items().get(0);
+            check(previous.title().equals("Books") && wire.requests == before + 1);
+        }
+
+        var late = browse.more();
+        browse.reset();
+        wire.answer(artworkPage(CHILD, "\"" + "A".repeat(22) + "\""));
+        reject(late);
+        int before = wire.requests;
+        reject(browse.children(previous)); reject(browse.more()); reject(browse.roots(selected));
+        check(wire.requests == before && wire.cancels == 1);
+    }
+
+    private static String artworkPage(String id, String reference) {
+        return "{\"providerId\":\"" + P + "\",\"items\":[" + item(id).replace("\"artworkId\":null", "\"artworkId\":" + reference)
+                + "],\"nextCursor\":" + (id.equals(I) ? "\"next\"" : "null") + "}";
     }
     private static void malformedContinuation() throws Exception {
         Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
