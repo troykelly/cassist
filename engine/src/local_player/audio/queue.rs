@@ -38,10 +38,35 @@ impl Queue {
     /// Begins with the track that the folder names. With shuffle, that is any one if it is
     /// only the first.
     pub(super) fn new(folder: Folder, modes: Modes) -> Self {
+        Self::new_with_draw(folder, modes, shuffle_draw)
+    }
+
+    fn new_with_draw(
+        folder: Folder,
+        modes: Modes,
+        draw: impl FnMut(usize) -> Option<usize>,
+    ) -> Self {
         let (first, start_ms) = folder.start;
-        let mut queue = Self {
-            modes: Modes::default(),
-            order: (0..folder.names.len()).collect(),
+        let modes = if folder.in_use.is_some() {
+            Modes::default()
+        } else {
+            modes
+        };
+        let mut order: Vec<_> = (0..folder.names.len()).collect();
+        let current = if modes.shuffle {
+            if (first, start_ms) == (0, 0) {
+                shuffle_with(&mut order, draw);
+            } else {
+                order.swap(0, first);
+                shuffle_with(&mut order[1..], draw);
+            }
+            0
+        } else {
+            first
+        };
+        Self {
+            modes,
+            order,
             fruitless: 0,
             again: false,
             tried: vec![0; folder.names.len()],
@@ -49,16 +74,11 @@ impl Queue {
             failed: vec![None; folder.names.len()],
             stalled: false,
             folder,
-            current: first,
-            candidate: Some(first),
+            current,
+            candidate: Some(current),
             backwards: false,
             reached: false,
-        };
-        queue.set_modes(modes);
-        if queue.modes.shuffle && (first, start_ms) == (0, 0) {
-            shuffle(&mut queue.order);
         }
-        queue
     }
 
     /// The current track stays. With shuffle, all others follow it in any order, each once.
@@ -69,7 +89,9 @@ impl Queue {
         let modes = if is_copy { Modes::default() } else { modes };
         if modes.shuffle != self.modes.shuffle {
             let name = self.order[self.current];
-            self.order = (0..self.len()).collect();
+            for (place, entry) in self.order.iter_mut().enumerate() {
+                *entry = place;
+            }
             self.current = name;
             if modes.shuffle {
                 self.order.swap(0, name);
@@ -208,15 +230,21 @@ impl Queue {
 
 /// Every order is as likely as any other. Without random numbers, the order stays.
 fn shuffle(order: &mut [usize]) {
+    shuffle_with(order, shuffle_draw);
+}
+
+fn shuffle_with(order: &mut [usize], mut draw: impl FnMut(usize) -> Option<usize>) {
     for left in (2..=order.len()).rev() {
-        let mut random = [0; 8];
-        if getrandom::fill(&mut random).is_err() {
-            return;
-        }
-        // The largest folder is far too small for the remainder to matter.
-        let chosen = u64::from_le_bytes(random) % left as u64;
-        order.swap(left - 1, chosen as usize);
+        let Some(chosen) = draw(left) else { return };
+        order.swap(left - 1, chosen);
     }
+}
+
+fn shuffle_draw(left: usize) -> Option<usize> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).ok()?;
+    // The largest folder is far too small for the remainder to matter.
+    Some((u64::from_le_bytes(random) % left as u64) as usize)
 }
 
 #[cfg(test)]
@@ -240,6 +268,48 @@ mod tests {
 
     fn modes(repeat: Repeat, shuffle: bool) -> Modes {
         Modes { repeat, shuffle }
+    }
+
+    #[test]
+    fn startup_shuffles_once_and_keeps_explicit_starts() {
+        for (start, expected, draws) in [
+            ((0, 0), [1, 2, 3, 4, 0], &[5, 4, 3, 2][..]),
+            ((2, 0), [2, 0, 3, 4, 1], &[4, 3, 2][..]),
+            ((0, 25), [0, 2, 3, 4, 1], &[4, 3, 2][..]),
+        ] {
+            let mut source = folder(5);
+            source.start = start;
+            let mut observed = Vec::new();
+            let mut queue = Queue::new_with_draw(source, modes(Repeat::Off, true), |left| {
+                observed.push(left);
+                Some(0)
+            });
+            assert_eq!(observed, draws);
+            assert_eq!(queue.order, expected);
+            assert_eq!(queue.current, 0);
+            assert_eq!(queue.take(), Some(0));
+        }
+    }
+
+    #[test]
+    fn startup_does_not_draw_for_unshuffled_fixed_or_single_track_queues() {
+        let mut source = folder(5);
+        source.start = (2, 25);
+        let ordered = Queue::new_with_draw(source, Modes::default(), |_| unreachable!());
+        assert_eq!(ordered.order, [0, 1, 2, 3, 4]);
+        assert_eq!((ordered.current, ordered.candidate), (2, Some(2)));
+
+        let mut source = folder(5);
+        source.start = (2, 25);
+        source.in_use = Some(std::fs::File::open("/dev/null").unwrap());
+        let fixed = Queue::new_with_draw(source, modes(Repeat::All, true), |_| unreachable!());
+        assert_eq!(fixed.order, ordered.order);
+        assert_eq!((fixed.current, fixed.candidate), (2, Some(2)));
+        assert!(!fixed.modes.shuffle && fixed.modes.repeat == Repeat::Off);
+
+        let single = Queue::new_with_draw(folder(1), modes(Repeat::Off, true), |_| unreachable!());
+        assert_eq!(single.order, [0]);
+        assert_eq!((single.current, single.candidate), (0, Some(0)));
     }
 
     /// Each track that is taken plays. Lists the labels of the next `count`.
@@ -313,6 +383,38 @@ mod tests {
         queue.set_modes(Modes::default());
         assert_eq!(queue.label(queue.current), last);
         assert_eq!(queue.label(0), "album/0.flac");
+    }
+
+    #[test]
+    fn live_shuffle_reuses_the_order_and_preserves_attempts_by_name() {
+        let mut queue = self::queue(5);
+        let order = queue.order.as_ptr();
+        queue.request(2, false);
+        let current = queue.take().unwrap();
+        queue.arrive(current);
+        let next = queue.take().unwrap();
+        queue.set_failed(next, Some(Error::DecoderFailed));
+        queue.set_failed(current, Some(Error::DecoderFailed));
+        let tried = queue.tried.clone();
+        let failed = queue.failed.clone();
+
+        queue.set_modes(modes(Repeat::Off, true));
+        assert_eq!(queue.order.as_ptr(), order);
+        assert_eq!((queue.current, queue.candidate), (0, None));
+        assert_eq!(queue.order[0], current);
+        assert_eq!(queue.fruitless, 0);
+        assert_eq!(queue.order[queue.last_skipped().unwrap().0], next);
+        queue.go_on();
+        assert_eq!(queue.candidate, Some(1));
+
+        queue.set_modes(Modes::default());
+        assert_eq!(queue.order.as_ptr(), order);
+        assert_eq!(queue.order, [0, 1, 2, 3, 4]);
+        assert_eq!((queue.current, queue.candidate), (current, Some(current)));
+        assert_eq!(queue.attempts, 2);
+        assert_eq!(queue.tried, tried);
+        assert_eq!(queue.failed, failed);
+        assert_eq!(queue.last_skipped(), Some((next, Error::DecoderFailed)));
     }
 
     #[test]

@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {billingMessage,billingSchema,createBilling as make,createStripeWebhook} from './billing.mjs';
 import {billingPage,endPage} from './pages.mjs';
+import {createBillingHttp} from './billing-http.mjs';
 import {createStripeEventVerifier} from './stripe-event.mjs';
 
 // Draws a page from each view, see draw.
@@ -850,6 +851,24 @@ test('two tabs end the same plans once, and a plan with a void bill gives no acc
   assert.deepEqual(both.map(x=>x.status),['fulfilled','rejected']);assert.equal(both[1].reason.code,'changed');assert.equal(s.calls.filter(x=>x.startsWith('DELETE')).length,2);
   const y=await unpaid(t,'month');y.items[0].latest_invoice.status='void';y.items[0].status='active';await y.s.event();
   assert.equal(y.s.state(),'unpaid');assert.equal(await y.s.access(),false);assert.equal(y.s.billing.view(account).end,'month');
+});
+
+test('reviewing an already void bill changes nothing and ending the plan does not void it again',async t=>{
+  const {s,items:[item]}=await unpaid(t,'month');
+  item.latest_invoice.status='void';item.status='active';await s.event();
+  const handle=createBillingHttp({origin,identity:'https://identity.invalid',requestTimeoutMs:1000},
+    {clock:s.ms,elapsed:()=>0,login:async()=>({login:account}),billing:s.billing});
+  const url=origin+'/billing/end', cookie=`__Host-cassist-browser=${'C'.repeat(42)}A; __Host-cassist-session=${'D'.repeat(42)}A`;
+  const before=s.row(), calls=s.calls.length;
+  const review=await handle(new Request(url,{headers:{cookie}})), page=await review.text();
+  assert.equal(review.status,200);assert.match(page,/If this plan has an open bill,/);
+  assert.deepEqual(s.row(),before);assert.equal(s.calls.length,calls);
+  const body=new URLSearchParams([...page.matchAll(/<input type="hidden" name="(mark|plans)" value="([^"]+)"/g)].map(([,key,value])=>[key,value]));
+  const answer=await handle(new Request(url,{method:'POST',headers:{cookie,origin,'sec-fetch-site':'same-origin',
+    'content-type':'application/x-www-form-urlencoded'},body:body.toString()}));
+  assert.equal(answer.status,303);assert.equal(answer.headers.get('location'),origin+'/billing');
+  assert.deepEqual(s.calls.slice(calls).filter(call=>!call.startsWith('GET ')),[`DELETE subscriptions/${item.id}`]);
+  assert.equal(item.status,'canceled');assert.equal(item.latest_invoice.status,'void');assert.deepEqual(s.billing.view(account),{state:'none'});
 });
 
 test('two plans that renew are named until one is cancelled; then the one that goes on is shown',async t=>{
