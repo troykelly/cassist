@@ -657,19 +657,23 @@ fn a_timestamp_off_the_packet_grid_is_refused() {
 #[test]
 fn a_damaged_first_sequence_ends_at_one_reach() {
     let mut buffer = Buffer::new();
-    let seeded = Packet::parse(&packet_with(0, TIMELINE.timestamp)).unwrap();
-    let honest = Packet::parse(&packet_at(0)).unwrap();
+    let seeded_bytes = packet_with(0, TIMELINE.timestamp);
+    let honest_bytes = packet_at(0);
+    let seeded = Packet::parse(&seeded_bytes).unwrap();
+    let honest = Packet::parse(&honest_bytes).unwrap();
     assert_ne!(seeded.sequence, honest.sequence);
     assert_eq!(seeded.timestamp, honest.timestamp);
     assert!(buffer.insert(&seeded));
-    for index in 1..PACKETS as u64 {
-        let packet = Packet::parse(&packet_at(index)).unwrap();
+    for index in 1..buffer::PACKETS as u64 {
+        let bytes = packet_at(index);
+        let packet = Packet::parse(&bytes).unwrap();
         assert!(!buffer.insert(&packet), "{index}");
         assert_eq!(buffer.latest(TIMELINE.ssrc), Some(TIMELINE.timestamp));
         assert!(buffer.frame(packet.timestamp).is_none(), "{index}");
     }
-    for index in [PACKETS as u64, PACKETS as u64 + 1] {
-        let packet = Packet::parse(&packet_at(index)).unwrap();
+    for index in [buffer::PACKETS as u64, buffer::PACKETS as u64 + 1] {
+        let bytes = packet_at(index);
+        let packet = Packet::parse(&bytes).unwrap();
         assert!(buffer.insert(&packet), "{index}");
         assert_eq!(buffer.latest(TIMELINE.ssrc), Some(packet.timestamp));
         assert!(buffer.frame(packet.timestamp).is_some(), "{index}");
