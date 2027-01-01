@@ -669,6 +669,137 @@ fn a_reordered_packet_keeps_its_frame_across_the_wrap() {
     assert_eq!(buffer.frame(120), Some(sample(0)));
 }
 
+/// After 17 895 697 packets the timestamp is 16 frames behind, still inside
+/// reach. The quiet stretch is forgotten before the new packets, so the old
+/// frame is silence and the new ones play.
+#[test]
+fn music_returns_when_the_timestamp_wraps_back_inside_reach() {
+    const INTERVALS: u64 = 17_895_697;
+    let (from, responder, music) = loop {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = responder.local_addr().unwrap().port() - 1;
+        let Some(from) = Address::new((Ipv4Addr::LOCALHOST, port).into()) else {
+            continue;
+        };
+        let group = from.group(Ipv4Addr::LOCALHOST).unwrap();
+        if let Ok(music) = group.sender(from.music(), 0, true) {
+            break (from, responder, music);
+        }
+    };
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+        earlier_ns: 0,
+    };
+    let mut speaker = Speaker::new(options).unwrap();
+    speaker.start_at = u64::MAX;
+    let clock = RawClock::new().unwrap();
+    let answer = |player: u64| {
+        let timeline = Timeline {
+            starts: player,
+            ..TIMELINE
+        };
+        speaker.ask_at = 0;
+        speaker.keep_time(speaker.clock.now().unwrap());
+        speaker.ask_at = u64::MAX;
+        while responder.answer(Some(&timeline), || clock.now()).unwrap() != Answered::Sent {
+            thread::sleep(Duration::from_micros(100));
+        }
+    };
+    answer(0);
+    music.send(&packet_at(0)).unwrap();
+    speaker.turn().unwrap();
+    let first = TIMELINE.timestamp;
+    assert!(speaker.stream.buffer.frame(first).is_some());
+    let kept = speaker.kept_at().expect("accepted");
+    // Still inside twice the reach, and before any new packet: the old frame plays.
+    let quiet = kept + REACH_NS as u64;
+    speaker.forget_if_quiet(quiet);
+    let mut block = [0; BLOCK_BYTES];
+    speaker
+        .stream
+        .fill(Some(quiet as i64 + 10 * MS as i64), quiet, &mut block);
+    assert_ne!(block, [0; BLOCK_BYTES]);
+    // A day later the timestamp looks 16 frames behind. The old frame is gone
+    // before the new packets arrive, and those play.
+    let now = kept + INTERVALS * 5 * MS;
+    speaker.forget_if_quiet(now);
+    assert!(speaker.stream.buffer.frame(first).is_none());
+    assert!(speaker.stream.cursor.is_none());
+    answer(INTERVALS * 5 * MS);
+    for next in INTERVALS..INTERVALS + 20 {
+        music.send(&packet_at(next)).unwrap();
+    }
+    speaker.turn().unwrap();
+    let fresh = TIMELINE
+        .timestamp
+        .wrapping_add((INTERVALS * PACKET_FRAMES as u64) as u32);
+    assert!(speaker.stream.buffer.frame(fresh).is_some());
+    let mut block = [0; BLOCK_BYTES];
+    let heard = (now + LEAD_NS + 10 * MS) as i64;
+    speaker.stream.fill(Some(heard), now, &mut block);
+    assert!(speaker.stream.cursor.is_some());
+    assert_eq!(block[800..802], 8_192_i16.to_le_bytes());
+}
+
+/// Packet 28 is due 640 ms after the player started. Taken 1 ms later, it still
+/// has 639 ms to wait, inside one reach. A fresh answer one reach after that
+/// must not drop it, and a packet that is not of the form must not move the
+/// time it was kept.
+#[test]
+fn a_packet_still_inside_one_reach_is_kept() {
+    let (from, responder) = loop {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = responder.local_addr().unwrap().port() - 1;
+        if let Some(from) = Address::new((Ipv4Addr::LOCALHOST, port).into()) {
+            break (from, responder);
+        }
+    };
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+        earlier_ns: 0,
+    };
+    let mut speaker = Speaker::new(options).unwrap();
+    speaker.start_at = u64::MAX;
+    assert_eq!(speaker.stream.earlier_ns, 0);
+    let clock = RawClock::new().unwrap();
+    let timeline = Timeline {
+        starts: 0,
+        ..TIMELINE
+    };
+    speaker.ask_at = 0;
+    speaker.keep_time(speaker.clock.now().unwrap());
+    speaker.ask_at = u64::MAX;
+    while responder.answer(Some(&timeline), || clock.now()).unwrap() != Answered::Sent {
+        thread::sleep(Duration::from_micros(100));
+    }
+    let bytes = packet_at(28);
+    assert!(speaker.take_one(&Packet::parse(&bytes).unwrap(), MS));
+    let kept = MS;
+    let frame = TIMELINE
+        .timestamp
+        .wrapping_add(28 * PACKET_FRAMES as u32)
+        .wrapping_add(48);
+    assert!(speaker.stream.buffer.frame(frame).is_some());
+    // The answer is newer. The packet is not: one reach after it was kept is
+    // still inside twice the reach, so the frame stays.
+    speaker.ask_at = 0;
+    speaker.keep_time(speaker.clock.now().unwrap());
+    speaker.ask_at = u64::MAX;
+    while responder.answer(Some(&timeline), || clock.now()).unwrap() != Answered::Sent {
+        thread::sleep(Duration::from_micros(100));
+    }
+    speaker.forget_if_quiet(kept + REACH_NS as u64);
+    let mut bad = packet_at(29);
+    bad[1] = 0;
+    assert!(!speaker.take_one(&Packet::parse(&bad).unwrap(), kept + REACH_NS as u64));
+    assert_eq!(speaker.kept_at(), Some(kept));
+    assert!(speaker.stream.buffer.frame(frame).is_some());
+}
+
 #[test]
 fn music_returns_after_a_pause_of_any_length() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();

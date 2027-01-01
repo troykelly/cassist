@@ -40,6 +40,12 @@ impl Buffer {
         }
     }
 
+    /// Forgets every packet without allocating the slots again.
+    pub(super) fn clear(&mut self) {
+        self.latest = None;
+        self.slots.iter_mut().for_each(|slot| slot.used = false);
+    }
+
     /// Timestamp of the latest packet of this stream.
     pub(super) fn latest(&self, ssrc: u32) -> Option<u32> {
         let (_, timestamp, own) = self.latest?;
