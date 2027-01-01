@@ -489,6 +489,26 @@ except Busy:
             with self.assertRaisesRegex(state.Refused, 'no matching recovery head'):
                 turn.recovery_head()
 
+    def test_recovery_head_refuses_stage_for_checkpointed_target(self):
+        candidate = self.candidate()
+        version = candidate[0].version
+        with self.store.delivery() as turn:
+            self.admit(turn, candidate)
+            op = turn.next_operation(version)
+            self.assertEqual(op.phase, 'stage')
+        with closing(sqlite3.connect(self.path / 'decision.sqlite3')) as db, db:
+            # A legal stage checkpoint would also remove the intent.
+            updated = db.execute("UPDATE targets SET state = 'staged' "
+                                 'WHERE release = (SELECT release FROM pending) AND name = ?',
+                                 (op.target.name,))
+            self.assertEqual(updated.rowcount, 1)
+            before = db.execute('SELECT generation FROM configuration').fetchone()
+        with self.reopen().delivery() as turn:
+            with self.assertRaisesRegex(state.Refused, 'pending stage requires a new target'):
+                turn.recovery_head()
+        with closing(sqlite3.connect(self.path / 'decision.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT generation FROM configuration').fetchone(), before)
+
     def test_recovery_head_refuses_ticket_older_than_completed_history(self):
         candidate = self.candidate()
         stale = Version(2026, 12, 16, 1)

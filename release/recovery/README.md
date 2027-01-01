@@ -67,6 +67,8 @@ transaction reports:
 
 Discovery refuses inconsistent ticket, unresolved release or pending-operation
 state it observes; it is not a database integrity audit of historical releases.
+A pending stage requires a `new` target, even when the release is stopped and a
+private copy may already exist. The copy is not a checkpoint.
 It does not write an intent, clear a retry, issue a permit, observe any provider
 or change a channel pointer.
 `current(channel)` still reports the last completed release, not restart work.

@@ -1009,8 +1009,14 @@ async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool |
     """
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    await entry.runtime_data.stop()
-    entry.runtime_data.remove_issues()
+    # Once the entities are gone, keep the setup lock through the last write.
+    # As on removal, let Core retire runtime_data before its next real wait.
+    runtime = entry.runtime_data
+    cancelled = await finish(hass, runtime.stop(), "cassist finish unload")
+    runtime.remove_issues()
+    if cancelled and (task := asyncio.current_task()):
+        task.uncancel()
+        task.cancel()
     return ENTRY_SUCCESS
 
 

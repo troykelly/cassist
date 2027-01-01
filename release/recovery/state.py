@@ -743,9 +743,13 @@ def _head_version(text):
 def _release_status(db, seq, binding, decision, forward):
     pending = _pending(db, seq)
     if pending:
-        _, phase, retry_at, dispatched, conflict = pending
+        target, phase, retry_at, dispatched, conflict = pending
         _check(phase in ('stage', 'activate', 'restore') and (retry_at is None or _positive_id(retry_at))
                and dispatched in (0, 1) and conflict in (0, 1), 'invalid pending recovery state')
+        if phase == 'stage':
+            checkpoint = db.execute('SELECT state FROM targets WHERE release = ? AND name = ?',
+                                    (seq, target)).fetchone()
+            _check(checkpoint == ('new',), 'pending stage requires a new target')
     exposed = tuple(row[0] for row in db.execute(
         "SELECT name FROM targets WHERE release = ? AND state IN ('active', 'unhealthy') ORDER BY position", (seq,)))
     uncertain = (pending[0] if pending and pending[1] in ('activate', 'restore')

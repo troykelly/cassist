@@ -110,8 +110,15 @@ def launch(engine, scratch):
     os.execve(engine, [engine, "--supervise", str(profile)], {})
 
 
-def probe(engine, scratch):
+def probe(engine, scratch, *, receipt=False):
     deadline = time.monotonic() + 8
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("engine PID 1 readiness deadline expired")
+        return min(1, left)
+
     while time.monotonic() < deadline:
         try:
             if not os.path.samefile("/proc/1/exe", engine):
@@ -123,18 +130,32 @@ def probe(engine, scratch):
             port = int((scratch / "port").read_text(encoding="ascii"))
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(leaf))
-            with socket.create_connection((HOST, port), timeout=1) as sock:
+            with socket.create_connection((HOST, port), timeout=remaining()) as sock:
+                sock.settimeout(remaining())
                 with ctx.wrap_socket(sock, server_hostname=HOST) as peer:
                     if peer.getpeercert(binary_form=True) != leaf:
                         raise ValueError("unexpected fixture leaf")
-            print("engine PID 1 ready")
+            remaining()
+            print("engine PID 1 ready" + (" " + hashlib.sha256(leaf).hexdigest() if receipt else ""))
             return
         except ConnectionRefusedError:
             time.sleep(0.05)
     raise TimeoutError("engine PID 1 readiness deadline expired")
 
 
+def dispatch(mode, engine, scratch):
+    # Docker retains the writable layer. Only the two-start fixture can use
+    # a second directory. Both mkdir calls remain exclusive. PID 1 exec is
+    # the publication boundary: probes cannot read a half-prepared generation.
+    second = scratch.with_name(scratch.name + "-second")
+    if mode == "launch-twice":
+        launch(engine, second if scratch.exists() else scratch)
+    elif mode in ("probe-first", "probe-second"):
+        probe(engine, second if mode == "probe-second" else scratch, receipt=True)
+    else:
+        {"launch": launch, "probe": probe}[mode](engine, scratch)
+
+
 if __name__ == "__main__":
     mode, engine = sys.argv[1:]
-    scratch = Path("/tmp") / (Path(engine).name + "-state")
-    {"launch": launch, "probe": probe}[mode](engine, scratch)
+    dispatch(mode, engine, Path("/tmp") / (Path(engine).name + "-state"))
