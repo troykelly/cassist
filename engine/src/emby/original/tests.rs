@@ -150,6 +150,66 @@ impl Server {
     }
 }
 
+// Check the adapter error directly: both errors become unavailable on the LAN.
+#[tokio::test]
+async fn physical_music_children_rejects_excess_before_decoding_the_row() {
+    use crate::emby::{PageRequest, PhysicalMusic};
+
+    let server = Server::new().await;
+    let client = server.client();
+    let folder = json!({"Id":"folder","Type":"Folder","ParentId":"root-id","IsFolder":true});
+    let child: wire::Entry = serde_json::from_value(folder.clone()).unwrap();
+    let path =
+        PhysicalMusic::from_root(&target(&client).root, &child.project(&client.scope)).unwrap();
+    let page = PageRequest::new(0, 1).unwrap();
+    let album = json!({"Id":"album","Type":"MusicAlbum","ParentId":"folder"});
+    let bad = json!({"Id":false});
+    for (items, expected) in [
+        (json!([bad]), Error::Malformed),
+        (json!([album, bad]), Error::Limit),
+    ] {
+        let ((), result) = tokio::join!(
+            async {
+                server.identity().await;
+                server.views(true).await;
+                server
+                    .reply(
+                        "/emby/Users/user/Items/folder",
+                        &[
+                            ("Fields", "ParentId"),
+                            ("EnableImages", "false"),
+                            ("EnableUserData", "false"),
+                        ],
+                        folder.clone(),
+                    )
+                    .await;
+                server
+                    .reply(
+                        "/emby/Users/user/Items",
+                        &[
+                            ("ParentId", "folder"),
+                            ("Recursive", "false"),
+                            ("StartIndex", "0"),
+                            ("Limit", "1"),
+                            ("Fields", "ParentId"),
+                            ("EnableImages", "false"),
+                            ("EnableUserData", "false"),
+                            ("GroupItemsIntoCollections", "false"),
+                            ("SortBy", "SortName"),
+                            ("SortOrder", "Ascending"),
+                            ("IncludeItemTypes", "MusicAlbum"),
+                        ],
+                        json!({"Items":items,"TotalRecordCount":2}),
+                    )
+                    .await;
+            },
+            client.physical_music_children(&path, page)
+        );
+        assert_eq!(result.err(), Some(expected));
+        server.assert_idle().await;
+    }
+}
+
 type Socket = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
 
 async fn write_reply(
