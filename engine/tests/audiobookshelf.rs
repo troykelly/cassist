@@ -461,7 +461,7 @@ async fn failures_are_not_absence_and_malformed_metadata_is_rejected() {
 }
 
 #[tokio::test]
-async fn finished_book_rejects_resume_even_before_the_last_frame() {
+async fn finished_book_rejects_resume_and_seek_even_before_the_last_frame() {
     let (server, client) = setup(WAIT).await;
     let worker = tokio::spawn(async move {
         let initial = snapshot(remote(1.3, 13.0 / 30.0, 1, true));
@@ -471,12 +471,19 @@ async fn finished_book_rejects_resume_even_before_the_last_frame() {
     });
     let mut selection = client.select(book(), RATE).await.unwrap();
     let mut playback = selection.progress().unwrap();
-    assert_eq!(playback.checkpoint().frame, 13);
-    assert!(playback.checkpoint().finished);
+    let mut p = programme();
+    let checkpoint = playback.checkpoint();
+    assert_eq!(checkpoint.frame, 13);
+    assert!(checkpoint.finished);
     assert_eq!(
-        playback.resume(&mut programme()),
+        playback.resume(&mut p),
         Err(Error::Progress(ProgressError::Finished))
     );
+    assert_eq!(
+        playback.seek(&mut p, Position::Item(5)),
+        Err(Error::Progress(ProgressError::Finished))
+    );
+    assert_eq!(playback.checkpoint(), checkpoint);
     assert_eq!(playback.flush().await, Ok(Flush::Idle));
     worker.await.unwrap();
 }
