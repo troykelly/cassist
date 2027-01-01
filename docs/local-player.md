@@ -71,9 +71,14 @@ the field. `next`, `previous`, repeat and an automatic advance keep the timer.
 An explicit play, play of a folder, stop, or a playback that fails cancels it
 before that playback is discarded.
 `cancelsleep GENERATION` is the same raw command. It cancels that generation
-only while that playback is still active. Another playback, a stop, a failure,
-or another generation is `not_playing`, `sleep_stale` or `track_changed` and does not schedule
-anything else. There is no installer wrapper and no network command.
+only while that playback is still active. A cancel during the fade restores
+unity over the same 20 ms, from the gain already reached. Another sleep is
+accepted during that recovery when its fade starts at or after the recovery
+ends. Immediately after a cancel in the fade, that is 40 ms. Once the
+deadline has closed the session, that generation cannot be armed again. Another playback,
+a stop, a failure, or another generation is `not_playing`, `sleep_stale` or
+`track_changed` and does not schedule anything else. There is no installer
+wrapper and no network command.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits

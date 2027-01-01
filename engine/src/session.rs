@@ -125,6 +125,14 @@ impl Session {
         self.programme.head()
     }
 
+    /// No fade and no recovery. An ordinary play can keep this session.
+    /// Only the Linux local player calls this. That module is itself
+    /// `cfg(target_os = "linux")`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn timer_transparent(&self) -> bool {
+        self.timer.as_ref().is_some_and(SleepTimer::transparent)
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
