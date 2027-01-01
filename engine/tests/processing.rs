@@ -151,6 +151,18 @@ fn ordered_inputs_and_distinct_sources_survive_mix_and_tap_aliases() {
         input(&plan, 2, 502, &[f32::EPSILON / 4.0, 0.0]),
     ];
     assert_eq!(plan.stats().kernels, 2);
+    // The first two mixes share work; the reordered third mix does not.
+    assert_eq!(
+        plan.block_work(1),
+        Some(BlockWork {
+            gain_kernels: 0,
+            mix_kernels: 2,
+            gain_multiplies: 0,
+            mix_copied_samples: 4,
+            mix_additions: 8,
+            scratch_bytes: 4 * size_of::<f32>(),
+        })
+    );
     let block = plan.render(DOMAIN, 100, 1, &inputs).unwrap();
     let get = |id| block.output(SCOPE, NodeId(id)).unwrap();
     assert!(std::ptr::eq(get(10), get(11)));
@@ -410,6 +422,17 @@ fn max_graph_fanout_reserves_bounded_scratch_and_reuses_it_each_block() {
         let mut plan = branches(&specs, MAX_BLOCK_FRAMES);
         let expected = if reuse == Reuse::Stateless { 1 } else { FANS };
         assert_eq!(
+            plan.block_work(MAX_BLOCK_FRAMES),
+            Some(BlockWork {
+                gain_kernels: expected,
+                mix_kernels: 0,
+                gain_multiplies: expected * MAX_BLOCK_FRAMES * MAX_CHANNELS,
+                mix_copied_samples: 0,
+                mix_additions: 0,
+                scratch_bytes: expected * bytes,
+            })
+        );
+        assert_eq!(
             plan.stats(),
             Stats {
                 kernels: expected,
@@ -533,6 +556,8 @@ fn chained_gain_and_mix_cover_every_frame_at_varying_block_lengths() {
         output(tap, SCOPE),
     ];
     let mut plan = Plan::compile(control.latest(), DOMAIN, 4, &specs).unwrap();
+    assert_eq!(plan.block_work(0), None);
+    assert_eq!(plan.block_work(5), None);
     let mut offset = 0;
     for (frames, pcm, expected) in [
         (
@@ -547,6 +572,18 @@ fn chained_gain_and_mix_cover_every_frame_at_varying_block_lengths() {
             &[-0.375, -0.375, -0.375, 0.125, 0.375, 0.625][..],
         ),
     ] {
+        // Two three-channel gains, a two-input mix and a stereo gain.
+        assert_eq!(
+            plan.block_work(frames),
+            Some(BlockWork {
+                gain_kernels: 3,
+                mix_kernels: 1,
+                gain_multiplies: 8 * frames,
+                mix_copied_samples: 3 * frames,
+                mix_additions: 3 * frames,
+                scratch_bytes: 11 * 4 * size_of::<f32>(),
+            })
+        );
         let inputs = [input(&plan, 0, 500 + offset, pcm)];
         let block = plan.render(DOMAIN, 100 + offset, frames, &inputs).unwrap();
         assert_eq!(block.output(SCOPE, bus).unwrap().len(), frames * 3);
