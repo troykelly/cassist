@@ -18,7 +18,7 @@ import oci_stop_fixture as fixture
 class StopFixture(unittest.TestCase):
     def drive(self, *, probe=b"engine PID 1 ready\n", running=True, exit_code=0,
               wait=b"0\n", init=False, timeout=False, signal_failure=False, foreign=False, log=None,
-              restart=False, second=None, fail_second=None):
+              restart=False, second=None, fail_second=None, replaced=False):
         cid = "a" * 64
         image = "sha256:" + "b" * 64
         actions = []
@@ -60,6 +60,8 @@ class StopFixture(unittest.TestCase):
                     self.assertGreater(options["timeout"], 0)
                     self.assertLessEqual(options["timeout"], runner.STOP_BOUND)
                 observed = {**item, "Name": "/unrelated"} if foreign else item
+                if replaced and starts and words[2] == cid:
+                    observed = {**item, "Id": "c" * 64}
                 response = json.dumps([observed]).encode()
             elif words[0] == "cp":
                 with tarfile.open(fileobj=options["stdin"]) as archive:
@@ -212,6 +214,14 @@ class StopFixture(unittest.TestCase):
         actions, error = self.drive(foreign=True)
         self.assertIsInstance(error, RuntimeError)
         self.assertFalse({"cp", "start", "kill", "rm"} & {a[0] for a in actions})
+
+    def test_ready_inspection_requires_exact_id_even_with_matching_name_and_label(self):
+        actions, error = self.drive(replaced=True)
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), "container ownership mismatch")
+        self.assertFalse({"kill", "wait"} & {a[0] for a in actions})
+        self.assert_cleaned(actions)
+        self.assertEqual(actions[-1], ["rm", "--force", "a" * 64])
 
     def test_entrypoint_refuses_to_launch_outside_pid_one(self):
         with patch.object(fixture.os, "getpid", return_value=2), patch.object(fixture, "identity") as identity:

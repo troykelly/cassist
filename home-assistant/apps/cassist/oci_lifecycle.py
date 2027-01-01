@@ -207,7 +207,10 @@ def main():
             run(args, Path(scratch))
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, RuntimeError) as error:
             parser.exit(1, f"OCI lifecycle fixture failed: {error}\n")
-    print("OCI lifecycle fixture: one test passed")
+    if args.pid1_restart:
+        print("OCI lifecycle fixture: two clean PID 1 cycles passed in the same container")
+    else:
+        print("OCI lifecycle fixture: one test passed")
 
 
 if __name__ == "__main__":
