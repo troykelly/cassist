@@ -44,7 +44,11 @@ catalogue cache. Identity JSON is capped at 16 KiB and catalogue JSON at 1 MiB,
 with additional limits for views (256), pages (1–100), offsets (100,000),
 search input (128 Unicode scalar values, no C0 or DEL), detail lists and projected strings. Normal browse
 requests do not ask for images or heavy detail. Caps apply before or during
-wire decoding where practical and owned results drop independently. The public
+wire decoding where practical and owned results drop independently. Children,
+collections, resume and search pages decode at most the requested number of
+item models. An extra row returns a limit error without decoding that row or
+requesting search ancestry. The bounded HTTP body still arrives in full.
+The public
 ID check costs an additional TLS exchange and small envelope per operation;
 this trade-off avoids accepting a cached identity on a later read. Offset pages
 are not snapshots: duplicate IDs within one page or inconsistent counts fail,
