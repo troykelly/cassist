@@ -92,6 +92,24 @@ fn replacement_waits_for_bounded_recovery_and_rejects_old_ticket() {
 }
 
 #[test]
+fn replacement_cancel_keeps_original_recovery_deadline() {
+    let (owner, mut timer) = timer(0, 1);
+    timer.schedule(owner, 8, frames(8), None).unwrap();
+    timer.render(0..4, &mut [1.; 4], None).unwrap();
+    assert_eq!(
+        timer.schedule(owner, 10, frames(4), None),
+        Err(Error::InvalidDeadline)
+    );
+    let replacement = timer.schedule(owner, 12, frames(4), None).unwrap();
+    timer.render(4..5, &mut [1.], None).unwrap();
+    timer.cancel(owner, replacement).unwrap();
+    let mut block = [1.; 8];
+    assert_eq!(timer.render(5..13, &mut block, None), Ok(None));
+    assert_eq!(block, [0.625, 0.75, 0.875, 1., 1., 1., 1., 1.]);
+    assert_eq!(timer.cancel(owner, replacement), Err(Error::StaleTimer));
+}
+
+#[test]
 fn unavailable_or_mismatched_source_latches_silence_and_cannot_revive() {
     let (owner, mut timer) = timer(0, 1);
     let other_owner = SessionId::new().unwrap();
