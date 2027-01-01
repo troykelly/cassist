@@ -116,8 +116,8 @@ fn found_changed_and_gone() {
 }
 
 #[test]
-fn an_expired_cassist_is_found_again_at_its_new_address() {
-    let id = "A".repeat(43);
+fn the_same_cassist_replaces_its_address_before_the_records_expire() {
+    let fingerprint = "A".repeat(43);
     let cassist = |port| Service {
         name: "Cassist".into(),
         kind: "_cassist._tcp".into(),
@@ -125,7 +125,7 @@ fn an_expired_cassist_is_found_again_at_its_new_address() {
         port,
         txt: vec![
             ("txtvers".into(), "1".into()),
-            ("id".into(), id.clone()),
+            ("id".into(), fingerprint.clone()),
             ("protovers".into(), "1".into()),
         ],
     };
@@ -139,25 +139,26 @@ fn an_expired_cassist_is_found_again_at_its_new_address() {
         (
             8443,
             [IpAddr::from([192, 0, 2, 1])].as_slice(),
-            Some(id.as_str())
+            Some(fingerprint.as_str())
         )
     );
     assert_eq!(first.txt("txtvers"), Some("1"));
     assert_eq!(first.txt("protovers"), Some("1"));
-    // The announcer stops answering. Nothing says goodbye.
-    lan.cores[0] = core("c", 9, 5);
-    lan.run(5_000 + 121 * SECOND);
-    assert!(lan.cores[1].found(browse).is_empty());
-    // It comes back on another address and port. The old ones are not kept.
+    // The same host moves. A new place is probed again, so the flush address is
+    // not told at once. Its old record then lasts one second (section 10.2).
+    lan.cores[0].set_places(vec![place(1, 9)], lan.now, &mut Vec::new());
+    let id = lan.cores[0].adverts[0].id;
+    lan.cores[0].withdraw(id, lan.now, &mut Vec::new());
     lan.cores[0].advertise(cassist(8444), lan.now);
-    lan.run(lan.now + 5_000);
+    lan.run(lan.now + u64::from(PROBES) * PROBE_MS + SECOND);
     let found = lan.cores[1].found(browse);
     assert_eq!(found.len(), 1);
     assert_eq!(
         (found[0].port, found[0].addresses.as_slice()),
         (8444, [IpAddr::from([192, 0, 2, 9])].as_slice())
     );
-    assert_eq!(found[0].txt("id"), Some(id.as_str()));
+    assert_eq!(found[0].txt("id"), Some(fingerprint.as_str()));
+    assert!(lan.now < 5_000 + u64::from(HOST_TTL) * SECOND);
 }
 
 #[test]
