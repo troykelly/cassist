@@ -44,16 +44,34 @@ final class LibraryDetailTest {
         var stale = browse.detail(song); browse.reset(); wire.answer(DETAIL); reject(stale); check(!browse.canOpenDetail(song)); check(wire.cancels==1);
         for (String invalid : new String[]{ROWS+"}",hinted("[\""+I+"\",\""+I+"\"]"),hinted("[\""+F+"\"]"),hinted("[\""+R+"\"]")}) {
             loading = navigate(wire,browse,true); wire.answer(invalid); reject(loading);
+            int before = wire.requests;
+            reject(browse.detail(song)); reject(browse.more()); check(wire.requests == before);
+            var refreshed = browse.refresh();
+            check(wire.requests == before + 1 && wire.last.body().equals("{\"itemId\":\""+R+"\"}"));
+            wire.answer(hinted("[]")); check(!browse.canOpenDetail(refreshed.join().items().get(0)));
         }
         loading = navigate(wire,browse,false); wire.answer(hinted("[]")); reject(loading);
         for (String invalid : new String[]{DETAIL.replace("\"unavailable\"","\"confirmed\""),DETAIL.replace("\"item\":","\"path\":\"private\",\"item\":"),DETAIL.replace(I,F),DETAIL.replace("\"selection\":\"unsupported\"","\"selection\":\"available\"")}) {
             loading = navigate(wire,browse,true); wire.answer(hinted("[\""+I+"\"]"));
-            detail = browse.detail(loading.join().items().get(0)); wire.answer(invalid); reject(detail);
+            song = loading.join().items().get(0);
+            detail = browse.detail(song); wire.answer(invalid); reject(detail);
+            int before = wire.requests;
+            check(!browse.canOpenDetail(song)); reject(browse.detail(song)); check(wire.requests == before);
+            var back = browse.back();
+            check(wire.requests == before + 1 && wire.last.body().equals("{\"providerId\":\""+P+"\"}"));
+            wire.answer("{\"providerId\":\""+P+"\",\"items\":[],\"nextCursor\":null}"); back.join();
         }
         loading = navigate(wire,browse,true); wire.answer(hinted("[\""+I+"\"]"));
         song=loading.join().items().get(0); detail=browse.detail(song); wire.reply.completeExceptionally(new SessionWatch.End("not_found"));
         reject(detail); check(!browse.canOpenDetail(song)); reject(browse.detail(song));
-        browse.close(); reject(browse.detail(song));
+        loading = navigate(wire,browse,true);
+        wire.answer(hinted("[\""+I+"\",\""+F+"\"]").replace("\"folder\"", "\"song\""));
+        rows = loading.join().items(); song = rows.get(0);
+        detail = browse.detail(song); wire.answer(DETAIL.replace(I,F)); reject(detail);
+        check(!browse.canOpenDetail(song) && browse.canOpenDetail(rows.get(1)));
+        var closing = browse.detail(rows.get(1)); browse.close(); wire.answer(DETAIL.replace(I,F)); reject(closing);
+        check(!browse.canOpenDetail(rows.get(1)));
+        reject(browse.detail(song)); reject(browse.refresh()); reject(browse.back());
         System.out.println("Audio detail negotiation, page hints, closed projection and stale generation passed");
     }
     private static void reject(CompletableFuture<?> result) {

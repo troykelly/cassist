@@ -33,6 +33,7 @@ final class LibraryBrowseTest {
         reject(child); reject(browse.children(root)); reject(browse.more());
         browse.close(); reject(browse.providers()); check(wire.requests == 5);
         malformedContinuation();
+        malformedRootsAndBack();
         System.out.println("Library pane validation and fencing checks passed");
     }
     private static void malformedContinuation() throws Exception {
@@ -66,6 +67,30 @@ final class LibraryBrowseTest {
         check(wire.last.body().equals("{\"itemId\":\"" + CHILD + "\"}"));
         wire.answer(children(CHILD));
         navigation.join();
+    }
+
+    private static void malformedRootsAndBack() throws Exception {
+        Wire wire = new Wire(); LibraryBrowse browse = new LibraryBrowse(wire);
+        var providers = browse.providers(); wire.answer(provider("available"));
+        var roots = browse.roots(providers.join().get(0));
+        wire.answer("{\"providerId\":\"" + I + "\",\"items\":[],\"nextCursor\":null}");
+        reject(roots); reject(browse.more()); reject(browse.back());
+        check(wire.requests == 2);
+        var retry = browse.refresh();
+        check(wire.requests == 3 && wire.last.op().equals("library.roots"));
+        check(wire.last.body().equals("{\"providerId\":\"" + P + "\"}"));
+        String head = "{\"providerId\":\"" + P + "\",\"items\":[" + item(I) + "],\"nextCursor\":null}";
+        wire.answer(head);
+        var page = browse.children(retry.join().items().get(0)); wire.answer(children(I));
+        var next = browse.children(page.join().items().get(0)); wire.answer(children(I));
+        reject(next);
+        var back = browse.back();
+        check(wire.last.body().equals("{\"itemId\":\"" + I + "\"}"));
+        wire.answer(children(I)); check(back.join().more());
+        back = browse.back();
+        check(wire.last.body().equals("{\"providerId\":\"" + P + "\"}"));
+        wire.answer(head); check(back.join().items().size() == 1);
+        reject(browse.back()); check(wire.requests == 7);
     }
 
     private static LibraryBrowse.Item openChildren(LibraryBrowse browse, Wire wire) throws Exception {
