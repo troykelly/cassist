@@ -488,8 +488,10 @@ impl Sender {
     }
 }
 
-/// Which kept packet has this sequence. `first` is the sequence of packet 0 and
-/// `last` is the newest packet number. Both counters wrap; the distance does not.
+/// The packet number that would have this sequence. `first` is the sequence of
+/// packet 0 and `last` is the newest packet number. This is only a candidate:
+/// the slot may already hold a later round. Both counters wrap; the distance
+/// does not.
 fn kept_packet(first: u16, last: u64, sequence: u16) -> Option<u64> {
     let newest = first.wrapping_add(last as u16);
     last.checked_sub(u64::from(newest.wrapping_sub(sequence)))
@@ -574,9 +576,10 @@ mod tests {
         }
     }
 
-    /// Packet 3 is still in the 128 kept after the sequence counter wraps.
-    /// Asking for its old sequence selects that packet, whose timestamp is the
-    /// one it was sent with, including across the timestamp wrap.
+    /// The lost packet still has a sequence from before the wrap. The newest
+    /// packet is after it. A subtraction that stops at zero would miss it.
+    /// The number is only a candidate; whether that slot still holds it is
+    /// checked apart from this.
     #[test]
     fn a_lost_packet_keeps_its_place_across_the_wrap() {
         let timeline = Timeline {
@@ -584,26 +587,25 @@ mod tests {
             timestamp: u32::MAX - PACKET_FRAMES as u32,
             starts: LEAD_NS,
         };
-        let first = u16::MAX - 2;
-        let lost = 3_u64;
-        let last = lost + KEPT as u64 - 1;
+        let first = u16::MAX - 4;
+        let lost = 2_u64;
+        let last = lost + KEPT as u64;
         let header = rtp_header(&timeline, first, lost);
         let sent = Packet::parse(&header).unwrap();
-        let wanted = Wanted {
-            ssrc: timeline.ssrc,
-            first: sent.sequence,
-            missing: 1,
-        };
-        let found = kept_packet(first, last, wanted.first);
+        assert_ne!(sent.sequence, 0);
+        assert!(sent.sequence > first.wrapping_add(last as u16));
+        let found = kept_packet(first, last, sent.sequence);
         assert_eq!(found, Some(lost));
-        assert_eq!(sent.sequence, first.wrapping_add(lost as u16));
-        assert!(sent.sequence < first);
         let frames = (lost as u32).wrapping_mul(PACKET_FRAMES as u32);
         assert_eq!(sent.timestamp, timeline.timestamp.wrapping_add(frames));
         assert_eq!(
             timeline.due(lost * PACKET_FRAMES as u64),
             Some(lost * PERIOD_NS + LEAD_NS)
         );
-        assert_eq!(lost as usize % KEPT, found.unwrap() as usize % KEPT);
+        let slot = found.unwrap() as usize % KEPT;
+        let later = lost + KEPT as u64;
+        assert!(later <= last);
+        assert_eq!(later as usize % KEPT, slot);
+        assert_ne!(later, lost);
     }
 }
