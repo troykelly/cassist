@@ -43,6 +43,17 @@ pub(in crate::local_player) enum Command {
     Shuffle(bool),
     /// The volume to start with, before anything plays.
     StartVolume(Percent, VolumeFrom),
+    /// Fade the playback accepted with this command to silence. `instance` is
+    /// that playback. A later one is left alone.
+    Sleep {
+        after_ms: u64,
+        instance: u64,
+    },
+    /// `instance` is the playback the timer was accepted for.
+    CancelSleep {
+        timer: u64,
+        instance: u64,
+    },
     /// Keeps the owner busy until `release` has a message or no sender.
     #[cfg(test)]
     Hold {
@@ -77,8 +88,9 @@ pub(in crate::local_player) struct Refused {
     pub(in crate::local_player) command: Command,
 }
 
-/// `None` until the command has been carried out.
-type Answer = Option<Result<(), Error>>;
+/// `None` until the command has been carried out. `Ok(Some(id))` is only the
+/// generation from `sleep`. Every other command answers `Ok(None)`.
+type Answer = Option<Result<Option<u64>, Error>>;
 
 /// Tells one caller when its command is finished. Dropping this frees it and
 /// does not cancel the command.
@@ -269,7 +281,7 @@ mod tests {
                 Command::Stop => 0,
                 _ => unreachable!(),
             });
-            place.answer.send_replace(Some(Ok(())));
+            place.answer.send_replace(Some(Ok(None)));
         }
         ran
     }
@@ -326,7 +338,7 @@ mod tests {
         }
         assert_eq!((look(&mut later), look(&mut shared)), (None, None));
         assert_eq!(run(&handover), [1, 0]);
-        let done = Some(Some(Ok(())));
+        let done = Some(Some(Ok(None)));
         assert_eq!((look(&mut later), look(&mut shared)), (done, done));
 
         // A running stop is not shared.

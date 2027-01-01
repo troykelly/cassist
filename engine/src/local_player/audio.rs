@@ -302,6 +302,12 @@ pub(super) enum Error {
     OutputFailed,
     /// The network address for speakers cannot be used.
     SpeakersUnavailable,
+    /// No playback was current when the sleep was asked for.
+    NothingPlaying,
+    /// The delay does not fit in programme frames, or leaves no fade frame.
+    SleepRefused,
+    /// This timer is not the one on the playback it was accepted for.
+    SleepStale,
     /// A track of a folder could not be opened, for this reason.
     Library(&'static str),
     Internal,
@@ -324,6 +330,9 @@ impl Error {
             Self::OutputLimits => "output_limits",
             Self::OutputFailed => "output_failed",
             Self::SpeakersUnavailable => "speakers_unavailable",
+            Self::NothingPlaying => "not_playing",
+            Self::SleepRefused => "sleep_refused",
+            Self::SleepStale => "sleep_stale",
             Self::Library(category) => category,
             Self::Internal => "internal",
         }

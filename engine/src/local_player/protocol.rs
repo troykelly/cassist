@@ -61,6 +61,16 @@ pub(crate) enum Request {
     Shuffle {
         on: bool,
     },
+    /// Silence the current playback after this many milliseconds of programme
+    /// time. Not wall time, and not a position in the file.
+    Sleep {
+        after_ms: u64,
+    },
+    /// Cancel the timer accepted for this playback. `timer` is its generation.
+    #[serde(rename = "cancelsleep")]
+    CancelSleep {
+        timer: u64,
+    },
     /// Asks for a one-time code that pairs one device over the network.
     Pair {
         right: Permission,
@@ -96,6 +106,9 @@ pub(crate) struct Response {
     /// For `play`, holds no entries: it only reports what a queue left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) listing: Option<Listing>,
+    /// Only for `sleep`: the generation to pass to `cancelsleep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) timer: Option<u64>,
 }
 
 /// The answer to `pair`, `paired` or `unpair`, under the name of that command.
@@ -415,4 +428,37 @@ pub(crate) fn current_user() -> Result<u32, &'static str> {
         std::io::Result::Ok(socket.peer_cred()?.uid())
     };
     read().map_err(|_| "user_unavailable")
+}
+
+#[cfg(test)]
+mod wire {
+    use super::{Request, Response};
+
+    #[test]
+    fn older_commands_keep_their_bytes_and_only_sleep_returns_a_timer() {
+        let volume = br#"{"command":"volume","percent":40}"#;
+        assert!(matches!(
+            serde_json::from_slice::<Request>(volume).unwrap(),
+            Request::Volume { .. }
+        ));
+        let mut response = Response::default();
+        assert_eq!(serde_json::to_vec(&response).unwrap(), b"{}");
+        response.timer = Some(17);
+        assert_eq!(serde_json::to_vec(&response).unwrap(), br#"{"timer":17}"#);
+        let sleep = br#"{"command":"sleep","afterMs":1000}"#;
+        assert!(matches!(
+            serde_json::from_slice::<Request>(sleep).unwrap(),
+            Request::Sleep { after_ms: 1000 }
+        ));
+        let cancel = br#"{"command":"cancelsleep","timer":17}"#;
+        assert!(matches!(
+            serde_json::from_slice::<Request>(cancel).unwrap(),
+            Request::CancelSleep { timer: 17 }
+        ));
+        // An older success still has no timer field for a later client to require.
+        assert!(serde_json::from_slice::<Response>(b"{}")
+            .unwrap()
+            .timer
+            .is_none());
+    }
 }

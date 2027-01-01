@@ -503,41 +503,41 @@ impl Player {
         self.hand_over(command).map_err(|refused| refused.refusal)
     }
 
-    fn wait(&self, command: Order) -> Result<(), Error> {
+    fn wait(&self, command: Order) -> Result<Option<u64>, Error> {
         let mut completion = self.order(command)?;
         finish(&mut completion).unwrap_or(Err(Error::Unavailable))
     }
 
     fn play(&self, track: Track) -> Result<(), Error> {
-        self.wait(Order::Play(track))
+        self.wait(Order::Play(track)).map(|_| ())
     }
 
     fn play_folder(&self, folder: Folder) -> Result<(), Error> {
-        self.wait(Order::PlayFolder(folder))
+        self.wait(Order::PlayFolder(folder)).map(|_| ())
     }
 
     fn next(&self) -> Result<(), Error> {
-        self.wait(Order::Next)
+        self.wait(Order::Next).map(|_| ())
     }
 
     fn previous(&self) -> Result<(), Error> {
-        self.wait(Order::Previous)
+        self.wait(Order::Previous).map(|_| ())
     }
 
     fn pause(&self) -> Result<(), Error> {
-        self.wait(Order::Pause)
+        self.wait(Order::Pause).map(|_| ())
     }
 
     fn resume(&self) -> Result<(), Error> {
-        self.wait(Order::Resume)
+        self.wait(Order::Resume).map(|_| ())
     }
 
     fn stop(&self) -> Result<(), Error> {
-        self.wait(Order::Stop)
+        self.wait(Order::Stop).map(|_| ())
     }
 
     fn seek(&self, position_ms: u64) -> Result<(), Error> {
-        self.wait(seek_to(position_ms))
+        self.wait(seek_to(position_ms)).map(|_| ())
     }
 
     fn seek_instance(&self, position_ms: u64, instance: u64) -> Result<(), Error> {
@@ -545,6 +545,17 @@ impl Player {
             position_ms,
             instance: Some(instance),
         })
+        .map(|_| ())
+    }
+
+    fn sleep(&self, after_ms: u64, instance: u64) -> Result<u64, Error> {
+        self.wait(Order::Sleep { after_ms, instance })?
+            .ok_or(Error::Internal)
+    }
+
+    fn cancel_sleep(&self, timer: u64, instance: u64) -> Result<(), Error> {
+        self.wait(Order::CancelSleep { timer, instance })
+            .map(|_| ())
     }
 
     /// Keeps the owner thread from doing anything until the result is dropped.
@@ -583,7 +594,7 @@ fn seek_to(position_ms: u64) -> Order {
 fn finish_within(
     completion: &mut Completion,
     limit: Duration,
-) -> Option<Option<Result<(), Error>>> {
+) -> Option<Option<Result<Option<u64>, Error>>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -593,7 +604,7 @@ fn finish_within(
 }
 
 /// `None` if the owner thread ended first.
-fn finish(completion: &mut Completion) -> Option<Result<(), Error>> {
+fn finish(completion: &mut Completion) -> Option<Result<Option<u64>, Error>> {
     finish_within(completion, HANG).expect("no answer")
 }
 
@@ -752,6 +763,326 @@ fn an_early_or_late_end_plays_what_was_decoded() {
         assert_eq!(speaker.silent, 0, "{mode}");
         rig.assert_no_children();
     }
+}
+
+#[test]
+fn sleep_returns_its_generation_and_ends_with_the_playback() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..5_000);
+    let instance = player.status().instance.expect("playback");
+    assert_eq!(player.sleep(0, instance), Err(Error::SleepRefused));
+    assert_eq!(player.sleep(u64::MAX, instance), Err(Error::SleepRefused));
+    let timer = player.sleep(1_000, instance).unwrap();
+    // The command itself returns the generation. A second sleep replaces it
+    // and the first generation is then stale.
+    let replaced = player.sleep(2_000, instance).unwrap();
+    assert_ne!(replaced, timer);
+    assert_eq!(player.cancel_sleep(timer, instance), Err(Error::SleepStale));
+    assert_eq!(player.cancel_sleep(replaced, instance), Ok(()));
+    assert_eq!(
+        player.cancel_sleep(replaced, instance),
+        Err(Error::SleepStale)
+    );
+
+    let timer = player.sleep(10_000, instance).unwrap();
+    // Pause keeps the displayed content position. `silence` reads 200 000
+    // silent frames, about 4.2 s, which is inside this 10 s deadline, so the
+    // timer is still the one just accepted.
+    player.pause().unwrap();
+    let at = player.status().rendered_position_ms;
+    let next = speaker.silence(5_000);
+    assert_eq!(next / 48, at);
+    assert_eq!(player.status().rendered_position_ms, at);
+    assert_eq!(player.cancel_sleep(timer, instance), Ok(()));
+    player.resume().unwrap();
+
+    // Explicit play cancels the timer before the next playback begins.
+    player.play(rig.track(480_000)).unwrap();
+    let next = player.status().instance.expect("next playback");
+    assert_ne!(next, instance);
+    assert_eq!(player.cancel_sleep(timer, next), Err(Error::SleepStale));
+    assert_eq!(player.sleep(1_000, instance), Err(Error::TrackChanged));
+
+    let timer = player.sleep(1_000, next).unwrap();
+    player.stop().unwrap();
+    assert_eq!(player.cancel_sleep(timer, next), Err(Error::NothingPlaying));
+    assert_eq!(player.sleep(1_000, next), Err(Error::NothingPlaying));
+
+    // A playback that fails cancels the timer before it is forgotten.
+    let mut album = rig.album(&[Some(480_000)]);
+    rig.spoil(&mut album, 0, "late");
+    player.play_folder(album).unwrap();
+    let failed = player.status().instance.expect("playback");
+    let timer = player.sleep(1_000, failed).unwrap();
+    let _ = speaker.until(&player, State::Failed);
+    assert_eq!(player.status().state, State::Failed);
+    assert_eq!(
+        player.cancel_sleep(timer, failed),
+        Err(Error::NothingPlaying)
+    );
+    // The failed status still names the instance. That is not a live playback.
+    assert_eq!(player.status().instance, Some(failed));
+    assert_eq!(player.sleep(1_000, failed), Err(Error::NothingPlaying));
+
+    // A replacement that the timer refuses leaves the accepted generation.
+    player.play(rig.track(480_000)).unwrap();
+    let kept = player.status().instance.expect("playback");
+    let timer = player.sleep(1_000, kept).unwrap();
+    assert_eq!(player.sleep(0, kept), Err(Error::SleepRefused));
+    assert_eq!(player.cancel_sleep(timer, kept), Ok(()));
+
+    // The old timer is armed at 1 s while the owner is held, so its deadline is
+    // one second after the frontier already published. Stop is queued before the
+    // next play and cancels that timer. The new playback then renders 60 000 frames
+    // (1.25 s at 48 kHz), which is past that absolute deadline.
+    let held = player.hold();
+    let mut armed = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance: kept,
+        })
+        .unwrap();
+    let mut stopping = player.order(Order::Stop).unwrap();
+    drop(speaker);
+    let mut speaker = Speaker::open(&rig);
+    let mut started = player.order(Order::Play(rig.track(3_000_000))).unwrap();
+    drop(held);
+    let timer = finish(&mut armed)
+        .expect("owner")
+        .expect("sleep")
+        .expect("generation");
+    assert_eq!(finish(&mut stopping), Some(Ok(None)));
+    assert_eq!(finish(&mut started), Some(Ok(None)));
+    let restarted = player.status().instance.expect("restart");
+    speaker.expect(0..60_000);
+    assert_eq!(
+        player.cancel_sleep(timer, restarted),
+        Err(Error::SleepStale)
+    );
+    let again = player.sleep(1_000, restarted).unwrap();
+    assert_ne!(again, timer);
+    assert_eq!(player.cancel_sleep(again, restarted), Ok(()));
+    player.stop().unwrap();
+    drop(speaker);
+
+    // A fresh speaker, so the two commands are not waiting on the old output.
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..1);
+    let live = player.status().instance.expect("playback");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance: live,
+        })
+        .unwrap();
+    let mut pause = player.order(Order::Pause).unwrap();
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    assert_eq!(finish(&mut pause), Some(Ok(None)));
+}
+
+/// One raw S16LE frame. A fade scales both samples, so this is not the shared
+/// index decoder: that one reads the right sample as the high part of the index.
+fn take_raw(speaker: &mut Speaker) -> Option<(i16, i16)> {
+    let raw = speaker.bytes.get(speaker.start..speaker.start + 4)?;
+    let left = i16::from_le_bytes([raw[0], raw[1]]);
+    let right = i16::from_le_bytes([raw[2], raw[3]]);
+    speaker.start += 4;
+    Some((left, right))
+}
+
+/// Raw frames until `state`, including whatever is still in the buffer or the
+/// FIFO after the state is noticed. The wait is bounded, and so is the count.
+fn drain_raw_until(
+    speaker: &mut Speaker,
+    player: &Player,
+    state: State,
+    limit: usize,
+) -> Vec<(i16, i16)> {
+    let deadline = Instant::now() + HANG;
+    let mut heard = Vec::new();
+    loop {
+        let reached = player.status().state == state;
+        // Empty what is already buffered before reading the FIFO again.
+        loop {
+            while let Some(sample) = take_raw(speaker) {
+                heard.push(sample);
+                assert!(heard.len() <= limit, "more output than the deadline");
+            }
+            if !speaker.receive() {
+                break;
+            }
+        }
+        if reached {
+            return heard;
+        }
+        assert!(Instant::now() < deadline, "{state:?} not reached");
+        speaker.wait(20);
+    }
+}
+
+/// One synthetic sample after the sleep envelope. `index` is the content index
+/// written into the file, `fade_at` is the first faded content frame, and the
+/// deadline is 960 frames later. The scale is `write_content` then `Block::encode`.
+fn faded_sample(index: u64, fade_at: u64, unfaded: f32) -> i16 {
+    const FADE: f32 = 960.0;
+    let gain = 1.0 - (index - fade_at) as f32 / FADE;
+    (unfaded * gain * 32_768.0).round() as i16
+}
+
+fn faded_left(index: u64, fade_at: u64) -> i16 {
+    faded_sample(index, fade_at, (index & 0x3fff) as f32 / 32_768.0)
+}
+
+/// Right sample: `((index >> 14) + 1) / 32_768`, then the same envelope. A small
+/// value rounds to zero before the fade ends; that zero is the sample.
+fn faded_right(index: u64, fade_at: u64) -> i16 {
+    faded_sample(index, fade_at, ((index >> 14) + 1) as f32 / 32_768.0)
+}
+
+#[test]
+fn sleep_fades_the_commanded_playback_and_the_session_ends() {
+    const FRAMES: u64 = 96_000;
+    const FADE: u64 = 960;
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    // Hold before the first render. The session frontier is 0, and `sleep` adds
+    // its second to that frontier. The second includes the 960-frame fade.
+    // `order` only queues: waiting here would deadlock on the hold.
+    let held = player.hold_after(Order::Play(rig.track(FRAMES)));
+    let instance = player.status().instance.expect("playback");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance,
+        })
+        .unwrap();
+    drop(held);
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    let silence_at = 48_000u64;
+    let heard = drain_raw_until(&mut speaker, &player, State::Stopped, silence_at as usize);
+    assert_eq!(
+        heard.len() as u64,
+        silence_at,
+        "the deadline did not truncate"
+    );
+    let fade_at = silence_at - FADE;
+    for index in fade_at..silence_at {
+        let expected = faded_left(index, fade_at);
+        assert_eq!(heard[index as usize].0, expected, "frame {index}");
+        assert!(expected > 0, "frame {index} was quantized to silence");
+    }
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+#[test]
+fn sleep_survives_the_automatic_advance_to_the_next_file() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let held = player.hold_after(Order::PlayFolder(rig.album(&[Some(24_000), Some(48_000)])));
+    let first = player.status().instance.expect("first");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 60_000,
+            instance: first,
+        })
+        .unwrap();
+    drop(held);
+    let timer = finish(&mut sleep)
+        .expect("owner")
+        .expect("sleep")
+        .expect("generation");
+    speaker.expect(0..24_000);
+    speaker.expect(0..1_000);
+    // The second file is another shown instance of the same playback.
+    let second = player.status().instance.expect("second");
+    assert_eq!(player.status().track.as_deref(), Some("album/1"));
+    assert_ne!(second, first);
+    assert_eq!(player.cancel_sleep(timer, second), Ok(()));
+    player.stop().unwrap();
+    rig.assert_no_children();
+}
+
+#[test]
+fn sleep_expires_while_paused_and_stops_without_a_command() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    // Hold before the first render, so the frontier is 0. Pause and a 1 s sleep
+    // are queued before anything is published. The second includes the fade.
+    let held = player.hold_after(Order::Play(rig.track(96_000)));
+    let instance = player.status().instance.expect("playback");
+    let mut pause = player.order(Order::Pause).unwrap();
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance,
+        })
+        .unwrap();
+    drop(held);
+    assert_eq!(finish(&mut pause), Some(Ok(None)));
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    assert_eq!(player.status().state, State::Paused);
+    // `until` samples the state first, then empties the buffer and the FIFO,
+    // so a frame published as the state changes is still counted. Pause has no
+    // content index: every frame is silence, and there are exactly 48 000.
+    let heard = speaker.until(&player, State::Stopped);
+    assert!(heard.is_empty(), "pause published programme audio");
+    assert_eq!(speaker.silent, 48_000, "the deadline did not end the pause");
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    rig.assert_no_children();
+}
+
+#[test]
+fn sleep_expires_after_the_automatic_advance_and_stops_without_a_command() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    // The first file is 24 000 frames. The sleep is 1 s from a frontier of 0,
+    // so the deadline is frame 48 000 and the fade starts at 47 040. The second
+    // file's content index restarts at 0, so its unfaded prefix is 0..23 040.
+    let held = player.hold_after(Order::PlayFolder(rig.album(&[Some(24_000), Some(96_000)])));
+    let first = player.status().instance.expect("first");
+    let mut sleep = player
+        .order(Order::Sleep {
+            after_ms: 1_000,
+            instance: first,
+        })
+        .unwrap();
+    drop(held);
+    assert!(matches!(finish(&mut sleep), Some(Ok(Some(_)))));
+    speaker.expect(0..24_000);
+    speaker.expect(0..1);
+    let second = player.status().instance.expect("second");
+    assert_ne!(second, first);
+    assert_eq!(player.status().track.as_deref(), Some("album/1"));
+    // The one frame already heard is the start of the unfaded prefix.
+    speaker.expect(1..23_040);
+    let raw = drain_raw_until(&mut speaker, &player, State::Stopped, 960);
+    assert_eq!(raw.len(), 960, "the fade was not exactly 960 frames");
+    // Programme time is 47 040, but this file's samples restart at content 0.
+    // The fade is therefore content 23 040..24 000. The right sample is only 2
+    // before the envelope, so its tail rounds to zero.
+    for (along, sample) in raw.iter().enumerate() {
+        let index = 23_040 + along as u64;
+        let left = faded_left(index, 23_040);
+        let right = faded_right(index, 23_040);
+        assert_eq!(sample.0, left, "left {index}");
+        assert_eq!(sample.1, right, "right {index}");
+        assert!(left > 0, "left {index} was quantized to silence");
+    }
+    assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
+    assert_eq!(speaker.silent, 0);
+    rig.assert_no_children();
 }
 
 #[test]
@@ -2354,12 +2685,12 @@ fn a_late_answer_still_arrives_and_nothing_else_waits_for_it() {
     assert_eq!(player.status().state, State::Playing);
     let mut seek = player.order(seek_to(3_000)).unwrap();
     drop(held);
-    assert_eq!(finish(&mut seek), Some(Ok(())));
+    assert_eq!(finish(&mut seek), Some(Ok(None)));
     let status = player.status();
     assert_eq!((status.state, status.seeks), (State::Paused, 2));
     assert_eq!(status.rendered_position_ms, 3_000);
     // The answer to the earlier one was not lost.
-    assert_eq!(finish(&mut pause), Some(Ok(())));
+    assert_eq!(finish(&mut pause), Some(Ok(None)));
     player.stop().unwrap();
     rig.assert_no_children();
 }
@@ -2379,7 +2710,7 @@ fn a_refused_command_never_runs() {
     assert_eq!(player.order(seek_to(9_000)).err(), Some(Refusal::Full));
     assert_eq!(player.order(Order::Pause).err(), Some(Refusal::Full));
     drop(held);
-    assert_eq!(finish(&mut last.unwrap()), Some(Ok(())));
+    assert_eq!(finish(&mut last.unwrap()), Some(Ok(None)));
     let status = player.status();
     assert_eq!((status.state, status.seeks), (State::Playing, 4));
     // With the queue full again, two stops are still taken, and run once.
@@ -2390,7 +2721,7 @@ fn a_refused_command_never_runs() {
     let mut stops = [Order::Stop, Order::Stop].map(|stop| player.order(stop).unwrap());
     drop(held);
     for stop in &mut stops {
-        assert_eq!(finish(stop), Some(Ok(())));
+        assert_eq!(finish(stop), Some(Ok(None)));
     }
     assert_eq!(player.status().state, State::Stopped);
     rig.assert_no_children();

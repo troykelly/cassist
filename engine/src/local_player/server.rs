@@ -821,7 +821,9 @@ async fn confirmed(
         | Request::Seek { .. }
         | Request::Volume { .. }
         | Request::Repeat { .. }
-        | Request::Shuffle { .. } => false,
+        | Request::Shuffle { .. }
+        | Request::Sleep { .. }
+        | Request::CancelSleep { .. } => false,
     };
     // Without network control, all of them are refused anyway.
     if !about_pairing || shared.lan.is_none() {
@@ -934,6 +936,14 @@ async fn execute(
         Request::Volume { percent } => Command::Volume(percent),
         Request::Repeat { mode } => Command::Repeat(mode),
         Request::Shuffle { on } => Command::Shuffle(on),
+        Request::Sleep { after_ms } => {
+            let instance = current_playback(shared).ok_or("not_playing")?;
+            Command::Sleep { after_ms, instance }
+        }
+        Request::CancelSleep { timer } => {
+            let instance = current_playback(shared).ok_or("not_playing")?;
+            Command::CancelSleep { timer, instance }
+        }
         Request::Pair { right } => return Ok(network(shared)?.pair(right)),
         Request::PairBrowser { right, first_only } => {
             return Ok(network(shared)?.pair_browser(right, first_only))
@@ -941,13 +951,20 @@ async fn execute(
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
     };
-    carry_out(shared, permit, command)
+    let timer = carry_out(shared, permit, command)
         .await
         .map_err(|error| error.category())?;
     Ok(Response {
         listing,
+        timer,
         ..Response::default()
     })
+}
+
+/// The playback shown when this request is accepted. A command keeps this
+/// number, so a later playback is not the one it acts on.
+fn current_playback(shared: &Shared) -> Option<u64> {
+    lock_player(shared).as_ref()?.status().instance
 }
 
 fn network(shared: &Shared) -> Result<&Lan, &'static str> {
@@ -958,7 +975,7 @@ async fn carry_out(
     shared: &Arc<Shared>,
     permit: &Arc<OwnedSemaphorePermit>,
     command: Command,
-) -> Result<(), Error> {
+) -> Result<Option<u64>, Error> {
     let mut completion = match preparing::hand_over(shared, command) {
         Ok(completion) => completion,
         Err((refusal, command)) => {

@@ -32,6 +32,8 @@ cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
 cassist-engine player volume 40             # 0 to 100, heard after about 0.3 seconds
+cassist-engine player sleep 60000           # silence after 60 s of programme time
+cassist-engine player cancelsleep 17        # the number that sleep printed
 cassist-engine player repeat all            # the folder; or: one, off
 cassist-engine player shuffle on            # or: off
 cassist-engine player stop
@@ -51,6 +53,27 @@ slow, or if you turned network control off again and then restarted the computer
 not silent. The volume you had set is not overwritten, and counts again at the next start that can
 read it. Both numbers are only for the player's own volume: Cassist never raises the volume of a
 device by itself.
+
+`sleep MILLISECONDS` is a raw engine command: `cassist-engine player sleep`.
+It fades the playback that is active when the command is accepted. The count is
+programme time from the session frontier at acceptance, not wall time and not a
+position in the file. Every published render moves that frontier, including
+device silence while paused or while the decoder is behind. A pause long enough
+for that silence to pass the deadline therefore expires the timer. A wait that
+publishes nothing, such as the wait before the first sound, does not. The fade
+is 20 ms (960 frames at 48 kHz) and must fit before the deadline. A delay under
+20 ms, or one that does not fit in programme frames, is `sleep_refused` and
+leaves any timer already accepted. `schedule` replaces the previous plan only
+after the new deadline is valid. Nothing playing, including a failed playback
+that still shows its instance, is `not_playing`. On success the command prints
+one line, the timer generation from that same completion. No other command adds
+the field. `next`, `previous`, repeat and an automatic advance keep the timer.
+An explicit play, play of a folder, stop, or a playback that fails cancels it
+before that playback is discarded.
+`cancelsleep GENERATION` is the same raw command. It cancels that generation
+only while that playback is still active. Another playback, a stop, a failure,
+or another generation is `not_playing`, `sleep_stale` or `track_changed` and does not schedule
+anything else. There is no installer wrapper and no network command.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits

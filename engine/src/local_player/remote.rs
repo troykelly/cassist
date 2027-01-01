@@ -500,9 +500,10 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    fn of(answer: Option<Result<(), Error>>) -> Self {
+    fn of(answer: Option<Result<Option<u64>, Error>>) -> Self {
         match answer {
-            Some(Ok(())) => Self::Done,
+            // Sleep's generation is a local-socket result. The network has no sleep command.
+            Some(Ok(_)) => Self::Done,
             Some(Err(Error::NotActive)) => Self::NotActive,
             Some(Err(Error::InvalidPosition)) => Self::InvalidPosition,
             Some(Err(Error::TrackChanged)) => Self::TrackChanged,
@@ -1302,7 +1303,7 @@ mod tests {
     #[test]
     fn only_expected_answers_are_told_apart() {
         for (answer, outcome) in [
-            (Some(Ok(())), Outcome::Done),
+            (Some(Ok(None)), Outcome::Done),
             (Some(Err(Error::NotActive)), Outcome::NotActive),
             (Some(Err(Error::InvalidPosition)), Outcome::InvalidPosition),
             (Some(Err(Error::TrackChanged)), Outcome::TrackChanged),

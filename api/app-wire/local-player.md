@@ -203,6 +203,7 @@ has ended gets `not_active`, whatever instance it names.
 | `{outcome: "unknown"}` | It may have taken effect, or may still do so |
 | Base `error` | The command never reached the player. Only a [`stop`](#stop) can still have dropped a waiting `play` |
 
+
 The fixed reasons are:
 
 | Reason | Meaning |
@@ -536,6 +537,7 @@ playback or network control. There is no app command, browse or snapshot here.
 | `not_active` | rejected `not_active` | never | never |
 | `invalid_position` | rejected `invalid_position` | never | never |
 | `track_changed` | rejected `stale_track` | never | never |
+| `not_playing`, `sleep_refused`, `sleep_stale` | never | never | never |
 | `nothing_playable` | rejected `nothing_playable` | never | never |
 | `library_busy` | rejected `library_busy` | `rate_limited` | never |
 | `library_io` | rejected `library_io` | `unavailable` | same name |
