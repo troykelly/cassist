@@ -329,6 +329,12 @@ struct Speaker {
     silent: usize,
     gaps: usize,
     was_silent: bool,
+    /// Right sample of the frame just read, before it is treated as silence.
+    last_right: i16,
+    /// High part of the content index. A fade scales the right sample, so this
+    /// keeps the last full-scale part and steps when the left sample wraps.
+    index_high: u64,
+    index_low: u64,
 }
 
 impl Speaker {
@@ -358,6 +364,9 @@ impl Speaker {
             silent: 0,
             gaps: 0,
             was_silent: false,
+            last_right: 0,
+            index_high: 0,
+            index_low: 0,
         }
     }
 
@@ -383,14 +392,26 @@ impl Speaker {
         let left = i16::from_le_bytes([raw[0], raw[1]]);
         let right = i16::from_le_bytes([raw[2], raw[3]]);
         self.start += 4;
-        if right == 0 {
-            assert_eq!(left, 0);
+        // Before the silence test. A fade lowers the right sample through zero
+        // while the left sample still carries the content index.
+        self.last_right = right;
+        if left == 0 && right == 0 {
             self.silent += 1;
             self.was_silent = true;
             return Some(None);
         }
         self.gaps += usize::from(std::mem::take(&mut self.was_silent));
-        Some(Some(((right as u64 - 1) << 14) | left as u64))
+        let low = left as u64;
+        let full_high = (right as u64).saturating_sub(1);
+        // Full scale is at least 1. A smaller right sample is the fade, not a
+        // new high part. The low half wraps every 16 384 frames.
+        if right > 0 && full_high >= self.index_high {
+            self.index_high = full_high;
+        } else if low < self.index_low {
+            self.index_high += 1;
+        }
+        self.index_low = low;
+        Some(Some((self.index_high << 14) | low))
     }
 
     fn frame(&mut self) -> Option<u64> {
@@ -794,7 +815,7 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     player.pause().unwrap();
     let at = player.status().rendered_position_ms;
     let next = speaker.silence(5_000);
-    assert_eq!(next, 5_000);
+    assert_eq!(next / 48, at);
     assert_eq!(player.status().rendered_position_ms, at);
     assert_eq!(player.cancel_sleep(timer, instance), Ok(()));
     player.resume().unwrap();
@@ -871,19 +892,72 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
 }
 
 #[test]
-fn sleep_fades_the_commanded_playback_and_stop_releases_its_decoder() {
+fn sleep_fades_the_commanded_playback_and_the_session_ends() {
+    const FRAMES: u64 = 96_000;
     let rig = Rig::new();
     let player = rig.player(STEADY);
     let mut speaker = Speaker::open(&rig);
-    player.play(rig.track(96_000)).unwrap();
+    player.play(rig.track(FRAMES)).unwrap();
     speaker.expect(0..1_000);
     let instance = player.status().instance.expect("playback");
-    // Long enough that the 20 ms fade is still ahead after these frames.
-    // Stop is the command that drops the playback and its decoder.
-    player.sleep(30_000, instance).unwrap();
-    speaker.expect(1_000..3_000);
-    player.stop().unwrap();
+    // One second of programme time, then the 960-frame fade. The file is longer.
+    player.sleep(1_000, instance).unwrap();
+    // No `stop`. The timer ends the session; the owner drains and stops itself.
+    let mut heard = Vec::new();
+    loop {
+        match speaker.buffered() {
+            Some(Some(index)) => {
+                heard.push((index, speaker.last_right));
+                assert!(index < FRAMES);
+            }
+            Some(None) if player.status().state == State::Stopped => break,
+            Some(None) => {}
+            None => {
+                if player.status().state == State::Stopped && !speaker.receive() {
+                    break;
+                }
+                assert!(
+                    heard.len() < 96_000,
+                    "the deadline did not end the playback"
+                );
+                if !speaker.receive() {
+                    speaker.wait(20);
+                }
+            }
+        }
+    }
+    let unfaded = |index: u64| (index / 16_384 + 1) as i16;
+    let content: Vec<_> = heard.iter().filter(|pair| pair.1 != 0).collect();
+    assert!(
+        content.len() > 48_000,
+        "stopped before the commanded second"
+    );
+    let faded = content
+        .iter()
+        .skip_while(|pair| pair.1 == unfaded(pair.0))
+        .map(|pair| pair.1)
+        .collect::<Vec<_>>();
+    assert!(
+        faded.len() >= 960,
+        "the fade was shorter than 960 frames: {}",
+        faded.len()
+    );
+    let mut falling = 0;
+    let mut longest = 0;
+    for pair in faded.windows(2) {
+        if pair[0] > pair[1] {
+            falling += 1;
+            longest = longest.max(falling);
+        } else {
+            falling = 0;
+        }
+    }
+    assert!(
+        longest >= 959,
+        "no 960-frame falling run in the fade ({longest})"
+    );
     assert_eq!(player.status().state, State::Stopped);
+    assert_eq!(player.status().error, None);
     rig.assert_no_children();
 }
 
