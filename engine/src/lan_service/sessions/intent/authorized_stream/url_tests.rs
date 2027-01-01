@@ -22,6 +22,7 @@ const WAIT: Duration = Duration::from_secs(5);
 pub(super) enum UrlCase {
     Accept,
     Cancel,
+    CancelPartial,
     CancelStaged,
     CancelParked,
     DeadlineParked,
@@ -69,6 +70,11 @@ impl UrlCase {
 #[test]
 fn live_file_to_https_wave_preserves_rtp_and_changes_active_entry() {
     composed_service_worker(Composed::Url(UrlCase::Accept));
+}
+
+#[test]
+fn stalled_partial_wave_holds_one_slot_until_cancel_and_keeps_old_rtp() {
+    composed_service_worker(Composed::Url(UrlCase::CancelPartial));
 }
 
 #[test]
@@ -267,10 +273,18 @@ impl PausedHttps {
                 }
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
                 tls.write_all(response.as_bytes()).await.unwrap();
+                if case == UrlCase::CancelPartial {
+                    // Flush the WAV header and 48 stereo frames before signalling.
+                    // This proves server progress, not how much the client decoded.
+                    tls.write_all(&body[..44 + 48 * 4]).await.unwrap();
+                }
                 tls.flush().await.unwrap();
                 reply_ready.send(()).unwrap();
-                if matches!(case, UrlCase::Cancel | UrlCase::Late | UrlCase::Retire) {
-                    // No body is ever released. The client must abandon the
+                if matches!(
+                    case,
+                    UrlCase::Cancel | UrlCase::CancelPartial | UrlCase::Late | UrlCase::Retire
+                ) {
+                    // Never finish the body. The client must abandon the
                     // transfer before this fixture's independent timeout.
                     let _closed = tls.read_u8().await.unwrap_err();
                 } else {
@@ -374,6 +388,15 @@ impl ObserveUrl<'_> {
         ));
         match self.case {
             UrlCase::Cancel => assert!(self.gate.cancel()),
+            UrlCase::CancelPartial => {
+                // The fixture holds URL_WAVE_TEST_LOCK, so only this transfer
+                // can own the single ingest slot. A second loan cannot start.
+                assert!(matches!(
+                    url_wave_slot().try_acquire(),
+                    Err(tokio::sync::TryAcquireError::NoPermits)
+                ));
+                assert!(self.gate.cancel());
+            }
             UrlCase::Late => return,
             UrlCase::Retire => assert!(self.fence.revoke()),
             _ => self.release.take().unwrap().send(()).unwrap(),
@@ -393,6 +416,13 @@ impl ObserveUrl<'_> {
         // Only the first of two packets before the boundary has been sent.
         match self.case {
             UrlCase::NotFound => self.check_mapping(false),
+            UrlCase::CancelPartial => {
+                // Failed staging has returned, not merely received cancellation.
+                let _slot = url_wave_slot()
+                    .try_acquire()
+                    .expect("partial body retained");
+                self.check_mapping(false);
+            }
             UrlCase::CancelParked => {
                 assert_eq!(url_wave_slot().available_permits(), 0);
                 assert!(self.gate.cancel());

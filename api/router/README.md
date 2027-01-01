@@ -1,8 +1,9 @@
 # Router API · v1
 
 Cassist is a router: inputs, buses, routes and outputs. This is the one API for the apps, Home
-Assistant, the web interface, AI agents and other programs. **It is a contract. Nothing of it is
-built yet,** and no text here says that a protocol or a device is supported.
+Assistant, the web interface, AI agents and other programs. **This is a contract, not a claim
+of production support.** The [local fake engine](../../tools/fake-engine/README.md) exercises
+parts of the contract for client development. It plays no audio and controls no real devices.
 
 [operations.json](operations.json) has every operation with its schemas, rights, descriptions and
 errors. The messages over WebSocket, the HTTP paths and the tools for AI agents are to be made from

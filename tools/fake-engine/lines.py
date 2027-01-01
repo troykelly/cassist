@@ -326,7 +326,7 @@ class Setup:
         if opens and line['direction'] == 'input' and on:
             new['inputs'][id].update(state='waiting', reason='no_sender', _away=new['inputs'][id].get('_away') or self.clock())
         self._settle(new)
-        self._revise(new)
+        self._revise(new, command=True)
         self._commit(new, self.data)
         shown = self.show_line(id)
         if changed := shown['revision'] != before['revision']:
