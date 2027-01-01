@@ -20,6 +20,23 @@ if [[ $permissions != "$expected" ]]; then
     exit 1
 fi
 manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+# Only the manifest's application element may supply the RTL flag.
+if ! awk '
+    /^ *E: / {
+        depth = index($0, "E:") - 1
+        if ($2 == "manifest") { root = depth; found_root = 1 }
+        application = found_root && depth == root + 2 && $2 == "application"
+        if (application) apps++
+    }
+    application && /^ *A: android:supportsRtl\(/ && index($0, "A:") - 1 == depth + 2 {
+        flags++
+        if ($0 ~ /\(0x010103af\)=(true|\(type 0x12\)0xffffffff)$/) enabled++
+    }
+    END { exit !(apps == 1 && flags == 1 && enabled == 1) }
+' <<< "$manifest"; then
+    echo 'The APK application must declare android:supportsRtl=true' >&2
+    exit 1
+fi
 # Of the finished app, because a build could put other texts into it than the source has.
 texts=$("$aapt2" dump strings "$apk")
 for address in https://cassist.app/install https://cassist.app/guide; do
