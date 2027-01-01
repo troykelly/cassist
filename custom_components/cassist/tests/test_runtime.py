@@ -538,6 +538,39 @@ class ConnectionTest(RuntimeCase):
         self.assertEqual((player._tasks, self.time.timers), (set(), []))
         self.assertEqual(await self.flags(), (True, True))
 
+    async def test_cancelled_unload_finishes_the_pairing_write_and_clears_repairs(self):
+        player = await self.live()
+        player._set_issue("no_connection", True)
+        self.assertEqual(self.issues(), {"no_connection"})
+        entered, release = asyncio.Event(), asyncio.Event()
+        save = player._set_flags
+
+        async def slow(**flags):
+            entered.set()
+            await release.wait()
+            return await save(**flags)
+
+        with patch.object(player, "_set_flags", slow):
+            unload = asyncio.create_task(self.unload(self.entry))
+            try:
+                await self.until(entered.is_set)
+                for _ in range(2):
+                    unload.cancel()
+                    await self.idle()
+                    self.assertFalse(unload.done())
+                    self.assertTrue(self.entry.setup_lock.locked())
+            finally:
+                release.set()
+                await self.until(unload.done)
+        self.assertTrue(unload.cancelled())
+        self.assertIs(self.entry.state, ConfigEntryState.NOT_LOADED)
+        self.assertFalse(hasattr(self.entry, "runtime_data"))
+        self.assertEqual(self.issues(), set())
+        self.assertEqual(await self.flags(), (True, True))
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+        self.assertEqual(self.count_stop_listeners(), self.stop_listeners)
+        await self.until(lambda: self.engine.connections == 0)
+
     async def test_an_end_that_gives_up_does_not_free_the_next_one(self):
         player = await self.live()
         gate = asyncio.Event()
