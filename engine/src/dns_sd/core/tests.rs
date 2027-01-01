@@ -116,6 +116,25 @@ fn found_changed_and_gone() {
 }
 
 #[test]
+fn an_expired_service_is_found_again_when_it_returns() {
+    let mut lan = Lan::new(&["a", "b"]);
+    lan.cores[0].advertise(service("x", 1), 0);
+    let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
+    lan.run(5_000);
+    assert_eq!(lan.cores[1].found(browse).len(), 1);
+    // The announcer stops answering. Nothing says goodbye.
+    lan.cores[0] = core("c", 1, 5);
+    lan.run(5_000 + 121 * SECOND);
+    assert!(lan.cores[1].found(browse).is_empty());
+    // The same service comes back. It is announced and found again.
+    lan.cores[0].advertise(service("x", 1), lan.now);
+    lan.run(lan.now + 5_000);
+    let found = lan.cores[1].found(browse);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].name.as_str(), found[0].port), ("x", 1));
+}
+
+#[test]
 fn stays_while_the_host_answers_and_goes_when_it_does_not() {
     let mut lan = Lan::new(&["a", "b"]);
     lan.cores[0].advertise(service("x", 1), 0);
