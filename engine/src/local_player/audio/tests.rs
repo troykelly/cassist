@@ -920,14 +920,23 @@ fn drain_raw_until(
     }
 }
 
-/// Left sample of synthetic frame `index` after the sleep envelope. `fade_at`
-/// is the first faded frame and the deadline is 960 frames later.
-fn faded_left(index: u64, fade_at: u64) -> i16 {
+/// One synthetic sample after the sleep envelope. `index` is the content index
+/// written into the file, `fade_at` is the first faded content frame, and the
+/// deadline is 960 frames later. The scale is `write_content` then `Block::encode`.
+fn faded_sample(index: u64, fade_at: u64, unfaded: f32) -> i16 {
     const FADE: f32 = 960.0;
-    let along = (index - fade_at) as f32;
-    let gain = 1.0 - along / FADE;
-    let unfaded = (index & 0x3fff) as f32 / 32_768.0;
+    let gain = 1.0 - (index - fade_at) as f32 / FADE;
     (unfaded * gain * 32_768.0).round() as i16
+}
+
+fn faded_left(index: u64, fade_at: u64) -> i16 {
+    faded_sample(index, fade_at, (index & 0x3fff) as f32 / 32_768.0)
+}
+
+/// Right sample: `((index >> 14) + 1) / 32_768`, then the same envelope. A small
+/// value rounds to zero before the fade ends; that zero is the sample.
+fn faded_right(index: u64, fade_at: u64) -> i16 {
+    faded_sample(index, fade_at, ((index >> 14) + 1) as f32 / 32_768.0)
 }
 
 #[test]
@@ -1055,11 +1064,16 @@ fn sleep_expires_after_the_automatic_advance_and_stops_without_a_command() {
     speaker.expect(1..23_040);
     let raw = drain_raw_until(&mut speaker, &player, State::Stopped, 960);
     assert_eq!(raw.len(), 960, "the fade was not exactly 960 frames");
+    // Programme time is 47 040, but this file's samples restart at content 0.
+    // The fade is therefore content 23 040..24 000. The right sample is only 2
+    // before the envelope, so its tail rounds to zero.
     for (along, sample) in raw.iter().enumerate() {
-        let index = 47_040 + along as u64;
-        let expected = faded_left(index, 47_040);
-        assert_eq!(sample.0, expected, "frame {index}");
-        assert!(expected > 0, "frame {index} was quantized to silence");
+        let index = 23_040 + along as u64;
+        let left = faded_left(index, 23_040);
+        let right = faded_right(index, 23_040);
+        assert_eq!(sample.0, left, "left {index}");
+        assert_eq!(sample.1, right, "right {index}");
+        assert!(left > 0, "left {index} was quantized to silence");
     }
     assert_eq!(player.status().state, State::Stopped);
     assert_eq!(player.status().error, None);
