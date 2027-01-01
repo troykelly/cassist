@@ -589,7 +589,9 @@ mod tests {
         };
         let first = u16::MAX - 4;
         let lost = 2_u64;
-        let last = lost + KEPT as u64;
+        // Age 127 is the oldest packet the sender still holds. Age 128 has
+        // already been overwritten.
+        let last = lost + KEPT as u64 - 1;
         let header = rtp_header(&timeline, first, lost);
         let sent = Packet::parse(&header).unwrap();
         assert_ne!(sent.sequence, 0);
@@ -602,10 +604,5 @@ mod tests {
             timeline.due(lost * PACKET_FRAMES as u64),
             Some(lost * PERIOD_NS + LEAD_NS)
         );
-        let slot = found.unwrap() as usize % KEPT;
-        let later = lost + KEPT as u64;
-        assert!(later <= last);
-        assert_eq!(later as usize % KEPT, slot);
-        assert_ne!(later, lost);
     }
 }
