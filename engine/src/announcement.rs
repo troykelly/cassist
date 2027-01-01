@@ -193,9 +193,13 @@ impl Mixer {
         Ok(())
     }
 
-    /// Drop all clips for the matching live session (for example on device
-    /// loss). Release the duck starting at the next sample; keep rendering the
-    /// clock through receiver outages if the session stays live.
+    /// Synchronously clear all clips on the matching live attachment. The duck
+    /// releases from the next sample; keep rendering the clock if the session
+    /// stays live through a receiver outage.
+    ///
+    /// Repeating the call with no clips succeeds without restarting recovery.
+    /// A call after a new admission clears that clip too. There is no event ID:
+    /// the caller must discard obsolete deferred interruptions before dispatch.
     pub fn interrupt(&mut self, session: LiveSession) -> Result<(), Error> {
         self.check_live(session)?;
         for slot in &mut self.slots {

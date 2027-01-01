@@ -148,6 +148,7 @@ struct Reader {
     lost: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Encoding {
     profile: Profile,
     stride: usize,
@@ -176,10 +177,25 @@ pub struct Fanout {
     readers: Vec<Option<Reader>>,
 }
 
-impl Fanout {
-    /// Preallocate all storage, off the render path. Profiles are unique within
-    /// this one producer, rate, security domain and playback lifetime.
-    pub fn new(config: Config, start: u64, profiles: &[Profile]) -> Result<Self, Error> {
+/// Logical storage and reader scan cost for one fan-out, not a CPU-time estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cost {
+    /// Bytes for encoding records, block ranges and optional reader records;
+    /// excludes inline state and allocator overhead.
+    pub logical_metadata_bytes: usize,
+    /// Bytes reserved for the PCM history rings of the unique profiles.
+    pub retained_pcm_bytes: usize,
+    /// Configured reader slots visited on each successful publish, even if empty.
+    pub reader_slots_per_publish: usize,
+}
+
+struct Layout {
+    encodings: [Encoding; MAX_PROFILES],
+    cost: Cost,
+}
+
+impl Layout {
+    fn validate(config: &Config, profiles: &[Profile]) -> Result<Self, Error> {
         let channels = usize::from(config.format.channels);
         if !(1..=MAX_BLOCK_FRAMES).contains(&config.max_frames)
             || !(1..=MAX_CHANNELS).contains(&channels)
@@ -189,7 +205,11 @@ impl Fanout {
         {
             return Err(Error::Capacity);
         }
-        let mut encodings = reserved(profiles.len())?;
+        let mut encodings = [Encoding {
+            profile: profiles[0],
+            stride: 0,
+            base: 0,
+        }; MAX_PROFILES];
         let mut capacity = 0;
         for (i, &profile) in profiles.iter().enumerate() {
             if profile
@@ -204,16 +224,43 @@ impl Fanout {
             }
             // Every term is capped above (including output channels by Profile).
             let stride = config.max_frames * profile.frame_bytes();
-            encodings.push(Encoding {
+            encodings[i] = Encoding {
                 profile,
                 stride,
                 base: capacity,
-            });
+            };
             capacity += stride * config.history_blocks;
         }
         if capacity > MAX_PAYLOAD_BYTES {
             return Err(Error::Capacity);
         }
+        Ok(Self {
+            encodings,
+            cost: Cost {
+                logical_metadata_bytes: profiles.len() * std::mem::size_of::<Encoding>()
+                    + config.history_blocks * std::mem::size_of::<Range<u64>>()
+                    + config.max_subscribers * std::mem::size_of::<Option<Reader>>(),
+                retained_pcm_bytes: capacity,
+                reader_slots_per_publish: config.max_subscribers,
+            },
+        })
+    }
+}
+
+impl Fanout {
+    /// Validate the same layout used by `new`, without allocating or minting an identity.
+    /// `profiles` lists unique encodings, not one entry per subscriber.
+    pub fn preflight(config: &Config, profiles: &[Profile]) -> Result<Cost, Error> {
+        Ok(Layout::validate(config, profiles)?.cost)
+    }
+
+    /// Preallocate all storage, off the render path. Profiles are unique within
+    /// this one producer, rate, security domain and playback lifetime.
+    pub fn new(config: Config, start: u64, profiles: &[Profile]) -> Result<Self, Error> {
+        let layout = Layout::validate(&config, profiles)?;
+        let mut encodings = reserved(profiles.len())?;
+        encodings.extend_from_slice(&layout.encodings[..profiles.len()]);
+        let capacity = layout.cost.retained_pcm_bytes;
         let mut payloads = reserved(capacity)?;
         payloads.resize(capacity, 0);
         let mut ranges = reserved(config.history_blocks)?;

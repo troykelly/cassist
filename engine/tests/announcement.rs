@@ -136,6 +136,44 @@ fn interruption_drops_all_overlays_but_cannot_affect_a_replacement_session() {
 }
 
 #[test]
+fn repeated_interruption_preserves_recovery_and_clears_only_current_live_clips() {
+    let mut mixer = Mixer::new(limits(1)).unwrap();
+    let live = mixer.begin_live(0).unwrap();
+    let mut other = Mixer::new(limits(1)).unwrap();
+    let foreign = other.begin_live(0).unwrap();
+    other.announce(foreign, 0.5, &[0.125; 2]).unwrap();
+
+    mixer.announce(live, 0.0, &[0.25; 8]).unwrap();
+    let mut block = [0.5; 2];
+    mixer.mix(live, 0..2, &mut block).unwrap();
+    assert_eq!(block, [0.5, 0.25]);
+    mixer.interrupt(live).unwrap();
+    let mut first = [0.5];
+    mixer.mix(live, 2..3, &mut first).unwrap();
+    assert_eq!(first, [0.125]);
+    mixer.interrupt(live).unwrap();
+    let mut rest = [0.5; 3];
+    mixer.mix(live, 3..6, &mut rest).unwrap();
+    assert_eq!(rest, [0.25, 0.375, 0.5]);
+    mixer.interrupt(live).unwrap();
+
+    let fresh = mixer.announce(live, 0.0, &[0.125; 4]).unwrap();
+    assert_eq!(mixer.interrupt(foreign), Err(Error::StaleSession));
+    let mut active = [0.5; 2];
+    mixer.mix(live, 6..8, &mut active).unwrap();
+    assert_eq!(active, [0.375, 0.125]);
+    mixer.interrupt(live).unwrap();
+    assert_eq!(mixer.cancel(live, fresh), Err(Error::StaleAnnouncement));
+    let mut restored = [0.5; 4];
+    mixer.mix(live, 8..12, &mut restored).unwrap();
+    assert_eq!(restored, [0.125, 0.25, 0.375, 0.5]);
+
+    let mut untouched = [0.5; 2];
+    other.mix(foreign, 0..2, &mut untouched).unwrap();
+    assert_eq!(untouched, [0.5, 0.375]);
+}
+
+#[test]
 fn rejects_malformed_inputs_without_consuming_pcm_or_mutating_output() {
     let mut mixer = Mixer::new(limits(2)).unwrap();
     let live = mixer.begin_live(u64::MAX - 3).unwrap();

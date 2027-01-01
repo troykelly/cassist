@@ -23,7 +23,9 @@ against both stale commands and unconfirmed presentation.
   resolved by the control layer; cancellation also requires the timer ID.
   Cancellation restores the stage to unity over the configured recovery frames,
   at the current render boundary's envelope value. Replacement uses the same
-  recovery and rejects a new fade that overlaps it. Up to two borrowed local PCM
+  recovery and rejects a new fade that overlaps it. While that recovery is
+  unfinished, cancelling the replacement keeps the original recovery end and
+  does not run the cancelled fade. Up to two borrowed local PCM
   inputs suffice when different old and new ambience legs share a render block.
 - A successful crossfade keeps the session active on ambience. Cancel it to
   recover the primary contribution; this stage neither seeks nor chooses a
