@@ -836,8 +836,8 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
 
     // The old timer is armed at 1 s while the owner is held, so its deadline is
     // one second after the frontier already published. Stop is queued before the
-    // next play and cancels that timer. The new playback then renders 60 s, which
-    // is past that absolute deadline.
+    // next play and cancels that timer. The new playback then renders 60 000 frames
+    // (1.25 s at 48 kHz), which is past that absolute deadline.
     let held = player.hold();
     let mut armed = player
         .order(Order::Sleep {
