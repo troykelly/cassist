@@ -326,6 +326,9 @@ async fn timeouts_and_revocation_close_sockets_without_background_ingest() {
                     .unwrap(),
                 0
             );
+            if !revoke {
+                answer(&listener, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx").await;
+            }
         });
         let mut read = grant.open().await.unwrap();
         assert_eq!(read.read(&mut []).await, Err(Error::InvalidRead));
@@ -351,6 +354,12 @@ async fn timeouts_and_revocation_close_sockets_without_background_ingest() {
         assert_eq!(dst, [0x55; 8]);
         if revoke {
             assert!(matches!(grant.open().await, Err(Error::Revoked)));
+        } else {
+            let mut reopened = grant.open().await.unwrap();
+            assert_eq!(read.read(&mut dst).await, Err(Error::Closed));
+            assert_eq!(dst, [0x55; 8]);
+            assert_eq!(reopened.read(&mut dst).await, Ok(1));
+            assert_eq!(dst[0], b'x');
         }
         server.await.unwrap();
     }
