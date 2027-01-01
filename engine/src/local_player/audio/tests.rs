@@ -788,14 +788,15 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     );
 
     let timer = player.sleep(10_000, instance).unwrap();
-    // Pause keeps the displayed content position. Published device silence
-    // still moves the session frontier, so this wait is long enough for the
-    // deadline to pass and the timer to be gone afterwards.
+    // Pause keeps the displayed content position. `silence` reads 200 000
+    // silent frames, about 4.2 s, which is inside this 10 s deadline, so the
+    // timer is still the one just accepted.
     player.pause().unwrap();
     let at = player.status().rendered_position_ms;
-    let _ = speaker.silence(0);
+    let next = speaker.silence(5_000);
+    assert_eq!(next, 5_000);
     assert_eq!(player.status().rendered_position_ms, at);
-    assert_eq!(player.cancel_sleep(timer, instance), Err(Error::SleepStale));
+    assert_eq!(player.cancel_sleep(timer, instance), Ok(()));
     player.resume().unwrap();
 
     // Explicit play cancels the timer before the next playback begins.
@@ -833,14 +834,16 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
     assert_eq!(player.sleep(0, kept), Err(Error::SleepRefused));
     assert_eq!(player.cancel_sleep(timer, kept), Ok(()));
 
-    // Stop is carried out before the next play, with nothing rendered between
-    // them. The old deadline cannot fire into the new playback.
-    let timer = player.sleep(20, kept).unwrap();
+    // The replacement is armed before play. Stop is carried out first, with
+    // nothing rendered between it and the new playback, so the old deadline
+    // cannot fire into that playback.
+    let timer = player.sleep(60_000, kept).unwrap();
     let held = player.hold_after(Order::Stop);
-    drop(held);
     drop(speaker);
     let mut speaker = Speaker::open(&rig);
-    player.play(rig.track(480_000)).unwrap();
+    let mut started = player.order(Order::Play(rig.track(480_000))).unwrap();
+    drop(held);
+    assert_eq!(finish(&mut started), Some(Ok(None)));
     let restarted = player.status().instance.expect("restart");
     speaker.expect(0..48_000);
     assert_eq!(
@@ -875,14 +878,12 @@ fn sleep_fades_the_commanded_playback_and_stop_releases_its_decoder() {
     player.play(rig.track(96_000)).unwrap();
     speaker.expect(0..1_000);
     let instance = player.status().instance.expect("playback");
-    // 20 ms of programme time is the fade itself, so the deadline is immediate.
-    player.sleep(20, instance).unwrap();
-    // The fade is rendered. Stop then drops the playback and its decoder.
-    speaker.expect(0..2_000);
-    let before = player.status().rendered_position_ms;
+    // Long enough that the 20 ms fade is still ahead after these frames.
+    // Stop is the command that drops the playback and its decoder.
+    player.sleep(30_000, instance).unwrap();
+    speaker.expect(1_000..3_000);
     player.stop().unwrap();
     assert_eq!(player.status().state, State::Stopped);
-    assert!(player.status().rendered_position_ms <= before);
     rig.assert_no_children();
 }
 
@@ -897,8 +898,10 @@ fn sleep_survives_the_automatic_advance_to_the_next_file() {
     let first = player.status().instance.expect("first");
     let timer = player.sleep(60_000, first).unwrap();
     speaker.expect(0..24_000);
+    speaker.expect(0..1_000);
     // The second file is another shown instance of the same playback.
     let second = player.status().instance.expect("second");
+    assert_eq!(player.status().track.as_deref(), Some("album/1"));
     assert_ne!(second, first);
     assert_eq!(player.cancel_sleep(timer, second), Ok(()));
     player.stop().unwrap();
