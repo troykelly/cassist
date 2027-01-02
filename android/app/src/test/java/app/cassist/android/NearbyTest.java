@@ -69,6 +69,9 @@ public final class NearbyTest {
             assertEquals(what, wanted, offers.size());
             if (expected.startsWith("remove")) assertEquals(what, 1, seen);
             if (expected.contains("192.168.77.20")) assertTrue(what, places(offers.get(0)).contains("https://192.168.77.20:8443"));
+            if (what.equals("one Cassist, a new address")) {
+                assertEquals(what, List.of("https://192.168.77.99:8443"), places(offers.get(0)));
+            }
         }
     }
 
