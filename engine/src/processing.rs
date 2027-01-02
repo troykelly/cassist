@@ -262,10 +262,27 @@ impl Plan {
             work: Vec::new(),
             scratch: Box::default(),
         };
-        let mut ports = [None::<Port>; MAX_NODES];
+        // Dormant paths propagate format and permission for validation only.
+        // They never acquire a fabricated source or scratch address.
+        let mut ports = [None::<(Permission, Format, Option<Edge>)>; MAX_NODES];
         let mut sample_rate = None;
         let mut scratch_len = 0;
         let index = |id| specs.binary_search_by_key(&id, |spec| spec.node);
+
+        // Every output is readable, including a bus feeding another output.
+        // Leave missing descriptors to the original forward validation order.
+        let mut live = [false; MAX_NODES];
+        for &node in snapshot.order().iter().rev() {
+            let Ok(i) = index(node) else { continue };
+            if live[i] || snapshot.kind(node) == Some(NodeKind::Output) {
+                live[i] = true;
+                for &input in snapshot.inputs(node).expect("validated topology") {
+                    if let Ok(j) = index(input) {
+                        live[j] = true;
+                    }
+                }
+            }
+        }
 
         for &node in snapshot.order() {
             let i = index(node).map_err(|_| CompileError::Missing(node))?;
@@ -277,14 +294,14 @@ impl Plan {
             let inputs = snapshot.inputs(node).expect("validated topology");
             let port = |id| {
                 let pos = index(id).expect("upstream descriptor already visited");
-                let upstream = ports[pos].expect("upstream port already computed");
-                if upstream.permission != permission {
+                let (scope, format, edge) = ports[pos].expect("upstream port already computed");
+                if scope != permission {
                     return Err(CompileError::Permission(node));
                 }
-                Ok(upstream)
+                Ok((format, edge))
             };
 
-            let (signal, bus) = match (snapshot.kind(node).expect("validated topology"), operation)
+            let (format, edge) = match (snapshot.kind(node).expect("validated topology"), operation)
             {
                 (NodeKind::Source, Operation::Source { format, anchor }) => {
                     if !(1..=MAX_CHANNELS).contains(&usize::from(format.channels)) {
@@ -307,74 +324,75 @@ impl Plan {
                         format,
                         anchor,
                     });
-                    (
-                        Signal {
-                            format,
-                            storage: Storage::Source(slot),
-                        },
-                        None,
-                    )
+                    let signal = Signal {
+                        format,
+                        storage: Storage::Source(slot),
+                    };
+                    (format, Some(Edge { signal, bus: None }))
                 }
                 (NodeKind::Transform, Operation::Gain { gain, map, reuse }) => {
-                    let input = port(inputs[0])?.edge;
+                    let (upstream, input) = port(inputs[0])?;
                     if !gain.is_finite()
                         || !(1..=MAX_CHANNELS).contains(&map.len())
-                        || map
-                            .iter()
-                            .any(|&channel| channel >= input.signal.format.channels)
+                        || map.iter().any(|&channel| channel >= upstream.channels)
                     {
                         return Err(CompileError::Descriptor(node));
                     }
                     let format = Format {
                         channels: map.len() as u8,
-                        ..input.signal.format
+                        ..upstream
                     };
-                    let mut mapping = [0; MAX_CHANNELS];
-                    mapping[..map.len()].copy_from_slice(map);
-                    let kernel = Kernel::Gain {
-                        input,
-                        gain_bits: gain.to_bits(),
-                        map: mapping,
-                    };
-                    (
-                        plan.intern(permission, reuse, format, kernel, &mut scratch_len),
-                        None,
-                    )
+                    let edge = live[i].then(|| {
+                        let mut mapping = [0; MAX_CHANNELS];
+                        mapping[..map.len()].copy_from_slice(map);
+                        let kernel = Kernel::Gain {
+                            input: input.expect("live gain has a live input"),
+                            gain_bits: gain.to_bits(),
+                            map: mapping,
+                        };
+                        let signal =
+                            plan.intern(permission, reuse, format, kernel, &mut scratch_len);
+                        Edge { signal, bus: None }
+                    });
+                    (format, edge)
                 }
                 (NodeKind::Mix, Operation::Mix { reuse }) => {
-                    let format = port(inputs[0])?.edge.signal.format;
-                    let ordered = inputs
-                        .iter()
-                        .map(|&id| {
-                            let edge = port(id)?.edge;
-                            if edge.signal.format != format {
-                                return Err(CompileError::Format(node));
-                            }
-                            Ok(edge)
-                        })
-                        .collect::<Result<Box<[_]>, _>>()?;
-                    (
-                        plan.intern(
+                    let format = port(inputs[0])?.0;
+                    let mut ordered = live[i].then(|| Vec::with_capacity(inputs.len()));
+                    for &id in inputs {
+                        let (other, edge) = port(id)?;
+                        if other != format {
+                            return Err(CompileError::Format(node));
+                        }
+                        if let Some(edges) = &mut ordered {
+                            edges.push(edge.expect("live mix has live inputs"));
+                        }
+                    }
+                    let edge = ordered.map(|edges| {
+                        let signal = plan.intern(
                             permission,
                             reuse,
                             format,
-                            Kernel::Mix(ordered),
+                            Kernel::Mix(edges.into_boxed_slice()),
                             &mut scratch_len,
-                        ),
-                        None,
-                    )
+                        );
+                        Edge { signal, bus: None }
+                    });
+                    (format, edge)
                 }
-                (NodeKind::Output, Operation::Output) => (port(inputs[0])?.edge.signal, Some(node)),
+                (NodeKind::Output, Operation::Output) => {
+                    let (format, input) = port(inputs[0])?;
+                    let signal = input.expect("output has a live input").signal;
+                    let edge = Edge {
+                        signal,
+                        bus: Some(node),
+                    };
+                    plan.taps.push((node, Port { permission, edge }));
+                    (format, Some(edge))
+                }
                 _ => return Err(CompileError::Kind(node)),
             };
-            let port = Port {
-                permission,
-                edge: Edge { signal, bus },
-            };
-            if bus.is_some() {
-                plan.taps.push((node, port));
-            }
-            ports[i] = Some(port);
+            ports[i] = Some((permission, format, edge));
         }
 
         plan.taps.sort_unstable_by_key(|entry| entry.0);
