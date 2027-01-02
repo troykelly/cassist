@@ -119,6 +119,7 @@ fn add(counter: &AtomicU64, amount: u64) {
 
 struct Status {
     settings: Settings,
+    // Generation in the high bits; the low bit commits the wire origin.
     accepted: AtomicU64,
     cursor: AtomicU64,
     close: AtomicBool,
@@ -126,7 +127,8 @@ struct Status {
     refused_frames: AtomicU64,
     silence_frames: AtomicU64,
     skipped_packets: AtomicU64,
-    late_frames: AtomicU64,
+    stale_frames: AtomicU64,
+    skipped_frames: AtomicU64,
     send_errors: AtomicU64,
 }
 impl Control for Status {
@@ -146,7 +148,8 @@ impl Control for Status {
             (Reason::new("frames_refused"), &self.refused_frames),
             (Reason::new("silence_frames"), &self.silence_frames),
             (Reason::new("packets_skipped"), &self.skipped_packets),
-            (Reason::new("frames_late"), &self.late_frames),
+            (Reason::new("frames_late"), &self.stale_frames),
+            (Reason::new("wire_frames_skipped"), &self.skipped_frames),
             (Reason::new("send_errors"), &self.send_errors),
         ] {
             each(Fact::Total {
@@ -178,6 +181,7 @@ struct Stream {
     line: Option<Line>,
     end: u64,
     start: i64,
+    provisional_head: i64,
     anchor: (i64, u64),
     generation: u64,
     blocked: bool,
@@ -201,7 +205,8 @@ fn halves(settings: Settings) -> (Stream, Arc<Status>, Emptier<Entry>) {
         refused_frames: AtomicU64::new(0),
         silence_frames: AtomicU64::new(0),
         skipped_packets: AtomicU64::new(0),
-        late_frames: AtomicU64::new(0),
+        stale_frames: AtomicU64::new(0),
+        skipped_frames: AtomicU64::new(0),
         send_errors: AtomicU64::new(0),
     });
     (
@@ -211,6 +216,7 @@ fn halves(settings: Settings) -> (Stream, Arc<Status>, Emptier<Entry>) {
             line: None,
             end: 0,
             start: 0,
+            provisional_head: 0,
             anchor: (0, 0),
             generation: 0,
             blocked: true,
@@ -242,7 +248,12 @@ impl Stream {
     }
 
     fn limit(&self) -> i64 {
-        self.status.cursor.load(Ordering::Acquire) as i64 + WINDOW as i64
+        let head = if self.status.accepted.load(Ordering::Acquire) & 1 == 0 {
+            self.provisional_head
+        } else {
+            self.status.cursor.load(Ordering::Acquire) as i64
+        };
+        head + WINDOW as i64
     }
 }
 impl Output for Stream {
@@ -268,22 +279,38 @@ impl Output for Stream {
         {
             return false;
         }
-        let wire = self.position(line.due.ns());
+        let mut wire = self.position(line.due.ns());
+        if let Some(old) = self.line.filter(|_| line.first == self.end) {
+            if let Some(projected) = i64::try_from(line.first - old.first)
+                .ok()
+                .and_then(|delta| self.start.checked_add(delta))
+            {
+                let frames = i128::from(projected) - i128::from(self.anchor.0);
+                let expected =
+                    i128::from(self.anchor.1) + frames * 1_000_000_000 / i128::from(RATE);
+                // Even continuation: route the existing frame coordinate,
+                // leaving a small timing correction to the pacer.
+                if (expected - i128::from(line.due.ns())).abs() <= 1_000_000 {
+                    wire = projected;
+                }
+            }
+        }
         if wire >= self.limit() {
             return false;
         }
-        let Some(generation) = self.generation.checked_add(1) else {
+        let Some(generation) = self.generation.checked_add(2) else {
             return false;
         };
         let accepted = self.queue.fill(|entry| {
             entry.line = Some(line);
             entry.wire = wire;
             entry.generation = generation;
-            self.status.accepted.store(generation, Ordering::Release);
+            self.status.accepted.fetch_add(2, Ordering::AcqRel);
             true
         });
         self.blocked = !accepted;
         if accepted {
+            self.provisional_head = self.provisional_head.min(wire);
             self.start = wire;
             self.anchor = (wire, line.due.ns());
             self.line = Some(line);

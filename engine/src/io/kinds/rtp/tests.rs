@@ -124,6 +124,61 @@ fn earlier_replacement_preserves_prefix_and_advances_the_suffix() {
 }
 
 #[test]
+fn earlier_start_before_commit_preserves_all_replacement_pcm() {
+    let (mut out, state, mut read, mut worker) = rig();
+    let planned = BASE + 1_000_000_000;
+    assert!(out.begin(line(0, planned)));
+    assert!(out.write(block(0, planned, &[0.25; 480])));
+    worker.drain(&mut read).unwrap();
+    assert!(poll(&mut worker, &state, BASE / 2).is_empty());
+    assert!(out.begin(line(240, BASE)));
+    assert!(out.write(block(240, BASE, &[-0.5; 480])));
+    assert!(poll(&mut worker, &state, planned + PERIOD).is_empty());
+    worker.drain(&mut read).unwrap();
+    let wire = poll(&mut worker, &state, BASE - state.settings.delay());
+    assert_eq!(Packet::parse(&wire).unwrap().sequence, u16::MAX);
+    assert_eq!(samples(&wire), [-16384; 480]);
+    assert_eq!(state.stale_frames.load(Ordering::Relaxed), 0);
+    assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn earlier_line_during_admitted_send_cannot_reanchor() {
+    let (mut out, state, mut read, mut worker) = rig();
+    let planned = BASE + 1_000_000_000;
+    assert!(out.begin(line(0, planned)));
+    worker.drain(&mut read).unwrap();
+    let at = planned - state.settings.delay();
+    worker
+        .tick(at, &state, |_| {
+            assert!(out.begin(line(240, BASE)));
+            Ok(())
+        })
+        .unwrap();
+    worker.drain(&mut read).unwrap();
+    let wire = poll(&mut worker, &state, at + PERIOD);
+    assert_eq!(Packet::parse(&wire).unwrap().sequence, 0);
+}
+
+#[test]
+fn contiguous_reline_preserves_coordinate_during_small_due_correction() {
+    let (mut out, state, mut read, mut worker) = rig();
+    assert!(out.begin(line(0, BASE)));
+    assert!(out.write(block(0, BASE, &[0.25; 480])));
+    let due = BASE + PERIOD + 100_000;
+    assert!(out.begin(line(240, due)));
+    assert!(out.write(block(240, due, &[-0.5; 480])));
+    worker.drain(&mut read).unwrap();
+    worker.drain(&mut read).unwrap();
+    let at = BASE - state.settings.delay();
+    assert_eq!(samples(&poll(&mut worker, &state, at)), [8192; 480]);
+    assert_eq!(
+        samples(&poll(&mut worker, &state, at + PERIOD + 10_000)),
+        [-16384; 480]
+    );
+}
+
+#[test]
 fn pause_keeps_sending_silence_then_resumes_at_the_new_due() {
     let (mut out, state, mut read, mut worker) = rig();
     assert!(out.begin(line(0, BASE)));
@@ -151,7 +206,7 @@ fn pause_keeps_sending_silence_then_resumes_at_the_new_due() {
         samples(&poll(&mut worker, &state, due - state.settings.delay())),
         [-16384; 480]
     );
-    assert_eq!(state.late_frames.load(Ordering::Relaxed), 0);
+    assert_eq!(state.stale_frames.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -213,7 +268,7 @@ fn gradual_clock_and_owner_glides_do_not_accumulate_phase_error() {
         }
         assert_eq!(state.silence_frames.load(Ordering::Relaxed), 0);
         assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 0);
-        assert_eq!(state.late_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(state.stale_frames.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -255,7 +310,7 @@ fn jitter_recovers_useful_packets_and_counts_stale_input() {
     assert!(out.write(block(240, BASE + PERIOD, &[0.5; 480])));
     worker.drain(&mut read).unwrap();
     assert!(!poll(&mut worker, &state, late + PERIOD).is_empty());
-    assert_eq!(state.late_frames.load(Ordering::Relaxed), 240);
+    assert_eq!(state.stale_frames.load(Ordering::Relaxed), 240);
     assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 0);
 }
 
@@ -284,7 +339,7 @@ fn skip_and_failed_send_consume_wire_positions_without_retries() {
         .unwrap();
     assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 4);
     assert_eq!(state.send_errors.load(Ordering::Relaxed), 1);
-    assert_eq!(state.late_frames.load(Ordering::Relaxed), 960);
+    assert_eq!(state.skipped_frames.load(Ordering::Relaxed), 960);
     assert!(poll(&mut worker, &state, 119_000_000).is_empty());
     let next = poll(&mut worker, &state, 121_500_000);
     assert_eq!(Packet::parse(&next).unwrap().sequence, 4);
