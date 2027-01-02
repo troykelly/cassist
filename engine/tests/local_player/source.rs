@@ -939,6 +939,59 @@ fn a_device_browses_the_server_and_plays_a_book() {
     assert_eq!(fixture.status()["state"], "playing");
 }
 
+#[test]
+fn a_new_place_needs_the_files_of_the_same_length() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.start();
+    let play = |length: Option<u64>, offset: i64, time: u64, copies: usize, first_ms: u64| {
+        fixture.accept(&["stop"]);
+        fixture.wait("silence", Fixture::children_gone);
+        let before = fixture.heard_frames();
+        let duration = offset.max(0) as u64 + length.unwrap_or(7_200);
+        shelf.set(
+            &format!("{BOOK}&include=progress"),
+            json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+                   "media": {"tracks": [{"ino": "10", "title": "one.flac", "mimeType": "audio/flac",
+                       "startOffset": offset, "duration": length}]},
+                   "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
+                       "duration": duration, "progress": 0.4, "currentTime": time,
+                       "lastUpdate": 1, "isFinished": false}}),
+        );
+        let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+        assert!(played, "{stderr}");
+        let asked = shelf.asked.lock().unwrap();
+        let gets = asked
+            .iter()
+            .filter(|path| path.ends_with("/file/10"))
+            .count();
+        assert_eq!(gets, copies);
+        drop(asked);
+        fixture.wait("content", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        let first = fixture.heard(before).into_iter().flatten().next().unwrap();
+        assert_eq!(first / 48, first_ms);
+    };
+    shelf.file("10", answer("200 OK", format!("fLaC {LONG}")));
+    play(Some(6_000), 0, 20, 1, 20_000);
+    play(Some(6_000), 0, 30, 1, 30_000);
+    // Extended in place. The old copy ends before the new position.
+    shelf.file("10", answer("200 OK", "fLaC 345600000"));
+    play(Some(7_200), 0, 6_500, 2, 6_500_000);
+    play(Some(7_200), 1, 6_500, 3, 6_499_000);
+    play(None, 1, 6_500, 4, 6_499_000);
+    play(None, 1, 6_600, 4, 6_599_000);
+    // Zero is a known end, not an unknown length. Invalid timing can still
+    // be copied but must not move the player one second too far into it.
+    play(Some(0), 1, 6_600, 5, 0);
+    play(Some(7_200), -1, 20, 6, 0);
+}
+
 /// At the place that the server has, which this never changes.
 #[test]
 fn a_book_begins_where_the_account_stopped() {
@@ -1484,8 +1537,58 @@ fn a_copied_book_plays_without_the_server() {
     let books = list(&mut device, &libraries[0]["id"]);
     let (copied, _, stderr) = ask(&fixture, &["play", "book-1"]);
     assert!(copied, "{stderr}");
+    fixture.accept(&["stop"]);
+    fixture.wait("silence", Fixture::children_gone);
+    // Restore the old cache name for this item and these files. Its label is
+    // unchanged by the upgrade. A legacy cache requires no migration.
+    let cache = fixture.path("cache");
+    let copy = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .unwrap();
+    let legacy = cache.join("841ea219b0765a045a3a72ac7af03b5b");
+    if copy.path() != legacy {
+        fs::rename(copy.path(), &legacy).unwrap();
+    }
     let there = list(&mut device, &server);
     assert_eq!(titles(&there), ["Already copied", "Stories", "Talks"]);
+
+    // The server now has a place in the second file, but the legacy name does
+    // not certify its timing. It still plays, without that new place.
+    let earlier = list(&mut device, &there[0]["id"]);
+    shelf.set(
+        &format!("{BOOK}&include=progress"),
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": "New edition"}, "tracks": [
+                   {"ino": "11", "title": "one.flac", "mimeType": "audio/flac", "startOffset": 0, "duration": 6000},
+                   {"ino": "12", "title": "two.flac", "mimeType": "audio/flac", "startOffset": 6000, "duration": 6000}]},
+               "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
+                   "duration": 12000, "progress": 0.6, "currentTime": 7200,
+                   "lastUpdate": 1, "isFinished": false}}),
+    );
+    fixture.accept(&["stop"]);
+    fixture.wait("silence", Fixture::children_gone);
+    let before = fixture.heard_frames();
+    assert_eq!(
+        device.ask("localplayer.command", &play(&earlier[0]["id"])),
+        accepted
+    );
+    fixture.wait("the old copy", |fixture| {
+        fixture.heard(before).iter().any(Option::is_some)
+    });
+    assert_eq!(fixture.status()["queuePosition"], 1);
+    assert_eq!(fixture.heard(before).into_iter().flatten().next(), Some(0));
+
+    // The new copy and the named legacy copy can coexist. Give them distinct
+    // use times even on a filesystem with coarse timestamps.
+    fs::File::open(&legacy)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let (copied, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(copied, "{stderr}");
+    assert_eq!(fixture.status()["queuePosition"], 2);
 
     // From now on, it has no answer for anybody.
     for known in shelf.answers.lock().unwrap().values_mut() {
@@ -1494,15 +1597,15 @@ fn a_copied_book_plays_without_the_server() {
     let away = list(&mut device, &server);
     assert_eq!(titles(&away), ["Already copied"]);
     let copies = list(&mut device, &away[0]["id"]);
-    assert_eq!(titles(&copies), ["Either-Or"]);
-    let files = list(&mut device, &copies[0]["id"]);
+    assert_eq!(titles(&copies), ["New edition", "Either-Or"]);
+    let files = list(&mut device, &copies[1]["id"]);
     assert_eq!(titles(&files), ["one", "two"]);
     let reply = device.ask("localplayer.command", &play(&files[1]["id"]));
     assert_eq!(reply, accepted);
     device.until("one file", |shown| {
         shown["track"]["title"] == "two" && shown["queue"].is_null()
     });
-    let reply = device.ask("localplayer.command", &play(&copies[0]["id"]));
+    let reply = device.ask("localplayer.command", &play(&copies[1]["id"]));
     assert_eq!(reply, accepted);
     device.until("all of it", |shown| {
         shown["track"]["title"] == "one" && shown["queue"]["length"] == 2

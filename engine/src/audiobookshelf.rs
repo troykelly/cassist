@@ -476,12 +476,14 @@ impl Client {
         let bytes = self.request(url, None).await?;
         let wire::Files {
             tracks,
+            spans,
             bytes,
             start,
             title,
         } = wire::originals(&bytes, &target)?;
         Ok(Originals {
             tracks,
+            spans,
             bytes,
             start,
             title,
@@ -519,11 +521,17 @@ impl Client {
     }
 }
 
-/// Files to copy, with no position and no progress.
+/// A file's offset in the item and its length, both in seconds when known.
+type FileSpan = (Option<f64>, Option<f64>);
+
+/// Files to copy, optionally with a place to begin playback.
 pub struct Originals<'a> {
     client: &'a Client,
     target: Target,
     tracks: Vec<Track>,
+    /// In track order, item offset and length in seconds, independent of progress.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) spans: Vec<FileSpan>,
     bytes: Option<u64>,
     start: Option<Start>,
     title: Option<String>,
