@@ -47,6 +47,7 @@ public final class NearbyTest {
     @Test public void everySharedExample() throws Exception {
         var examples = WatchJson.list(WatchJson.parse(new String(Files.readAllBytes(Paths.get("../../api/discovery/announcements.json")), StandardCharsets.UTF_8)).get("examples"), 100);
         assertEquals(25, examples.size());
+        int replacements = 0;
         for (Object one : examples) {
             var example = WatchJson.obj(one);
             String what = (String) example.get("what"), expected = (String) example.get("expected");
@@ -71,8 +72,10 @@ public final class NearbyTest {
             if (expected.contains("192.168.77.20")) assertTrue(what, places(offers.get(0)).contains("https://192.168.77.20:8443"));
             if (what.equals("one Cassist, a new address")) {
                 assertEquals(what, List.of("https://192.168.77.99:8443"), places(offers.get(0)));
+                replacements++;
             }
         }
+        assertEquals("replacement fixture count", 1, replacements);
     }
 
     private static List<String> places(Offer offer) { return offer.at().stream().map(one -> one.uri().toString()).toList(); }
