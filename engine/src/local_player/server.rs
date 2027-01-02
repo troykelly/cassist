@@ -286,7 +286,6 @@ impl Shared {
     /// Its tools do not exist, so nothing can be played.
     #[cfg(test)]
     pub(super) fn idle(root: &std::path::Path) -> Arc<Self> {
-        let library = Arc::new(Library::open(root).unwrap());
         let config = super::audio::Config {
             ffmpeg: "/nonexistent".into(),
             sink: super::audio::Sink::Card {
@@ -295,6 +294,15 @@ impl Shared {
             },
             helpers: Default::default(),
         };
+        Self::with_test_tools(root, config)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_tools(
+        root: &std::path::Path,
+        config: super::audio::Config,
+    ) -> Arc<Self> {
+        let library = Arc::new(Library::open(root).unwrap());
         let player = Player::start(config, opener(&library)).unwrap();
         Self::new(library, player, current_user().unwrap(), None, None)
     }
