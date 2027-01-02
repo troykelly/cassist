@@ -31,6 +31,15 @@ test('every page is whole, has one heading and carries nothing that could run or
   }
 });
 
+test('skipping to content marks the section without another tab stop',async()=>{
+  for (const page of all()) {
+    assert.match(page,/<body><a class="skip" href="#main">Skip to content<\/a>/);
+    assert.match(page,/<main id="main" tabindex="-1"[^>]*><p class="section">/);
+  }
+  const css=await readFile(new URL('static/portal.css',import.meta.url),'utf8');
+  assert.match(css,/main:focus-visible>\.section\{outline:2px solid /);
+});
+
 test('each state says what is true and offers the right button',()=>{
   const expect=(name,words,buttons)=>{const page=billingPage(states[name],mark);for (const word of words) assert.ok(text(page).includes(word),`${name}: ${word}`);assert.deepEqual(forms(page),buttons,name);};
   expect('none',['US$40 per year','US$4 per month','Local use is free'],['/billing/buy']);
