@@ -291,8 +291,10 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         code = self.engine.code()
         with patch.object(PairingFile, "get") as storage, patch.object(client, "open_pinned") as connect:
             result = await self.submit(flow, code=code)
-            self.assert_form(result, "discovery_mismatch", {"code": "discovery_mismatch"})
-            self.assertEqual(description(result), "**Player mismatch. Nothing was sent.**\n\n" + normal)
+            self.assert_form(result, "discovery_mismatch", {})
+            self.assertEqual(
+                description(result), "**Player mismatch. This notice may be false. Nothing was sent.**\n\n" + normal
+            )
             self.assertNotIn(code, repr(result))
             corrected_code = self.engine.code(pin=ENVELOPE["spkiSha256"])
             wrong_address = ENVELOPE["origin"]

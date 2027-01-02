@@ -30,7 +30,7 @@
       },
       "discovery_mismatch": {
         "title": "Pair with a discovered Cassist player",
-        "description": "**Player mismatch. Nothing was sent.**\n\nThis notice is unverified. Get the address and one-time code from the music computer, not the notice. Run `{pair_command}` in its terminal. Use the code within 5 minutes.\n\n**Pair manually:** Add integration → Cassist → Set up another instance of Cassist, if asked.\n\nHome Assistant users can see library folder and file names, the title, artist and album playing, and titles from the connected music server.",
+        "description": "**Player mismatch. This notice may be false. Nothing was sent.**\n\nThis notice is unverified. Get the address and one-time code from the music computer, not the notice. Run `{pair_command}` in its terminal. Use the code within 5 minutes.\n\n**Pair manually:** Add integration → Cassist → Set up another instance of Cassist, if asked.\n\nHome Assistant users can see library folder and file names, the title, artist and album playing, and titles from the connected music server.",
         "data": {
           "address": "[%key:component::cassist::config::step::user::data::address%]",
           "code": "[%key:component::cassist::config::step::user::data::code%]"
@@ -82,7 +82,6 @@
       "pairing": "Checking the player, then pairing. Keep this window open."
     },
     "error": {
-      "discovery_mismatch": "The player and the notice do not match. The notice could be false. Nothing was sent. Check the address and code directly on the player, or go to Add integration and choose Cassist.",
       "invalid_address": "This address is not valid. Copy it from the player.",
       "invalid_code": "This code is not complete. Copy all of it and paste it again.",
       "code_refused": "The player did not accept this code. It is wrong, too old or already used. Get a new one with the command above.",

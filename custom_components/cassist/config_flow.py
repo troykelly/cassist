@@ -198,13 +198,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             self._address = "" if pairing is None else pairing.address
         return self._show_fields()
 
-    def _show_fields(self) -> ConfigFlowResult:
+    def _show_fields(self, *, step_id: str | None = None) -> ConfigFlowResult:
         errors, self._errors = self._errors, {}
-        step_id = self._form
-        if step_id == "discovery_pair" and errors.get(_CODE) == "discovery_mismatch":
-            step_id = "discovery_mismatch"
         return self.async_show_form(
-            step_id=step_id,
+            step_id=step_id or self._form,
             data_schema=self.add_suggested_values_to_schema(
                 _SCHEMA, {_ADDRESS: self._address} if self._address else None
             ),
@@ -232,8 +229,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             self._errors[_ADDRESS] = "address_mismatch"
             return self._show_fields()
         if self.source == SOURCE_ZEROCONF and handoff.pin != self._claim:
-            self._errors[_CODE] = "discovery_mismatch"
-            return self._show_fields()
+            return self._show_fields(step_id="discovery_mismatch")
 
         entry = self._entry()
         if self.source in _NEW_ENTRY:
