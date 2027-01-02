@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! RTP and RTSP. Not built yet.
+//! Configured generic L16 multicast output; no RTSP or reference clock.
 use crate::io::Registry;
 
-pub(super) fn register(_: &mut Registry) {}
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod output;
+
+pub(super) fn register(_registry: &mut Registry) {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    _registry.add_output(crate::io::Reason::new("rtp"), output::Kind);
+}
