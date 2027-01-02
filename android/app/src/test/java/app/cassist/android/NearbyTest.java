@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import org.junit.Test;
 
 /** The rules of the search, with FED-IN results: no network and no search of Android is tried here. */
@@ -203,6 +204,53 @@ public final class NearbyTest {
         ears.heard.network(false);
         nearby.start();
         assertEquals(Nearby.State.LOOKING, nearby.state());
+    }
+
+    @Test public void aLostResolveCannotPublishAndItsReplacementStillRuns() {
+        var asked = new ArrayList<String>();
+        var replies = new ArrayList<Consumer<Runnable>>();
+        var published = new ArrayList<String>();
+        var resolves = new NearbyResolves<String>((service, answer) -> {
+            asked.add(service);
+            replies.add(answer);
+        });
+        resolves.found("same", "old");
+        resolves.found("same", "queued-old");
+        resolves.lost("same");
+        resolves.found("same", "replacement");
+        resolves.found("other", "other");
+        assertEquals(List.of("old"), asked);
+
+        replies.get(0).accept(() -> published.add("old"));
+        assertTrue(published.isEmpty());
+        assertEquals(List.of("old", "replacement"), asked);
+        replies.get(0).accept(() -> published.add("duplicate"));
+        replies.get(1).accept(() -> { }); // Replacement resolution failed.
+        assertEquals(List.of("old", "replacement", "other"), asked);
+        replies.get(2).accept(() -> published.add("other"));
+        assertEquals(List.of("other"), published);
+    }
+
+    @Test public void aNewFinderDoesNotWaitForARetiredFindersMissingReply() {
+        var asked = new ArrayList<String>();
+        var replies = new ArrayList<Consumer<Runnable>>();
+        var published = new ArrayList<String>();
+        NearbyResolves.Ask<String> nsd = (service, answer) -> {
+            asked.add(service);
+            replies.add(answer);
+        };
+        var retired = new NearbyResolves<>(nsd);
+        retired.found("old", "old");
+        retired.found("pending", "pending");
+        retired.end();
+        var current = new NearbyResolves<>(nsd);
+        current.found("new", "new");
+        assertEquals(List.of("old", "new"), asked);
+        replies.get(1).accept(() -> published.add("new"));
+        assertEquals(List.of("new"), published);
+        replies.get(0).accept(() -> published.add("old"));
+        assertEquals(List.of("new"), published);
+        assertEquals(List.of("old", "new"), asked);
     }
 
     @Test public void oneDeviceCannotFillThePhone() throws Exception {
