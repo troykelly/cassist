@@ -33,6 +33,20 @@ impl Fixture {
 
     /// Remains active without producing PCM or opening a real sound device.
     pub(crate) fn silent() -> Self {
+        Self::with_decoder("#!/bin/sh\nexec /usr/bin/sleep 60\n")
+    }
+
+    /// A marked first file fails before PCM; the second stays active and silent.
+    pub(crate) fn silent_after_bad_file() -> Self {
+        let fixture = Self::with_decoder(
+            "#!/bin/sh\nif IFS= read -r marker && [ \"$marker\" = bad ]; then exit 1; fi\nexec /usr/bin/sleep 60\n",
+        );
+        fixture.file("album/02-good.flac");
+        fs::write(fixture.library.join("album/01-bad.flac"), "bad\n").unwrap();
+        fixture
+    }
+
+    fn with_decoder(script: &str) -> Self {
         Self::with_tools(|library, tools| {
             let install = |name, script| {
                 let path = tools.join(name);
@@ -43,7 +57,7 @@ impl Fixture {
             Shared::with_test_tools(
                 library,
                 super::audio::Config {
-                    ffmpeg: install("ffmpeg", "#!/bin/sh\nexec /usr/bin/sleep 60\n"),
+                    ffmpeg: install("ffmpeg", script),
                     sink: super::audio::Sink::Card {
                         aplay: install("aplay", "#!/bin/sh\nexec /usr/bin/cat >/dev/null\n"),
                         device: "none".into(),
