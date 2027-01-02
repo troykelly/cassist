@@ -220,6 +220,21 @@ If your browser closed or lost its connection while the player was being added, 
 
 To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
 
+### Pair from a discovery notice
+
+If the player is set to [announce itself](broadcast-mvp.md#discovery) and Home
+Assistant receives the announcement through Zeroconf, you may see an **Unverified**
+card under **Discovered**. The notice can be false. Open it to pair a new player,
+but get the address and code directly from the music computer as above. Home
+Assistant does not use or show the address in the notice. If the player and the
+notice do not match, the form sends nothing; you can still use **Add integration > Cassist**.
+
+If Home Assistant dismisses an unopened notice when the announcement goes away,
+this does not remove anything already paired. Once Home Assistant marks the flow
+as in use, it can still continue with the independent address and code. A notice
+never changes the address of an existing pairing; use **Reconfigure** if a paired player moves. This initial
+support does not validate live discovery across restarts or address changes.
+
 ## Pair again
 
 A pairing stays valid while it is used. It ends about 90 days after the last use, or when you remove it. To change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.

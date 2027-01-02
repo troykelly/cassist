@@ -13,12 +13,16 @@ import logging
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
+from ipaddress import ip_network
 from typing import Any
+from unicodedata import category
 
 import probatio
 from homeassistant.config_entries import (
+    SOURCE_IGNORE,
     SOURCE_RECONFIGURE,
     SOURCE_USER,
+    SOURCE_ZEROCONF,
     ConfigEntry,
     ConfigEntryState,
     ConfigFlow,
@@ -33,6 +37,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from . import client, issues
 from ._local_transport import IdentityMismatch
@@ -66,6 +71,31 @@ _ECHO_LIMIT = 64
 # A browser that disappears tells nobody. After this the flow ends by itself,
 # so that its repair appears.
 _ABANDONED_SECONDS = 1800
+_NEW_ENTRY = {SOURCE_USER, SOURCE_ZEROCONF}
+_SERVICE = "_cassist._tcp.local."
+_HOME_NETWORKS = tuple(
+    ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+_DISCOVERY_RESERVATION = "cassist_pairing_pin"
+
+
+def _discovery_claim(info: ZeroconfServiceInfo) -> str | None:
+    if info.type != _SERVICE or not info.port or not 1 <= info.port <= 65535:
+        return None
+    if not any(address in network for address in info.ip_addresses for network in _HOME_NETWORKS):
+        return None
+    txt = {key.lower(): value for key, value in info.properties.items()}
+    versions = txt.get("protovers")
+    if txt.get("txtvers") != "1" or not isinstance(versions, str) or "1" not in versions.split(","):
+        return None
+    claim = txt.get("id")
+    if not isinstance(claim, str):
+        return None
+    try:
+        client._b64(claim, 32)
+    except ValueError:
+        return None
+    return claim
 
 
 class _NoEvents:
@@ -98,8 +128,42 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._finishing = False
         self._removed = False
         self._cancel_abandoned: CALLBACK_TYPE | None = None
+        self._claim: str | None = None
+        self._touched_pairing = False
 
     # Forms
+
+    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
+        # Never attach untrusted discovery keys to paired entries, even on abort.
+        self.context.pop("discovery_key", None)
+        if (claim := _discovery_claim(discovery_info)) is None:
+            return self.async_abort(reason="invalid_discovery")
+        if existing := self._configured(claim):
+            return self._already_configured(existing)
+        passive_id = f"discovery:{claim}"
+        if existing := self._configured(passive_id):
+            return self._already_configured(existing)
+        if self._peers(passive_id) or self._peers(claim):
+            return self.async_abort(reason="already_in_progress")
+        await self.async_set_unique_id(passive_id, raise_on_progress=False)
+        self._claim = claim
+        name = discovery_info.name.removesuffix(f".{_SERVICE}")[:63]
+        plain = "".join(ch for ch in name if not category(ch).startswith("C") and ch not in "<>&").strip()
+        # Core uses the same flow_title for reauthentication; do not label a
+        # previously paired player's reauthentication notice as unverified.
+        self.context["title_placeholders"] = {"name": f"{plain or TITLE} · Unverified"}
+        self._address = ""
+        return await self.async_step_discovery_pair()
+
+    async def async_step_discovery_pair(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self._async_fields("discovery_pair", user_input)
+
+    async def async_step_ignore(self, user_input: dict[str, Any]) -> ConfigFlowResult:
+        # Core copies the ID from a discovery window. A stale Ignore action
+        # must never create an ignored entry under a real pairing ID.
+        if not str(user_input.get("unique_id", "")).startswith("discovery:"):
+            return self.async_abort(reason="invalid_discovery")
+        return await super().async_step_ignore(user_input)
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self._async_fields("user", user_input)
@@ -161,13 +225,30 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if origin != handoff.origin:
             self._errors[_ADDRESS] = "address_mismatch"
             return self._show_fields()
+        if self.source == SOURCE_ZEROCONF and handoff.pin != self._claim:
+            self._errors[_CODE] = "discovery_mismatch"
+            return self._show_fields()
 
         entry = self._entry()
-        if self.source == SOURCE_USER:
-            if existing := await self.async_set_unique_id(handoff.pin, raise_on_progress=False):
-                return self.async_abort(
-                    reason="already_configured", description_placeholders={"name": existing.title}
+        if self.source in _NEW_ENTRY:
+            if existing := self._configured(handoff.pin):
+                return self._already_configured(existing)
+            if (
+                self._async_in_progress(
+                    include_uninitialized=True, match_context={_DISCOVERY_RESERVATION: handoff.pin}
                 )
+                or any(
+                    SOURCE_ZEROCONF in (self.source, other["context"]["source"])
+                    for other in self._peers(handoff.pin)
+                )
+            ):
+                return self.async_abort(reason="already_in_progress")
+            # Keep Ignore namespaced until creation. No suspension before the
+            # reservation: another submit must see it before any storage or I/O.
+            if self.source == SOURCE_ZEROCONF:
+                self.context[_DISCOVERY_RESERVATION] = handoff.pin
+            else:
+                await self.async_set_unique_id(handoff.pin, raise_on_progress=False)
         elif entry is None:
             raise UnknownEntry
         elif entry.unique_id != handoff.pin:
@@ -176,13 +257,18 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
         # A failure to save raises here: nothing is sent, and Core shows its
         # own error.
-        await self._async_recover()
-        file = PairingFile.get(self.hass)
+        self._touched_pairing = True
         try:
+            await self._async_recover()
+            file = PairingFile.get(self.hass)
             attempt = await file.begin_attempt(entry.title if entry else None, handoff.mark)
         except CodeUsed:
+            await self._release_reservation()
             self._errors[_CODE] = "code_refused"
             return self._show_fields()
+        except (Exception, asyncio.CancelledError):
+            await self._release_reservation()
+            raise
         if self._removed:
             with suppress(StorageFailed):
                 await file.end_attempt(attempt, unsent=True)
@@ -242,6 +328,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._errors[field] = error
         with suppress(StorageFailed):
             await PairingFile.get(self.hass).end_attempt(attempt, unsent=unsent)
+        await self._release_reservation()
         return self._form
 
     def _fail(self, reason: str) -> str:
@@ -315,7 +402,14 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._raise_if_over()
         self._finishing = True
         data = {CONF_PAIRING: self._handle}
-        if self.source == SOURCE_USER:
+        if self.source in _NEW_ENTRY:
+            pin = self.context.get(_DISCOVERY_RESERVATION) if self.source == SOURCE_ZEROCONF else self.unique_id
+            if pin is None:
+                return await self.async_step_failed()
+            if existing := self._configured(pin):
+                return self._already_configured(existing)
+            if self.source == SOURCE_ZEROCONF:
+                await self.async_set_unique_id(pin, raise_on_progress=False)
             return self.async_create_entry(title=TITLE, data=data)
         if (entry := self._entry()) is None:
             return await self.async_step_failed()
@@ -359,7 +453,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._expect_end(False)
         self._ask_again()
         if self._attempt is None:
-            self.hass.async_create_task(self._async_settle(), "cassist pairing file")
+            if self.source not in {SOURCE_ZEROCONF, SOURCE_IGNORE} or self._touched_pairing:
+                self.hass.async_create_task(self._async_settle(), "cassist pairing file")
             return
         if self._in_use():
             return
@@ -377,6 +472,21 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             await PairingFile.get(self.hass).settle()
 
     # Helpers
+
+    def _configured(self, unique_id: str) -> ConfigEntry | None:
+        return self.hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, unique_id)
+
+    def _already_configured(self, entry: ConfigEntry) -> ConfigFlowResult:
+        return self.async_abort(reason="already_configured", description_placeholders={"name": entry.title})
+
+    def _peers(self, unique_id: str) -> list[ConfigFlowResult]:
+        return self._async_in_progress(include_uninitialized=True, match_context={"unique_id": unique_id})
+
+    async def _release_reservation(self) -> None:
+        if self.source == SOURCE_ZEROCONF:
+            self.context.pop(_DISCOVERY_RESERVATION, None)
+        elif self.source == SOURCE_USER:
+            await self.async_set_unique_id(None, raise_on_progress=False)
 
     def _raise_if_over(self) -> None:
         if self._finishing or self._removed:

@@ -7,14 +7,17 @@ import logging
 import tempfile
 import unittest
 from contextlib import suppress
+from ipaddress import ip_address
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant import loader
 from homeassistant.config_entries import (
+    SOURCE_IGNORE,
     SOURCE_RECONFIGURE,
     SOURCE_USER,
+    SOURCE_ZEROCONF,
     ConfigEntries,
     ConfigEntry,
     ConfigEntryDisabler,
@@ -29,6 +32,7 @@ from homeassistant.helpers import (
     issue_registry,
     translation,
 )
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from homeassistant.util.file import WriteError
 
 from custom_components import cassist
@@ -230,6 +234,135 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
 
     # Adding
+
+    def notice(self, *, host="192.168.77.20", pin=None, label="Synthetic Cassist", **txt):
+        address = ip_address(host)
+        service = "_cassist._tcp.local."
+        return ZeroconfServiceInfo(
+            ip_address=address, ip_addresses=[address], port=8443,
+            hostname="synthetic.local.", type=service, name=f"{label}.{service}",
+            properties={"txtvers": "1", "protovers": "1", "id": pin or self.engine.pin, **txt},
+        )
+
+    async def discover(self, notice=None):
+        return await self.flows.async_init(
+            DOMAIN, context={"source": SOURCE_ZEROCONF}, data=notice or self.notice(),
+        )
+
+    async def test_discovery_deduplicates_and_dismisses_without_touching_player_or_storage(self):
+        notice = self.notice(label="Synthetic\u202e Cassist")
+        with patch.object(PairingFile, "get") as storage, patch.object(client, "open_pinned") as connect:
+            flow = await self.discover(notice)
+            self.assertEqual((flow["type"], flow["step_id"]), (FORM, "discovery_pair"))
+            self.assertFalse(any(key.description for key in flow["data_schema"].schema))
+            (progress,) = self.flows.async_progress_by_handler(DOMAIN)
+            self.assertEqual(progress["context"]["title_placeholders"], {"name": "Synthetic Cassist · Unverified"})
+            self.assert_abort(await self.discover(self.notice(host="192.168.77.99")), "already_in_progress")
+            self.flows.async_dismiss_discovery_flows(ZeroconfServiceInfo, lambda info: info.name == notice.name)
+            self.assertFalse(self.flows.async_progress_by_handler(DOMAIN))
+            self.assertIs((await self.discover(self.notice(host="192.168.77.99")))["type"], FORM)
+            await self.hass.async_block_till_done()
+            storage.assert_not_called()
+            connect.assert_not_called()
+        self.assert_clean()
+
+    async def test_discovery_rejects_unsupported_notices(self):
+        for notice in (
+            self.notice(host="127.0.0.1"), self.notice(host="100.64.0.1"),
+            self.notice(host="fe80::1"), self.notice(txtvers="2"),
+            self.notice(protovers="2"), self.notice(pin="A" * 42 + "B"),
+        ):
+            self.assert_abort(await self.discover(notice), "invalid_discovery")
+        self.assert_clean()
+
+    async def test_discovery_mismatch_sends_nothing_and_does_not_block_manual(self):
+        flow = await self.discover(self.notice(pin=ENVELOPE["spkiSha256"]))
+        code = self.engine.code()
+        with patch.object(PairingFile, "get") as storage, patch.object(client, "open_pinned") as connect:
+            result = await self.submit(flow, code=code)
+            self.assert_form(result, "discovery_pair", {"code": "discovery_mismatch"})
+            self.assertNotIn(code, repr(result))
+            self.flows.async_dismiss_discovery_flows(ZeroconfServiceInfo, lambda _: True)
+            self.assertTrue(self.flows.async_progress_by_handler(DOMAIN))
+            storage.assert_not_called()
+            connect.assert_not_called()
+        self.assert_clean()
+        self.assertIs((await self.pair(code=code))["type"], CREATED)
+
+    async def test_discovery_pairs_only_to_the_handoff_address(self):
+        flow = await self.discover(self.notice(host="fd00::1", protovers="2,1"))
+        result = await self.submit(flow)
+        self.assertIs(result["type"], CREATED)
+        entry = result["result"]
+        self.assertEqual(entry.unique_id, self.engine.pin)
+        self.assertFalse(entry.discovery_keys)
+        self.assertEqual(self.engine.pairings, 1)
+        self.assert_abort(await self.discover(self.notice(host="192.168.77.99")), "already_configured")
+        self.assertIs(self.hass.config_entries.async_get_entry(entry.entry_id), entry)
+        self.assertFalse(entry.discovery_keys)
+
+    async def test_ignored_discovery_leaves_manual_pairing_available(self):
+        await self.discover()
+        (progress,) = self.flows.async_progress_by_handler(DOMAIN)
+        ignored = await self.flows.async_init(
+            DOMAIN, context={"source": SOURCE_IGNORE},
+            data={"unique_id": progress["context"]["unique_id"], "title": "Synthetic notice"},
+        )
+        self.assertIs(ignored["type"], CREATED)
+        self.assertEqual(ignored["result"].unique_id, f"discovery:{self.engine.pin}")
+        self.assert_abort(await self.discover(), "already_configured")
+        self.assertEqual((await self.added()).unique_id, self.engine.pin)
+
+    async def test_discovery_reservation_blocks_competing_manual_redemption(self):
+        discovered, manual = await self.discover(), await self.start()
+        self.engine.upgrade = "503"
+        self.assert_form(await self.submit(discovered), "connect", {})
+        self.assert_abort(await self.submit(manual), "already_in_progress")
+        self.assertEqual(self.engine.pairings, 1)
+        self.engine.upgrade = "accept"
+        result = await self.follow(await self.flows.async_configure(discovered["flow_id"], {}))
+        self.assertIs(result["type"], CREATED)
+        self.assertEqual(self.hass.config_entries.async_entries(DOMAIN), [result["result"]])
+
+    async def test_discovery_reserves_before_starting_a_storage_attempt(self):
+        discovered, manual = await self.discover(), await self.start()
+        started, resume = asyncio.Event(), asyncio.Event()
+        begin = self.file.begin_attempt
+
+        async def wait_before_begin(*args):
+            started.set()
+            await resume.wait()
+            return await begin(*args)
+
+        with patch.object(self.file, "begin_attempt", side_effect=wait_before_begin) as attempts:
+            code = self.engine.code()
+            fields = {"address": self.engine.origin, "code": code}
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                first = group.create_task(self.flows.async_configure(discovered["flow_id"], fields.copy()))
+                await started.wait()
+                try:
+                    second = await self.flows.async_configure(manual["flow_id"], fields.copy())
+                    self.assert_abort(second, "already_in_progress")
+                    attempts.assert_called_once()
+                finally:
+                    resume.set()
+            self.assertIs((await self.follow(first.result()))["type"], CREATED)
+        self.assertEqual(self.engine.pairings, 1)
+
+    async def test_manual_reservation_blocks_competing_discovery_redemption(self):
+        discovered, manual = await self.discover(), await self.start()
+        self.engine.upgrade = "503"
+        self.assert_form(await self.submit(manual), "connect", {})
+        self.assert_abort(await self.submit(discovered), "already_in_progress")
+        self.assertEqual(self.engine.pairings, 1)
+
+    async def test_discovery_unsent_failure_releases_reservation(self):
+        flow = await self.discover()
+        code = self.engine.code()
+        with patch.object(client, "open_pinned", side_effect=OSError):
+            self.assert_form(await self.submit(flow, code=code), "discovery_pair", {"address": "cannot_reach"})
+        self.assert_clean()
+        self.assertIs((await self.pair(code=code))["type"], CREATED)
 
     async def test_add(self):
         flow = await self.start()
