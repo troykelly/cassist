@@ -308,6 +308,31 @@ public final class FollowTest {
         assertEquals("one that was busy, its second try, and three others", 5, order.stream().filter(one -> !one.equals(HOME)).count());
     }
 
+    @Test public void aPersonClearsFailurePenaltiesButNotRetryAfter() throws Exception {
+        String waiting = "192.168.77.20", failed = "192.168.77.30";
+        announce.put("busy", offer(ID, waiting));
+        network.put(place(waiting), () -> busy(100));
+        long start = now;
+        round();
+        assertEquals(1, tries(waiting).size());
+
+        ears.heard.says("failed", offer(ID, failed));
+        network.put(place(failed), () -> says(Refusal.NOT_CONFIRMED));
+        now = start + 2_000_000_000L;
+        round();
+        assertEquals(1, tries(failed).size());
+
+        now = start + 20_000_000_000L;
+        follow.person();
+        round();
+        assertEquals("still waiting as asked", 1, tries(waiting).size());
+        assertEquals("failure penalty cleared", 2, tries(failed).size());
+
+        now = start + 100_000_000_000L;
+        round();
+        assertEquals("eligible at Retry-After", 2, tries(waiting).size());
+    }
+
     @Test public void aStoredOneIsLeftAloneAsLongAsItAsked() {
         network.put(HOME, () -> busy(100));
         round();

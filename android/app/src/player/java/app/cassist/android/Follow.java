@@ -108,12 +108,12 @@ final class Follow implements RouterConnection.Connector {
         ears.stop();
     }
 
-    /** A person wants a new try. Then nothing waits ten minutes any more, but at most once in a minute. */
+    /** A person can clear failure penalties once a minute, but not a server's Retry-After. */
     @Override public void person() {
         if (person != null && now() - person < PERSON) return;
         person = now();
         counted.clear();
-        for (var one : tried.values()) if (one.notBefore - one.at > SOON) one.notBefore = one.at + SOON;
+        for (var one : tried.values()) if (!one.free && one.notBefore - one.at > SOON) one.notBefore = one.at + SOON;
     }
 
     private void listen() {
