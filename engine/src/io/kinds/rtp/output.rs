@@ -72,7 +72,7 @@ impl OutputKind for Kind {
         value: &serde_json::Value,
         format: Format,
     ) -> Result<Opened<dyn Output>, Reason> {
-        if format != FORMAT {
+        if format.coding != Coding::Pcm {
             return Err(Reason::new("rtp_format_refused"));
         }
         let (settings, group) = Settings::parse(value)?;
@@ -125,7 +125,8 @@ struct Status {
     ended: AtomicBool,
     refused_frames: AtomicU64,
     silence_frames: AtomicU64,
-    late_packets: AtomicU64,
+    skipped_packets: AtomicU64,
+    late_frames: AtomicU64,
     send_errors: AtomicU64,
 }
 impl Control for Status {
@@ -144,7 +145,8 @@ impl Control for Status {
         for (word, value) in [
             (Reason::new("frames_refused"), &self.refused_frames),
             (Reason::new("silence_frames"), &self.silence_frames),
-            (Reason::new("packets_late"), &self.late_packets),
+            (Reason::new("packets_skipped"), &self.skipped_packets),
+            (Reason::new("frames_late"), &self.late_frames),
             (Reason::new("send_errors"), &self.send_errors),
         ] {
             each(Fact::Total {
@@ -165,7 +167,7 @@ impl Drop for Ending {
 struct Entry {
     line: Option<Line>,
     generation: u64,
-    first: u64,
+    wire: i64,
     due: RawTime,
     frames: usize,
     samples: [f32; MAX_BLOCK_FRAMES * 2],
@@ -175,7 +177,8 @@ struct Stream {
     status: Arc<Status>,
     line: Option<Line>,
     end: u64,
-    origin: u64,
+    start: i64,
+    anchor: (i64, u64),
     generation: u64,
     blocked: bool,
     thread: Option<JoinHandle<()>>,
@@ -184,7 +187,7 @@ fn halves(settings: Settings) -> (Stream, Arc<Status>, Emptier<Entry>) {
     let (filler, consumer) = queue(SLOTS, || Entry {
         line: None,
         generation: 0,
-        first: 0,
+        wire: 0,
         due: RawTime::default(),
         frames: 0,
         samples: [0.; MAX_BLOCK_FRAMES * 2],
@@ -197,7 +200,8 @@ fn halves(settings: Settings) -> (Stream, Arc<Status>, Emptier<Entry>) {
         ended: AtomicBool::new(false),
         refused_frames: AtomicU64::new(0),
         silence_frames: AtomicU64::new(0),
-        late_packets: AtomicU64::new(0),
+        skipped_packets: AtomicU64::new(0),
+        late_frames: AtomicU64::new(0),
         send_errors: AtomicU64::new(0),
     });
     (
@@ -206,7 +210,8 @@ fn halves(settings: Settings) -> (Stream, Arc<Status>, Emptier<Entry>) {
             status: status.clone(),
             line: None,
             end: 0,
-            origin: 0,
+            start: 0,
+            anchor: (0, 0),
             generation: 0,
             blocked: true,
             thread: None,
@@ -224,8 +229,20 @@ impl Drop for Stream {
     }
 }
 impl Stream {
-    fn cursor(&self) -> u64 {
-        self.origin.max(self.status.cursor.load(Ordering::Acquire))
+    // Coordinates belong to a line only. Map a fresh line once, by its time
+    // relative to the most recent timing observation, never by a transport
+    // seek or by rounding every block length independently.
+    fn position(&self, due: u64) -> i64 {
+        if self.line.is_none() {
+            return 0;
+        }
+        let delta = i128::from(due) - i128::from(self.anchor.1);
+        let frames = (delta.abs() * i128::from(RATE) + 500_000_000) / 1_000_000_000;
+        self.anchor.0 + (frames * delta.signum()) as i64
+    }
+
+    fn limit(&self) -> i64 {
+        self.status.cursor.load(Ordering::Acquire) as i64 + WINDOW as i64
     }
 }
 impl Output for Stream {
@@ -251,7 +268,8 @@ impl Output for Stream {
         {
             return false;
         }
-        if self.line.is_some() && line.first.saturating_sub(self.cursor()) >= WINDOW as u64 {
+        let wire = self.position(line.due.ns());
+        if wire >= self.limit() {
             return false;
         }
         let Some(generation) = self.generation.checked_add(1) else {
@@ -259,15 +277,15 @@ impl Output for Stream {
         };
         let accepted = self.queue.fill(|entry| {
             entry.line = Some(line);
+            entry.wire = wire;
             entry.generation = generation;
             self.status.accepted.store(generation, Ordering::Release);
             true
         });
         self.blocked = !accepted;
         if accepted {
-            if self.line.is_none() {
-                self.origin = line.first;
-            }
+            self.start = wire;
+            self.anchor = (wire, line.due.ns());
             self.line = Some(line);
             self.end = line.first;
             self.generation = generation;
@@ -300,19 +318,29 @@ impl Output for Stream {
         {
             return false;
         }
-        if end.saturating_sub(self.cursor()) > WINDOW as u64 {
+        let offset = block.first - self.line.unwrap().first;
+        let Some(wire) = i64::try_from(offset)
+            .ok()
+            .and_then(|n| self.start.checked_add(n))
+        else {
+            return false;
+        };
+        if wire > self.limit() - frames as i64 {
             add(&self.status.refused_frames, frames as u64);
             return false;
         }
         let accepted = self.queue.fill(|entry| {
             entry.line = None;
             entry.generation = self.generation;
-            entry.first = block.first;
+            entry.wire = wire;
             entry.due = block.due;
             entry.frames = frames;
             entry.samples[..samples.len()].copy_from_slice(samples);
             true
         });
+        if accepted {
+            self.anchor = (wire, block.due.ns());
+        }
         self.end = end;
         if !accepted {
             add(&self.status.refused_frames, frames as u64);

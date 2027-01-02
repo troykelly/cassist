@@ -60,7 +60,7 @@ fn samples(bytes: &[u8]) -> Vec<i16> {
 }
 
 #[test]
-fn rejects_settings_and_wrong_pcm_before_opening_a_socket() {
+fn rejects_settings_and_aes3_before_opening_a_socket() {
     let registry = io::Registry::new();
     assert!(registry.outputs().any(|kind| kind == "rtp"));
     let value = config(5004);
@@ -100,20 +100,19 @@ fn refuses_unrepresentable_lines_and_blocks() {
 }
 
 #[test]
-fn earlier_replacement_preserves_prefix_and_silences_the_cut() {
+fn earlier_replacement_preserves_prefix_and_advances_the_suffix() {
     let (mut out, state, mut read, mut worker) = rig();
     assert!(out.begin(line(0, BASE)));
     assert!(out.write(block(0, BASE, &[0.25; 480])));
     assert!(out.begin(line(120, BASE + 2_000_000)));
-    assert!(out.write(block(120, BASE + 2_000_000, &[-0.5; 240])));
+    assert!(out.write(block(120, BASE + 2_000_000, &[-0.5; 288])));
     worker.drain(&mut read).unwrap();
     assert!(poll(&mut worker, &state, 80_000_000).is_empty());
     worker.drain(&mut read).unwrap();
     let wire = poll(&mut worker, &state, 80_000_000);
     let decoded = samples(&wire);
     assert_eq!(&decoded[..192], &[8192; 192]);
-    assert_eq!(&decoded[192..240], &[0; 48]);
-    assert_eq!(&decoded[240..], &[-16384; 240]);
+    assert_eq!(&decoded[192..], &[-16384; 288]);
     assert!(poll(&mut worker, &state, 84_999_999).is_empty());
     let second = poll(&mut worker, &state, 85_000_000);
     let second = Packet::parse(&second).unwrap();
@@ -125,19 +124,97 @@ fn earlier_replacement_preserves_prefix_and_silences_the_cut() {
 }
 
 #[test]
-fn later_line_delays_one_slot_without_restarting_wire_time() {
+fn pause_keeps_sending_silence_then_resumes_at_the_new_due() {
     let (mut out, state, mut read, mut worker) = rig();
     assert!(out.begin(line(0, BASE)));
     assert!(out.write(block(0, BASE, &[0.25; 480])));
-    assert!(out.begin(line(240, BASE + 8_000_000)));
+    worker.drain(&mut read).unwrap();
+    for k in 0..=200u64 {
+        let bytes = poll(
+            &mut worker,
+            &state,
+            BASE - state.settings.delay() + k * PERIOD,
+        );
+        let packet = Packet::parse(&bytes).unwrap();
+        assert_eq!(packet.sequence, u16::MAX.wrapping_add(k as u16));
+        assert_eq!(
+            packet.timestamp,
+            (u32::MAX - 15).wrapping_add(k as u32 * 240)
+        );
+        assert_eq!(samples(&bytes), [if k == 0 { 8192 } else { 0 }; 480]);
+    }
+    let due = BASE + 201 * PERIOD;
+    assert!(out.begin(line(240, due)));
+    assert!(out.write(block(240, due, &[-0.5; 480])));
+    worker.drain(&mut read).unwrap();
+    assert_eq!(
+        samples(&poll(&mut worker, &state, due - state.settings.delay())),
+        [-16384; 480]
+    );
+    assert_eq!(state.late_frames.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn seek_by_frame_count_does_not_change_continuous_audio() {
+    let (mut out, state, mut read, mut worker) = rig();
+    assert!(out.begin(line(0, BASE)));
+    assert!(out.write(block(0, BASE, &[0.25; 960])));
+    assert!(out.begin(line(4800, BASE + PERIOD)));
+    assert!(out.write(block(4800, BASE + PERIOD, &[-0.5; 480])));
     worker.drain(&mut read).unwrap();
     worker.drain(&mut read).unwrap();
     assert_eq!(samples(&poll(&mut worker, &state, 80_000_000)), [8192; 480]);
-    assert!(poll(&mut worker, &state, 85_000_000).is_empty());
-    let bytes = poll(&mut worker, &state, 88_000_000);
-    let packet = Packet::parse(&bytes).unwrap();
-    assert_eq!((packet.sequence, packet.timestamp), (0, 224));
-    assert!(packet.payload.iter().all(|&byte| byte == 0));
+    assert_eq!(
+        samples(&poll(&mut worker, &state, 85_000_000)),
+        [-16384; 480]
+    );
+}
+
+#[test]
+fn gradual_clock_and_owner_glides_do_not_accumulate_phase_error() {
+    // Two minutes in each direction, far beyond the ring and transport lead.
+    // Split packets across blocks to expose cumulative integer rounding.
+    for ppm in [-950i64, -900, -50, 50, 900, 950] {
+        let (mut out, state, mut read, mut worker) = rig();
+        assert!(out.begin(line(0, BASE)));
+        let due = |frame: u64| {
+            BASE + (i128::from(frame) * i128::from(1_000_000 + ppm) * 1000 / i128::from(RATE))
+                as u64
+        };
+        for k in 0..24_000u64 {
+            let first = k * 240;
+            assert!(out.write(block(first, due(first), &[0.25; 226])));
+            assert!(out.write(block(first + 113, due(first + 113), &[-0.5; 254])));
+            worker.drain(&mut read).unwrap();
+            let at = due(first) - state.settings.delay();
+            let mut seen = false;
+            worker
+                .tick(at - 1, &state, |_| panic!("early at {k}"))
+                .unwrap();
+            worker
+                .tick(at, &state, |bytes| {
+                    let packet = Packet::parse(bytes).unwrap();
+                    assert_eq!(packet.sequence, u16::MAX.wrapping_add(k as u16));
+                    assert!(packet.payload[..452]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|x| *x == [32, 0]));
+                    assert!(packet.payload[452..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|x| *x == [192, 0]));
+                    seen = true;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(seen, "{ppm} ppm at {k}");
+        }
+        assert_eq!(state.silence_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 0);
+        assert_eq!(state.late_frames.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]
@@ -145,7 +222,11 @@ fn full_queue_refuses_whole_blocks_and_retries_begin() {
     let (mut out, state, mut read, mut worker) = rig();
     assert!(out.begin(line(0, BASE)));
     for i in 0..SLOTS - 1 {
-        assert!(out.write(block(i as u64, BASE, &[0.25, -0.5])));
+        assert!(out.write(block(
+            i as u64,
+            BASE + frame_ns(i as u64).unwrap(),
+            &[0.25, -0.5]
+        )));
     }
     assert!(!out.write(block(7, BASE, &[0.5; 4])));
     assert_eq!(state.refused_frames.load(Ordering::Relaxed), 2);
@@ -162,21 +243,50 @@ fn full_queue_refuses_whole_blocks_and_retries_begin() {
 }
 
 #[test]
+fn jitter_recovers_useful_packets_and_counts_stale_input() {
+    let (mut out, state, mut read, mut worker) = rig();
+    assert!(out.begin(line(0, BASE)));
+    assert!(out.write(block(0, BASE, &[0.25; 480])));
+    worker.drain(&mut read).unwrap();
+    let late = BASE - state.settings.delay() + PERIOD + 1;
+    assert_eq!(samples(&poll(&mut worker, &state, late)), [8192; 480]);
+    assert!(poll(&mut worker, &state, late + PERIOD / 2 - 1).is_empty());
+    assert!(!poll(&mut worker, &state, late + PERIOD / 2).is_empty());
+    assert!(out.write(block(240, BASE + PERIOD, &[0.5; 480])));
+    worker.drain(&mut read).unwrap();
+    assert!(!poll(&mut worker, &state, late + PERIOD).is_empty());
+    assert_eq!(state.late_frames.load(Ordering::Relaxed), 240);
+    assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn playout_expiry_includes_the_latest_phase_observation() {
+    let (mut out, state, mut read, mut worker) = rig();
+    assert!(out.begin(line(0, BASE)));
+    assert!(out.write(block(240, BASE + PERIOD + 4_500, &[0.25; 480])));
+    worker.drain(&mut read).unwrap();
+    let wire = poll(&mut worker, &state, BASE + PERIOD + 4_500);
+    assert_eq!(samples(&wire), [8192; 480]);
+    assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn skip_and_failed_send_consume_wire_positions_without_retries() {
     let (mut out, state, mut read, mut worker) = rig();
     assert!(out.begin(line(0, BASE)));
     worker.drain(&mut read).unwrap();
     worker
-        .tick(100_000_000, &state, |wire| {
+        .tick(119_000_000, &state, |wire| {
             let p = Packet::parse(wire).unwrap();
             assert_eq!((p.sequence, p.timestamp), (3, 944));
             Err(std::io::ErrorKind::WouldBlock.into())
         })
         .unwrap();
-    assert_eq!(state.late_packets.load(Ordering::Relaxed), 4);
+    assert_eq!(state.skipped_packets.load(Ordering::Relaxed), 4);
     assert_eq!(state.send_errors.load(Ordering::Relaxed), 1);
-    assert!(poll(&mut worker, &state, 100_000_000).is_empty());
-    let next = poll(&mut worker, &state, 105_000_000);
+    assert_eq!(state.late_frames.load(Ordering::Relaxed), 960);
+    assert!(poll(&mut worker, &state, 119_000_000).is_empty());
+    let next = poll(&mut worker, &state, 121_500_000);
     assert_eq!(Packet::parse(&next).unwrap().sequence, 4);
 }
 
@@ -216,7 +326,18 @@ fn registry_output_on_isolated_loopback() {
     let Opened {
         mut stream,
         control,
-    } = registry.open_output("rtp", &value, FORMAT).unwrap();
+    } = registry
+        .open_output(
+            "rtp",
+            &value,
+            Format {
+                rate: NonZeroU32::new(44_100).unwrap(),
+                channels: NonZeroU16::new(1).unwrap(),
+                ..FORMAT
+            },
+        )
+        .unwrap();
+    assert_eq!(stream.format(), Some(FORMAT));
     let due = RawTime::now().after(100_000_000).ns();
     assert!(stream.begin(line(10, due)));
     let pcm: Vec<_> = (0..240).flat_map(|_| [0.25, -0.5]).collect();
