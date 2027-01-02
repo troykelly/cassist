@@ -39,15 +39,19 @@ impl Lan {
         }
     }
 
+    fn end(&self, who: usize) -> SocketAddr {
+        SocketAddr::new(self.cores[who].places[0].addresses[0].0, super::super::PORT)
+    }
+
     fn deliver(&mut self, from: usize, out: Vec<Outgoing>) {
         for sent in out {
             self.messages += 1;
             assert!(self.messages < 10_000, "a storm of messages");
             let bytes = sent.message.write();
             assert!(bytes.len() <= MAX_MESSAGE);
-            let source = SocketAddr::from(([192, 0, 2, from as u8 + 1], super::super::PORT));
+            let source = self.end(from);
             for to in 0..self.cores.len() {
-                let address = SocketAddr::from(([192, 0, 2, to as u8 + 1], super::super::PORT));
+                let address = self.end(to);
                 if sent.to != To::Group && sent.to != To::One(address) {
                     continue;
                 }
@@ -113,6 +117,54 @@ fn found_changed_and_gone() {
     lan.deliver(0, out);
     lan.run(7_500);
     assert!(lan.cores[1].found(all).is_empty());
+}
+
+#[test]
+fn the_same_cassist_replaces_its_address_before_the_records_expire() {
+    let fingerprint = "A".repeat(43);
+    let cassist = |port| Service {
+        name: "Cassist".into(),
+        kind: "_cassist._tcp".into(),
+        subtypes: Vec::new(),
+        port,
+        txt: vec![
+            ("txtvers".into(), "1".into()),
+            ("id".into(), fingerprint.clone()),
+            ("protovers".into(), "1".into()),
+        ],
+    };
+    let mut lan = Lan::new(&["a", "b"]);
+    lan.cores[0].advertise(cassist(8443), 0);
+    let browse = lan.cores[1].browse("_cassist._tcp", None, 0);
+    lan.run(5_000);
+    let first = &lan.cores[1].found(browse)[0];
+    assert_eq!(
+        (first.port, first.addresses.as_slice(), first.txt("id")),
+        (
+            8443,
+            [IpAddr::from([192, 0, 2, 1])].as_slice(),
+            Some(fingerprint.as_str())
+        )
+    );
+    assert_eq!(first.txt("txtvers"), Some("1"));
+    assert_eq!(first.txt("protovers"), Some("1"));
+    // The same host moves. Both goodbyes are dropped on purpose, so the old
+    // address ends only when the new flush replaces it. Probing starts after
+    // less than one interval, then takes PROBES intervals.
+    lan.cores[0].set_places(vec![place(1, 9)], lan.now, &mut Vec::new());
+    let id = lan.cores[0].adverts[0].id;
+    lan.cores[0].withdraw(id, lan.now, &mut Vec::new());
+    lan.cores[0].advertise(cassist(8444), lan.now);
+    let probed = (1 + u64::from(PROBES)) * PROBE_MS;
+    lan.run(lan.now + probed + SECOND + 1);
+    let found = lan.cores[1].found(browse);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].port, found[0].addresses.as_slice()),
+        (8444, [IpAddr::from([192, 0, 2, 9])].as_slice())
+    );
+    assert_eq!(found[0].txt("id"), Some(fingerprint.as_str()));
+    assert!(lan.now < 5_000 + u64::from(HOST_TTL) * SECOND);
 }
 
 #[test]
