@@ -517,6 +517,8 @@ impl ProcessingRender {
             || !self.matches_control(control, basis.domain)
             || self.current.snapshot.revision() != basis.revision
             || self.current.plan.revision() != basis.revision
+            // Unscheduled branches are still part of the authorized topology.
+            || self.current.snapshot.order().len() != 2
             || !self.current.plan.is_direct_route(
                 basis.source,
                 basis.tap,
@@ -756,4 +758,43 @@ fn live_reanchor_is_bound_to_the_visible_plan_and_keeps_its_descriptor() {
     assert!(!render.clear_live_reanchor(binding, next));
     assert_eq!(render.effective_anchor(binding), None);
     assert_eq!(render.effective_anchor(replacement), Some(anchor));
+
+    // A dormant gain has no scheduled work but this is not a direct-only graph.
+    let gain = NodeId(3);
+    control
+        .submit(
+            2,
+            &[
+                Change::Add(gain, NodeKind::Transform),
+                Change::Connect(source, gain),
+            ],
+            &[
+                specs[0],
+                specs[1],
+                Spec {
+                    node: gain,
+                    permission,
+                    operation: Operation::Gain {
+                        gain: 1.0,
+                        map: &[0],
+                        reuse: crate::processing::Reuse::Stateless,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    let block = render.begin_block();
+    assert_eq!(block.stats().kernels, 0);
+    let binding = block.sources()[0].binding;
+    assert!(render
+        .prepare_live_reanchor(
+            &control,
+            LiveAnchorBasis {
+                revision: 3,
+                binding,
+                ..basis
+            },
+            next
+        )
+        .is_none());
 }

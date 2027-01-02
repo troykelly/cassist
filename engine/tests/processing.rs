@@ -72,6 +72,98 @@ fn branches(transforms: &[Spec<'_>], max_frames: usize) -> Plan {
 }
 
 #[test]
+fn removing_and_restoring_taps_schedules_only_their_ancestors() {
+    use cassist_engine::graph::{processing_graph, ProcessingSubmitError};
+
+    let (mut control, mut render) = processing_graph(DOMAIN, 48).unwrap();
+    let [isolated, a, b, mix, left, right, sum] = [2, 3, 4, 5, 6, 7, 8].map(NodeId);
+    let mut changes = vec![Add(SOURCE, Source)];
+    for node in [isolated, a, b] {
+        changes.extend([Add(node, Transform), Connect(SOURCE, node)]);
+    }
+    changes.extend([Add(mix, Mix), Connect(isolated, mix), Connect(SOURCE, mix)]);
+    for (from, tap) in [(a, left), (b, right), (mix, sum)] {
+        changes.extend([Add(tap, Output), Connect(from, tap)]);
+    }
+    let specs = [
+        source(SOURCE, SCOPE, 500),
+        gain(isolated, 0.25, &[0, 1], Reuse::Isolated),
+        gain(a, 0.5, &[0, 1], Reuse::Stateless),
+        gain(b, 0.5, &[0, 1], Reuse::Stateless),
+        Spec {
+            node: mix,
+            permission: SCOPE,
+            operation: Operation::Mix {
+                reuse: Reuse::Stateless,
+            },
+        },
+        output(left, SCOPE),
+        output(right, SCOPE),
+        output(sum, SCOPE),
+    ];
+    let mut check = |revision, kernels, shared, summed: bool| {
+        let block = render.begin_block();
+        assert_eq!(block.snapshot().revision(), revision);
+        assert_eq!(
+            block.stats(),
+            Stats {
+                kernels,
+                scratch_bytes: kernels * 48 * 2 * size_of::<f32>()
+            }
+        );
+        assert_eq!(block.sources().len(), 1);
+        let inputs = [Input {
+            binding: block.sources()[0].binding,
+            epoch: 12,
+            start_frame: 500,
+            samples: &[0.5; 96],
+        }];
+        let pcm = block.render(100, 48, &inputs).unwrap();
+        if shared {
+            let first = pcm.output(SCOPE, left).unwrap();
+            assert_eq!(first, &[0.25; 96]);
+            assert_eq!(first.as_ptr(), pcm.output(SCOPE, right).unwrap().as_ptr());
+        } else {
+            assert!(pcm.output(SCOPE, left).is_none());
+            assert!(pcm.output(SCOPE, right).is_none());
+        }
+        assert_eq!(pcm.output(SCOPE, sum), summed.then_some(&[0.625; 96][..]));
+    };
+    assert_eq!(control.submit(0, &changes, &specs), Ok(1));
+    check(1, 3, true, true);
+    assert_eq!(control.submit(1, &[Remove(sum)], &specs[..7]), Ok(2));
+    // Even dormant transforms and mixes must validate before publication.
+    let mut invalid = specs;
+    invalid[1] = gain(isolated, 1.0, &[2], Reuse::Isolated);
+    assert_eq!(
+        control.submit(2, &[], &invalid[..7]),
+        Err(ProcessingSubmitError::Compile(CompileError::Descriptor(
+            isolated
+        )))
+    );
+    invalid[1] = gain(isolated, 1.0, &[0], Reuse::Isolated);
+    assert_eq!(
+        control.submit(2, &[], &invalid[..7]),
+        Err(ProcessingSubmitError::Compile(CompileError::Format(mix)))
+    );
+    check(2, 1, true, false);
+    assert_eq!(
+        control.submit(2, &[Remove(left), Remove(right)], &specs[..5]),
+        Ok(3)
+    );
+    check(3, 0, false, false);
+    assert_eq!(
+        control.submit(
+            3,
+            &[Add(sum, Output), Connect(mix, sum)],
+            &[&specs[..5], &specs[7..]].concat()
+        ),
+        Ok(4)
+    );
+    check(4, 2, false, true);
+}
+
+#[test]
 fn compatible_fanout_reuses_pcm_and_separates_map_format_parameter_and_state() {
     let continuity = Reuse::Continuity(1);
     let mut plan = branches(
