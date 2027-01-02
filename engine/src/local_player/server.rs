@@ -932,7 +932,16 @@ async fn execute(
         Request::Play { path, start } => {
             // If this wait is given up, the choice is dropped, not played late.
             let chosen = choose(shared, path, start).ok_or("library_busy")?;
-            let chosen = chosen.await.unwrap_or(Err("server_io"))?;
+            let chosen = match chosen.await.map_err(|_| "server_io")? {
+                Ok(chosen) => chosen,
+                Err((error, listing)) => {
+                    return Ok(Response {
+                        error: Some(error.to_owned()),
+                        listing,
+                        ..Response::default()
+                    });
+                }
+            };
             let (command, left_out) = chosen.take();
             listing = left_out;
             command
@@ -1030,15 +1039,21 @@ impl Drop for Chosen {
     }
 }
 
+type PlayChoice = Result<Chosen, (&'static str, Option<Listing>)>;
+
 /// Whoever awaits this hands the result over, and nobody else can. So a `play`
 /// that was given up never starts, however late storage answers.
 fn choose(
     shared: &Arc<Shared>,
     path: String,
     start: Option<(usize, u64)>,
-) -> Option<oneshot::Receiver<Result<Chosen, &'static str>>> {
+) -> Option<oneshot::Receiver<PlayChoice>> {
     shared.call_storage(move |shared, slot| {
-        let (command, listing) = match shared.library.select(&path)? {
+        let mut refused_listing = None;
+        let selection = shared
+            .library
+            .select_with_warnings(&path, &mut refused_listing);
+        let (command, listing) = match selection.map_err(|error| (error, refused_listing))? {
             Selection::Track(track) => (Command::Play(track), None),
             Selection::Folder(mut folder, left_out) => {
                 folder.begin_at(start);
