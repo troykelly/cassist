@@ -1147,6 +1147,61 @@ fn cancel_during_the_fade_ramps_back_to_unity() {
     rig.assert_no_children();
 }
 
+/// The first fade has already reached half gain. A replacement must recover
+/// for 960 frames before its own 960-frame fade can start.
+#[test]
+fn replacing_an_active_fade_at_forty_ms_recovers_then_fades() {
+    let mut fade = gated_fade();
+    let raw = drain_until_192(&mut fade.speaker, &fade.player);
+    let replacement = fade.player.sleep(40, fade.instance).expect("replacement");
+    assert_ne!(replacement, fade.timer);
+    assert_eq!(
+        fade.player.cancel_sleep(fade.timer, fade.instance),
+        Err(Error::SleepStale)
+    );
+    check_gated_deadline(fade, raw, 11_136);
+}
+
+#[test]
+fn refusing_a_thirty_nine_ms_replacement_preserves_the_active_fade() {
+    let mut fade = gated_fade();
+    let raw = drain_until_192(&mut fade.speaker, &fade.player);
+    assert_eq!(
+        fade.player.sleep(39, fade.instance),
+        Err(Error::SleepRefused)
+    );
+    check_gated_deadline(fade, raw, 9_696);
+}
+
+fn check_gated_deadline(mut fade: GatedFade, mut raw: Vec<(i16, i16)>, deadline: usize) {
+    // Only release the remaining PCM after the owner has answered every order.
+    fs::write(fade.rig.0.join("decoder-go"), b"\n").unwrap();
+    raw.extend(drain_raw_until(
+        &mut fade.speaker,
+        &fade.player,
+        State::Stopped,
+        deadline - raw.len(),
+    ));
+    assert_eq!(raw.len(), deadline);
+    let fade_at = deadline - 960;
+    for (index, &pair) in raw.iter().enumerate() {
+        let expected = if index < 8_736 {
+            16_384
+        } else if index < 9_216 {
+            faded_sample(index as u64, 8_736, 0.5)
+        } else if index < fade_at {
+            let gain = 0.5 + (index - 9_216) as f32 * 0.5 / 960.0;
+            (0.5 * gain * 32_768.0).round() as i16
+        } else {
+            faded_sample(index as u64, fade_at as u64, 0.5)
+        };
+        assert_eq!(pair, (expected, expected), "stereo frame {index}");
+    }
+    assert_eq!(fade.player.status().state, State::Stopped);
+    assert_eq!(fade.player.status().error, None);
+    fade.rig.assert_no_children();
+}
+
 /// Stop while the first decoder is still gated, so its recovery has not been
 /// played out. The old speaker is dropped. The new file's gate is opened at
 /// once. The first part is 10 000 input frames, but only 9 216 are rendered

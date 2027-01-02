@@ -311,6 +311,38 @@ fn copies_one_episode() {
 }
 
 #[test]
+fn copies_wav_originals_with_explicit_wav_mime_types() {
+    let shelf = Shelf::open();
+    let fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    // One silent 48 kHz, 16-bit mono PCM frame in a complete WAV.
+    let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    for (folder, mime) in [
+        ("mpeg", "audio/mpeg"),
+        ("wav", "audio/wav"),
+        ("x-wav", "audio/x-wav"),
+    ] {
+        shelf.book(&[("11", "a.wav", mime)]);
+        shelf.file("11", answer("200 OK", wav.to_vec()));
+        let (copied, _, stderr) = fetch(&fixture, folder);
+        assert!(copied, "{mime}: {stderr}");
+        assert_eq!(
+            fs::read(fixture.path("library").join(folder).join("1 a.wav")).unwrap(),
+            wav
+        );
+    }
+
+    let mut avi = wav.to_vec();
+    avi[8..12].copy_from_slice(b"AVI ");
+    shelf.book(&[("11", "a.wav", "audio/wav")]);
+    shelf.file("11", answer("200 OK", avi));
+    let (copied, _, stderr) = fetch(&fixture, "not-wav");
+    assert!(!copied && stderr.contains("cannot play"), "{stderr}");
+    assert!(!fixture.path("library/not-wav").exists());
+    assert_eq!(fs::read_dir(fixture.path("library")).unwrap().count(), 3);
+}
+
+#[test]
 fn a_failed_copy_leaves_nothing() {
     let shelf = Shelf::open();
     let fixture = Fixture::idle();
