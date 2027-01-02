@@ -15,6 +15,13 @@ encoder, transport, sink queue or clock.
   separate graphs, or a removed and reused node ID. No scratch, state or cached
   output survives from another plan. This is conservative: the caller rebinds
   sources even on an unrelated edit.
+- Before scheduling, walk backwards from every output, including buses that feed
+  other outputs. Only gains and mixes reaching a tap get kernels and PCM scratch.
+  Removing the last tap leaves the upstream topology editable, with no scheduled
+  arithmetic. All descriptors, edges and source inputs still validate in their
+  original order. A dormant branch cannot turn a larger graph into a direct-only
+  route. The reverse pass uses one flag per node on the control thread, with at
+  most 128 nodes and 512 input edges; render does no reachability checks.
 - Within one plan and domain, compare the kernel, exact gain bits, output format,
   channel map, ordered upstream edge identities, permission class and reuse policy.
   A source edge names its bound input slot; a processing edge names its canonical
