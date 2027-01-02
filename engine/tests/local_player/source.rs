@@ -949,11 +949,14 @@ fn a_book_begins_where_the_account_stopped() {
     let cache = fixture.path("cache").to_str().unwrap().to_owned();
     fixture.options.extend(["--source-cache".into(), cache]);
     fixture.start();
-    // 6,000 seconds each, as the files themselves have it.
-    let tracks: Vec<_> = (0..3)
-        .map(|index| {
+    // Leave a little extra synthetic PCM in the final file so a wrong near-end
+    // resume stays observable instead of racing the end of playback.
+    let tracks: Vec<_> = [(0.0, 6_000.0), (6_000.0, 6_000.2), (12_000.2, 5_989.8)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, duration))| {
             json!({"ino": format!("1{index}"), "title": format!("{index}.flac"),
-                   "mimeType": "audio/flac", "startOffset": index * 6_000, "duration": 6_000})
+                   "mimeType": "audio/flac", "startOffset": start, "duration": duration})
         })
         .collect();
     for index in 0..3 {
@@ -968,7 +971,7 @@ fn a_book_begins_where_the_account_stopped() {
             json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
                    "media": {"tracks": tracks},
                    "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
-                       "duration": 18_000, "progress": 0.4, "currentTime": time,
+                       "duration": 17_990, "progress": 0.4, "currentTime": time,
                        "lastUpdate": 1, "isFinished": finished}}),
         );
     };
@@ -999,6 +1002,8 @@ fn a_book_begins_where_the_account_stopped() {
         status["queuePosition"] == 3 && status["renderedPositionMs"].as_u64() < Some(1_000_000)
     });
     stopped_at(7_234.5, true);
+    assert_eq!(play(&[]), (1, 0));
+    stopped_at(17_990.0, false);
     assert_eq!(play(&[]), (1, 0));
     let asked = shelf.asked.lock().unwrap().clone();
     assert!(asked.iter().all(|path| !path.contains("/me/")));

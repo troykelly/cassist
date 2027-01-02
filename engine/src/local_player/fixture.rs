@@ -9,6 +9,7 @@ use super::{
 };
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{mpsc, Arc},
     time::Duration,
@@ -27,11 +28,38 @@ impl Fixture {
     /// Not to be called inside a runtime: finding the current user makes and
     /// drops one, which Tokio refuses there.
     pub(crate) fn new() -> Self {
+        Self::with_tools(|library, _| Shared::idle(library))
+    }
+
+    /// Remains active without producing PCM or opening a real sound device.
+    pub(crate) fn silent() -> Self {
+        Self::with_tools(|library, tools| {
+            let install = |name, script| {
+                let path = tools.join(name);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                path
+            };
+            Shared::with_test_tools(
+                library,
+                super::audio::Config {
+                    ffmpeg: install("ffmpeg", "#!/bin/sh\nexec /usr/bin/sleep 60\n"),
+                    sink: super::audio::Sink::Card {
+                        aplay: install("aplay", "#!/bin/sh\nexec /usr/bin/cat >/dev/null\n"),
+                        device: "none".into(),
+                    },
+                    helpers: Default::default(),
+                },
+            )
+        })
+    }
+
+    fn with_tools(start: impl FnOnce(&std::path::Path, &std::path::Path) -> Arc<Shared>) -> Self {
         let scratch = Scratch::new();
         let library = scratch.0.join("library");
         fs::create_dir(&library).unwrap();
         Self {
-            shared: Shared::idle(&library),
+            shared: start(&library, &scratch.0),
             library,
             _scratch: scratch,
         }
