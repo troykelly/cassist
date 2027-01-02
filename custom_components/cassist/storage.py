@@ -19,6 +19,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
+from homeassistant.config_entries import SOURCE_IGNORE
 from homeassistant.config_entries import STORAGE_KEY as ENTRIES_KEY
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.storage import STORAGE_DIR, Store
@@ -443,7 +444,7 @@ class PairingFile:
             _, none_saved = await self._saved_entries()
             unneeded = (
                 none_saved and not self._open
-                and not self._hass.config_entries.async_entries(DOMAIN)
+                and not self._hass.config_entries.async_entries(DOMAIN, include_ignore=False)
             )
             if unneeded:
                 await run(_move_unusable, self._store.path)
@@ -653,7 +654,10 @@ def _read_entries(path: str) -> tuple[set[str] | None, bool]:
             _sync(file.fileno())
             entries = json.loads(file.read())["data"]["entries"]
         _sync_folder(path)
-        ours = [entry["data"] for entry in entries if entry["domain"] == DOMAIN]
+        ours = [
+            entry["data"] for entry in entries
+            if entry["domain"] == DOMAIN and entry.get("source") != SOURCE_IGNORE
+        ]
         found = {data[CONF_PAIRING] for data in ours if data.get(CONF_PAIRING) is not None}
         if not all(isinstance(handle, str) for handle in found):
             return None, False

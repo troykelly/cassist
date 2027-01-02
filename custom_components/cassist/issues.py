@@ -40,7 +40,7 @@ def used_handles(hass: HomeAssistant) -> set[str] | None:
     Never keep the result: a flow can add an entry at any time.
     """
     used = set()
-    for entry in hass.config_entries.async_entries(DOMAIN):
+    for entry in hass.config_entries.async_entries(DOMAIN, include_ignore=False):
         if not entry.data:
             continue  # the older kind, which has no saved pairing
         handle = entry.data.get(CONF_PAIRING)
