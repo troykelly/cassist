@@ -124,7 +124,8 @@ final class Follow implements RouterConnection.Connector {
             @Override public void network(boolean there) { if (!old() && !there) offers.clear(); }
             @Override public void says(String service, Offer offer) {
                 if (old()) return;
-                if (offer != null && offer.id().equals(id)) offers.put(service, offer); else offers.remove(service);
+                if (offer == null || !offer.id().equals(id)) offers.remove(service);
+                else if (offers.size() < Nearby.MOST || offers.containsKey(service)) offers.put(service, offer);
             }
             @Override public void gone(String service) { if (!old()) offers.remove(service); }
         });
