@@ -1104,6 +1104,50 @@ fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
 }
 
 #[test]
+fn revoking_a_paired_watch_does_not_stop_the_other_controllers_music() {
+    use futures_util::StreamExt as _;
+    use serde_json::json;
+
+    let library = crate::local_player::fixture::Fixture::silent();
+    library.file("synthetic.flac");
+    let real = RealPlayer::with_fixture(library);
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let first = pair(&service, &player(&service));
+    let id = service.paired_controllers().unwrap()[0].controller_id;
+    let second = pair(&service, &player(&service));
+    real.run(async {
+        let mut a = player_socket(&service, &fixture, &first).await;
+        assert_eq!(start_watch(&mut a, 1).await["state"], "stopped");
+        ask(&mut a, 2, "localplayer.browse", json!({})).await;
+        let list = answer(&mut a).await;
+        let item = &list["body"]["items"][0];
+        assert_eq!(item["title"], "synthetic");
+        let play = json!({"kind":"play","id":item["id"]});
+        ask(&mut a, 3, "localplayer.command", play).await;
+        let playing = outcome_and_state(&mut a, 3, "playing").await;
+        let instance = playing["track"]["trackInstance"].as_u64().unwrap();
+
+        // A revoked watch gets no final event, not even a watchEnd.
+        assert!(service.revoke_controller(id).unwrap());
+        assert!(matches!(a.next().await, None | Some(Err(_))));
+
+        let mut b = player_socket(&service, &fixture, &second).await;
+        let current = start_watch(&mut b, 1).await;
+        assert_eq!(current["state"], "playing");
+        assert_eq!(current["track"]["title"], "synthetic");
+        assert_eq!(current["track"]["trackInstance"], instance);
+        command(&mut b, 2, "pause").await;
+        let paused = outcome_and_state(&mut b, 2, "paused").await;
+        assert_eq!(paused["track"]["trackInstance"], instance);
+        command(&mut b, 3, "stop").await;
+        outcome_and_state(&mut b, 3, "stopped").await;
+    });
+    service.shutdown().unwrap();
+    real.fixture.end();
+}
+
+#[test]
 fn stop_clears_real_skip_history_over_a_paired_socket() {
     use serde_json::json;
 
