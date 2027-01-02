@@ -34,9 +34,12 @@ test('non-GET results require confirmation and cancellation reveals nothing', ()
   const response = element('response');
   const status = element('status');
   const actions = element('actions');
+  const retry = element('retry');
   function choose(name) {
-    select.selectedIndex = select.options.findIndex(o => o.name === name);
-    assert.notEqual(select.selectedIndex, -1);
+    const index = select.options.findIndex(o => o.name === name);
+    assert.notEqual(index, -1);
+    assert.notEqual(index, select.selectedIndex, 'The native select needs a different value');
+    select.selectedIndex = index;
     select.handlers.change();
   }
   assert.match(status.textContent, /HTTP 200/);
@@ -48,6 +51,7 @@ test('non-GET results require confirmation and cancellation reveals nothing', ()
   assert.deepEqual(JSON.parse(element('schema').textContent), contract);
   for (const {name, method, path, response: expected} of JSON.parse(fixtures)) {
     choose(name);
+    assert.equal(retry.hidden, true, name);
     assert.equal(element('description').textContent, contract.paths[path][method].summary, name);
     assert.equal(full.open, false);
     assert.equal(element('reference').open, false);
@@ -67,21 +71,38 @@ test('non-GET results require confirmation and cancellation reveals nothing', ()
     assert.match(status.textContent, new RegExp(`HTTP ${expected.status}$`), name);
   }
   choose('graph cycle');
+  const selection = select.selectedIndex;
+  const request = element('request').textContent;
+  const details = element('request-details');
+  details.open = true;
   assert.equal(response.hidden, true);
   assert.equal(response.textContent, '');
   assert.equal(actions.hidden, false);
   focused = element('cancel');
   focused.handlers.click();
-  assert.equal(focused, select);
+  assert.equal(focused, retry);
+  assert.equal(retry.hidden, false);
   assert.equal(actions.hidden, true);
   assert.equal(response.hidden, true);
   assert.equal(response.textContent, '');
   assert.match(status.textContent, /cancelled/);
-  choose('graph cycle');
+  retry.handlers.click();
+  assert.equal(focused, element('cancel'));
+  assert.equal(retry.hidden, true);
+  assert.equal(actions.hidden, false);
+  assert.equal(response.hidden, true);
+  assert.equal(response.textContent, '');
+  assert.match(status.textContent, /Confirm/);
+  assert.equal(select.selectedIndex, selection);
+  assert.equal(element('request').textContent, request);
+  assert.equal(details.open, true);
   element('confirm').handlers.click();
   assert.equal(actions.hidden, true);
   assert.equal(response.hidden, false);
   assert.equal(JSON.parse(response.textContent).status, 409);
+  choose('used grant');
+  element('cancel').handlers.click();
   choose('bearer expired');
+  assert.equal(retry.hidden, true);
   assert.equal(JSON.parse(response.textContent).status, 401);
 });

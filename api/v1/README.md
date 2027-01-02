@@ -2,7 +2,7 @@
 
 For the offline playground, open `cassist-playground.html` in the extracted Linux engine archive after [checking the download](../../release/flow/README.md#check-a-download). No installation is needed. For older archives without this file, run `python3 -B api/v1/playground.py > "$HOME/cassist-playground.html"` from the matching repository root and open the generated file locally.
 
-It shows fixed v1 examples, not live state. Select a read to see its response. For other methods, confirm to reveal the sample response or cancel to discard the preview. No choice contacts an engine, stores a token or changes another example. Never enter real credentials. This tool does not discover engines or perform pairing.
+The playground shows fixed v1 examples, not live state. A GET example shows its sample response immediately. For any other HTTP method, including read-only POST examples such as library browse, select **Confirm preview** to show the sample response or **Cancel** to leave it hidden. No choice contacts an engine, stores a token or changes another example. Never enter real credentials. This tool does not discover engines or perform pairing.
 
 Open **API reference** below the request for the selected operation's summary and contract version. Expand **Full OpenAPI document (JSON)** for all paths, responses and schemas. The file includes the contract at generation time. Generate it again after a contract change.
 
