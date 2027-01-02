@@ -1155,7 +1155,9 @@ fn stop_clears_real_skip_history_over_a_paired_socket() {
 
 #[test]
 fn a_reconnected_paired_socket_sees_the_current_paused_track() {
+    use futures_util::StreamExt as _;
     use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
 
     let player_fixture = crate::local_player::fixture::Fixture::silent();
     player_fixture.file("album/01-first.flac");
@@ -1169,7 +1171,18 @@ fn a_reconnected_paired_socket_sees_the_current_paused_track() {
         let op = "localplayer.command";
         let seek = |ms, instance| json!({"kind":"seek","positionMs":ms,"trackInstance":instance});
         let mut socket = player_socket(&service, &fixture, &token).await;
-        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+        ask(&mut socket, 1, watch_op, json!({})).await;
+        let first = answer(&mut socket).await;
+        assert_eq!(first["type"], "result");
+        assert_eq!(first["id"], 1);
+        let original = first["body"]["watchId"].as_str().unwrap();
+        assert_eq!(first["body"]["sequence"], 0);
+        assert_eq!(first["body"]["snapshot"]["state"], "stopped");
+        say(
+            &mut socket,
+            json!({"type":"watchAck","watchId":original,"sequence":0}),
+        )
+        .await;
         ask(&mut socket, 2, "localplayer.browse", json!({})).await;
         let list = answer(&mut socket).await;
         let album = &list["body"]["items"][0];
@@ -1185,6 +1198,8 @@ fn a_reconnected_paired_socket_sees_the_current_paused_track() {
         let before =
             outcome_and_snapshot(&mut socket, 6, |s| s["track"]["positionMs"] == 4_321).await;
         assert_eq!(before["state"], "paused");
+        socket.close(None).await.unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
         drop(socket);
 
         // The socket changes; the paired service and the player do not.
@@ -1195,6 +1210,7 @@ fn a_reconnected_paired_socket_sees_the_current_paused_track() {
         assert_eq!(reply["id"], 1);
         let body = &reply["body"];
         let watch = body["watchId"].as_str().unwrap();
+        assert_ne!(watch, original);
         assert_eq!(body["sequence"], 0);
         let snapshot = &body["snapshot"];
         assert_eq!(snapshot["state"], "paused");
