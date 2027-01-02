@@ -967,6 +967,14 @@ async fn start_watch(socket: &mut Socket, id: u32) -> Value {
 /// Reads and acknowledges until all of these have come: the outcome of a command,
 /// and an event with a state. They may come in either order.
 async fn outcome_and_state(socket: &mut Socket, id: u32, state: &str) -> Value {
+    outcome_and_snapshot(socket, id, |snapshot| snapshot["state"] == state).await
+}
+
+async fn outcome_and_snapshot(
+    socket: &mut Socket,
+    id: u32,
+    matches: impl Fn(&Value) -> bool,
+) -> Value {
     let (mut accepted, mut shown) = (false, None);
     loop {
         let message = answer(socket).await;
@@ -974,7 +982,7 @@ async fn outcome_and_state(socket: &mut Socket, id: u32, state: &str) -> Value {
             let (watch, sequence) = (&message["watchId"], &message["sequence"]);
             let ack = serde_json::json!({"type":"watchAck","watchId":watch,"sequence":sequence});
             say(socket, ack).await;
-            if message["snapshot"]["state"] == state {
+            if matches(&message["snapshot"]) {
                 shown = Some(message["snapshot"].clone());
             }
         } else {
@@ -1000,12 +1008,16 @@ pub(in crate::lan_service) struct RealPlayer {
 
 impl RealPlayer {
     pub(in crate::lan_service) fn new() -> Self {
+        let fixture = crate::local_player::fixture::Fixture::new();
+        fixture.file("synthetic.flac");
+        Self::with_fixture(fixture)
+    }
+
+    fn with_fixture(fixture: crate::local_player::fixture::Fixture) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let fixture = crate::local_player::fixture::Fixture::new();
-        fixture.file("synthetic.flac");
         let link = PlayerLink::new(fixture.player(), runtime.handle().clone());
         Self {
             fixture,
@@ -1089,6 +1101,78 @@ fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
         assert_eq!(answer(&mut socket).await["code"], "unavailable");
     });
     service.shutdown().unwrap();
+}
+
+#[test]
+fn previous_uses_the_paused_position_over_a_paired_socket() {
+    let player_fixture = crate::local_player::fixture::Fixture::silent();
+    for file in ["one", "two", "three"] {
+        player_fixture.file(&format!("album/{file}.flac"));
+    }
+    let real = RealPlayer::with_fixture(player_fixture);
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+        ask(&mut socket, 2, "localplayer.browse", serde_json::json!({})).await;
+        let list = answer(&mut socket).await;
+        let album = &list["body"]["items"][0];
+        assert_eq!(album["title"], "album");
+        let op = "localplayer.command";
+        let seek = |ms: u64, instance: u64| {
+            serde_json::json!({"kind":"seek","positionMs":ms,"trackInstance":instance})
+        };
+        let instance = |snapshot: &Value| snapshot["track"]["trackInstance"].as_u64().unwrap();
+        let paused_at = |snapshot: &Value, position, ms| {
+            assert_eq!(snapshot["state"], "paused");
+            assert_eq!(snapshot["queue"]["position"], position);
+            assert_eq!(snapshot["track"]["positionMs"], ms);
+        };
+        ask(&mut socket, 3, op, serde_json::json!({"kind":"play","id":album["id"]})).await;
+        outcome_and_state(&mut socket, 3, "playing").await;
+        command(&mut socket, 4, "pause").await;
+        outcome_and_state(&mut socket, 4, "paused").await;
+        command(&mut socket, 5, "next").await;
+        let second = outcome_and_snapshot(&mut socket, 5, |s| s["queue"]["position"] == 2).await;
+        paused_at(&second, 2, 0);
+        let old = instance(&second);
+
+        ask(&mut socket, 6, op, seek(3_001, old)).await;
+        let sought = outcome_and_snapshot(&mut socket, 6, |s| s["track"]["positionMs"] == 3_001).await;
+        paused_at(&sought, 2, 3_001);
+        assert_eq!(instance(&sought), old);
+        command(&mut socket, 7, "previous").await;
+        let restarted = outcome_and_snapshot(&mut socket, 7, |s| {
+            s["track"]["trackInstance"].as_u64().is_some_and(|n| n > old)
+        }).await;
+        paused_at(&restarted, 2, 0);
+        let current = instance(&restarted);
+
+        ask(&mut socket, 8, op, seek(4_000, old)).await;
+        assert_eq!(answer(&mut socket).await, serde_json::json!({
+            "type":"result", "id":8, "body":{"outcome":"rejected", "reason":"stale_track"}
+        }));
+        let after_rejection = real.fixture.player().snapshot().unwrap().track.unwrap();
+        assert_eq!((after_rejection.instance, after_rejection.position_ms), (current, 0));
+
+        for (id, ms) in [(9, 4_000), (10, 3_000)] {
+            ask(&mut socket, id, op, seek(ms, current)).await;
+            let sought = outcome_and_snapshot(&mut socket, id, |s| s["track"]["positionMs"] == ms).await;
+            paused_at(&sought, 2, ms);
+            assert_eq!(instance(&sought), current);
+        }
+        command(&mut socket, 11, "previous").await;
+        let earlier = outcome_and_snapshot(&mut socket, 11, |s| {
+            s["track"]["trackInstance"].as_u64().is_some_and(|n| n > current)
+        }).await;
+        paused_at(&earlier, 1, 0);
+        command(&mut socket, 12, "stop").await;
+        outcome_and_state(&mut socket, 12, "stopped").await;
+    });
+    service.shutdown().unwrap();
+    real.fixture.end();
 }
 
 #[test]
