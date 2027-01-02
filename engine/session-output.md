@@ -3,10 +3,25 @@
 `session::output::SessionOutput` binds one [owning session](session.md) to one in-process [PCM fan-out](fanout.md). It is a serialized output boundary, not a graph editor, service, transport or synchronization protocol. Authorize the fixed receiver/profile roster and scope first. Input format and start frame are derived once for both stages. A different authorization generation or mix needs a fresh instance. Seeks rotate the primary content epoch without replacing the output or resetting its clock; deferred work also carries its original session owner and programme start.
 
 - Render the session, then publish its **exact nonempty** prefix with the original private producer. A zero-length prefix does not publish. Equivalent profiles share one L16 encode, and channel maps may differ. A timer close seals the producer even when its final result is empty. No final padding, replay, stale-producer relabelling or extra PCM buffer. The existing L16 encoder is the format boundary; this instance must only be used for one already-resolved contribution.
-- Each endpoint identifies one slot of the original presentation roster. `next` borrows shared bytes for a bounded, nonblocking adapter; it advances an offered upper bound, **not** actual evidence. Only independently authenticated and mapped actual presentation is accepted through `presented`, and it cannot exceed that endpoint's offered frontier. `Empty`, `Drained`, writes, packet arrival and estimated time never create evidence. Queue cursors may retire before the same endpoint reports the final actual presentation.
+- Each endpoint identifies one incarnation of a slot in the presentation roster. `next` borrows shared bytes for a bounded, nonblocking adapter; it advances an offered upper bound, **not** actual evidence. Only independently authenticated and mapped actual presentation is accepted through `presented`, and it cannot exceed that endpoint's offered frontier. `Empty`, `Drained`, writes, packet arrival and estimated time never create evidence. Queue cursors may retire before the same endpoint reports the final actual presentation.
 - An overrun fences the whole presentation roster rather than dropping the slow member from the evidence intersection. Healthy queues can continue during the live session; the lost endpoint sees resync and cannot produce a checkpoint. A delivery failure clears that endpoint's cursor. `reset_receivers` replaces all queues at the same live head and rotates the entire evidence generation; discard old adapter state before resetting. To prevent skipping unconfirmed content, explicitly reseek from the saved checkpoint. This slice does not replace the fixed logical roster while a session is live.
 - During timer shutdown, healthy queues may drain even when the evidence history has already been lost. An overrun at close or a delivery failure abandons the drain and revokes queues; timeout or an authorized stop also revokes queues. The dispatcher owns a bounded timeout, discards its own pending adapter copies and verifies ownership before closing external resources. For graceful shutdown, retain the output until queues and presentation are resolved; a terminal evidence state alone is not a queue-drained signal. `stop` is explicit revocation, not graceful drain.
 - RTP is separate. A fixed-duration packetizer must handle a short final L16 prefix explicitly: carry a compatible short block into a subsequent contiguous programme block if available; never pad a terminal prefix and infer presentation. If it discards a final partial packet, report delivery failure for that endpoint; the missing frames cannot confirm a timer deadline. This boundary adds no wire transport or receiver clock.
+
+`SessionRtp::rebind_failed` is delivery-only. On a live output, a trusted caller
+retires the failed transport and authorizes a replacement for the same slot,
+scope and profile with fresh RTP identifiers. The replacement starts at the
+current head with a new slot incarnation. The old handle cannot read, report
+presentation or retire that replacement. Healthy adapters keep their handles,
+unread audio and partial packets. This adds no new queue or render work.
+
+Credit stays frozen: rebind neither re-arms the cohort nor credits queued or
+new audio. A timer ending without qualifying presentation remains unconfirmed.
+Only a later full `reset_receivers` rotates the evidence cohort and re-arms
+tracking, replacing all cursors after the caller discards old adapter state.
+Reservations carry the roster token alone, so a rebound slot is ineligible
+until that full reset. No runtime retry, group management or timing guarantee
+is installed by this API.
 
 ## Local WAVE selection (#12, #16)
 
