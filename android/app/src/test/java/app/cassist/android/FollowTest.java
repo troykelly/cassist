@@ -333,6 +333,41 @@ public final class FollowTest {
         assertEquals("eligible at Retry-After", 2, tries(waiting).size());
     }
 
+    @Test public void aSecondBusyAnswerKeepsItsOwnWaitWhenThePenaltyEnds() throws Exception {
+        String host = "192.168.77.20";
+        announce.put("busy", offer(ID, host));
+        network.put(place(host), () -> busy(100));
+        round();
+        now += 100_000_000_000L;
+        round();
+        assertEquals(2, tries(host).size());
+        now += 20_000_000_000L;
+        follow.person();
+        round();
+        assertEquals("the second Retry-After still applies", 2, tries(host).size());
+        now += 80_000_000_000L;
+        round();
+        assertEquals("only the penalty ended early", 3, tries(host).size());
+    }
+
+    @Test public void aCappedWaitStillGetsItsFreeTryAtTenMinutes() throws Exception {
+        String host = "192.168.77.20";
+        announce.put("busy", offer(ID, host));
+        network.put(place(host), () -> busy(86400));
+        round();
+        now += 590_000_000_000L;
+        follow.person();
+        for (int n = 30; n < 35; n++) ears.heard.says("a" + n, offer(ID, "192.168.77." + n));
+        assertFalse(connects(8));
+        assertEquals("four counted attempts", 5, order.stream().filter(one -> !one.equals(HOME)).count());
+        now += 1_000_000_000L;
+        round();
+        assertEquals(1, tries(host).size());
+        now += 1_000_000_000L;
+        round();
+        assertEquals("free even with a full count and a fresh address", 2, tries(host).size());
+    }
+
     @Test public void aStoredOneIsLeftAloneAsLongAsItAsked() {
         network.put(HOME, () -> busy(100));
         round();
