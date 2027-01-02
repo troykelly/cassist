@@ -2070,6 +2070,44 @@ fn a_single_track_restarts_or_ends() {
 }
 
 #[test]
+fn previous_uses_the_position_after_a_seek_while_paused() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play_folder(rig.album(&[Some(480_000); 2])).unwrap();
+    speaker.expect(0..5_000);
+    player.pause().unwrap();
+    player.next().unwrap();
+    // No audio from the second track can move the position between commands.
+    player.seek(3_001).unwrap();
+    player.previous().unwrap();
+    assert_at(&player, 2, 2);
+    assert_eq!(player.status().rendered_position_ms, 0);
+    player.seek(4_000).unwrap();
+    player.seek(3_000).unwrap();
+    player.previous().unwrap();
+    assert_at(&player, 1, 2);
+    assert_eq!(player.status().state, State::Paused);
+    assert_eq!(player.status().rendered_position_ms, 0);
+}
+
+#[test]
+fn previous_counts_the_restored_position_before_the_first_frame() {
+    let rig = Rig::new();
+    rig.mode("decoder", "hang");
+    let player = rig.player(STEADY);
+    let _speaker = Speaker::open(&rig);
+    let mut album = rig.album(&[Some(480_000); 2]);
+    album.begin_at(Some((1, 4_000)));
+    player.play_folder(album).unwrap();
+    assert_at(&player, 2, 2);
+    assert_eq!(player.status().rendered_position_ms, 4_000);
+    player.previous().unwrap();
+    assert_at(&player, 2, 2);
+    assert_eq!(player.status().rendered_position_ms, 0);
+}
+
+#[test]
 fn moving_while_paused_stays_paused_at_the_start() {
     let rig = Rig::new();
     let player = rig.player(STEADY);

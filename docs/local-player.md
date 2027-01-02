@@ -705,8 +705,9 @@ The names are read once, by `play`. Each file is opened, with every check repeat
 only when its turn comes or shortly before, so files may change until then.
 
 - `next` starts the next file. On the last file, or a single file, it ends playback.
-- `previous` restarts the file if more than 3 seconds of it have been rendered.
-  Otherwise it starts the file before. On the first file, or a single file, it
+- `previous` starts the file before if the current rendered position is at or
+  before 3 seconds. Later it restarts the current file. A restored position or
+  a seek counts even while paused. On the first file, or a single file, it
   always restarts.
 - Both discard audio already queued for the device, by starting the output again.
   Both keep a paused player paused, at the start of the chosen file.
