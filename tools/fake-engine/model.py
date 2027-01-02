@@ -915,7 +915,8 @@ class Engine(lines.Setup, listing.Listing):
             previous = old['inputs'].get(id)
             if (previous is None
                     or command and previous.get('_source') != one.get('_source')
-                    or command and previous['state'] != one['state'] and (command_states is None or id in command_states)
+                    # Pause then resume is two state changes, even though only the final state is published.
+                    or command and (id in command_states if command_states is not None else previous['state'] != one['state'])
                     or routes_changed and before(id) != after(id)):
                 one['revision'] = f'r{self.count + 1}'
         for where in ('outputs', 'buses'):
