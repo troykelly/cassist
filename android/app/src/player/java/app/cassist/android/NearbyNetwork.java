@@ -13,13 +13,13 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.ext.SdkExtensions;
 import java.net.InetAddress;
-import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -125,8 +125,8 @@ final class NearbyNetwork implements Nearby.Ears {
         private final Nearby.Heard heard;
         private final WifiManager.MulticastLock lock;
         private final Map<String, NsdManager.ServiceInfoCallback> followed = new HashMap<>();
-        private final ArrayDeque<NsdServiceInfo> waiting = new ArrayDeque<>();
-        private boolean ended, asking;
+        private final NearbyResolves<NsdServiceInfo> resolves = new NearbyResolves<>(this::resolve);
+        private boolean ended;
 
         Finder(Nearby.Heard heard) {
             this.heard = heard;
@@ -143,6 +143,7 @@ final class NearbyNetwork implements Nearby.Ears {
         void end() {
             if (ended) return;
             ended = true;
+            resolves.end();
             release();
             if (Build.VERSION.SDK_INT >= 34) for (var one : followed.values()) quietly(() -> services.unregisterServiceInfoCallback(one));
             quietly(() -> services.stopServiceDiscovery(this));
@@ -161,7 +162,7 @@ final class NearbyNetwork implements Nearby.Ears {
         @Override public void onServiceLost(NsdServiceInfo service) {
             later(() -> {
                 String name = service.getServiceName();
-                waiting.removeIf(one -> name.equals(one.getServiceName()));
+                resolves.lost(name);
                 var callback = followed.remove(name);
                 if (Build.VERSION.SDK_INT >= 34 && callback != null) quietly(() -> services.unregisterServiceInfoCallback(callback));
                 heard.gone(name);
@@ -170,7 +171,7 @@ final class NearbyNetwork implements Nearby.Ears {
 
         private void ask(NsdServiceInfo service) {
             if (Build.VERSION.SDK_INT >= 34) follow(service);
-            else if (waiting.size() < Nearby.MOST) { waiting.add(service); next(); }
+            else resolves.found(service.getServiceName(), service);
         }
 
         private void follow(NsdServiceInfo service) {
@@ -190,10 +191,7 @@ final class NearbyNetwork implements Nearby.Ears {
 
         /** Before Android 14: one question at a time, and one address in the answer. */
         @SuppressWarnings("deprecation") @SuppressLint("NewApi")
-        private void next() {
-            if (asking || waiting.isEmpty()) return;
-            asking = true;
-            var service = waiting.remove();
+        private void resolve(NsdServiceInfo service, Consumer<Runnable> reply) {
             String name = service.getServiceName();
             services.resolveService(service, new NsdManager.ResolveListener() {
                 @Override public void onResolveFailed(NsdServiceInfo info, int error) { answered(() -> { }); }
@@ -201,7 +199,7 @@ final class NearbyNetwork implements Nearby.Ears {
                     InetAddress host = info.getHost();
                     answered(() -> heard.says(name, Offer.of(name, host == null ? List.of() : List.of(host), info.getPort(), info.getAttributes())));
                 }
-                private void answered(Runnable work) { later(() -> { asking = false; work.run(); if (!ended) next(); }); }
+                private void answered(Runnable work) { later(() -> reply.accept(work)); }
             });
         }
 

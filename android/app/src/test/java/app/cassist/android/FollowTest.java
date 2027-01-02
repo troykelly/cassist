@@ -38,10 +38,12 @@ public final class FollowTest {
 
     private final class Ears implements Nearby.Ears {
         Nearby.Heard heard;
+        List<LocalOrigin> considered = List.of();
         @Override public void start(Nearby.Heard next) { heard = next; announce.forEach((name, offer) -> next.says(name, offer)); }
         @Override public void stop() { heard = null; }
         @Override public Nearby.Ways ways() {
             return places -> {
+                considered = List.copyOf(places);
                 var ways = new LinkedHashMap<LocalOrigin, DirectLocalSession.Binding>();
                 if (heard != null) for (var one : places) if (one.host().startsWith("192.168.77.")) ways.put(one, DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), one.literal()));
                 return ways;
@@ -306,6 +308,111 @@ public final class FollowTest {
         assertFalse(connects(400));
         assertEquals("then it waits ten minutes like any other", 2, tries("192.168.77.20").size());
         assertEquals("one that was busy, its second try, and three others", 5, order.stream().filter(one -> !one.equals(HOME)).count());
+    }
+
+    @Test public void aPersonClearsFailurePenaltiesButNotRetryAfter() throws Exception {
+        String waiting = "192.168.77.20", failed = "192.168.77.30";
+        announce.put("busy", offer(ID, waiting));
+        network.put(place(waiting), () -> busy(100));
+        long start = now;
+        round();
+        assertEquals(1, tries(waiting).size());
+
+        ears.heard.says("failed", offer(ID, failed));
+        network.put(place(failed), () -> says(Refusal.NOT_CONFIRMED));
+        now = start + 2_000_000_000L;
+        round();
+        assertEquals(1, tries(failed).size());
+
+        now = start + 20_000_000_000L;
+        follow.person();
+        round();
+        assertEquals("still waiting as asked", 1, tries(waiting).size());
+        assertEquals("failure penalty cleared", 2, tries(failed).size());
+
+        now = start + 100_000_000_000L;
+        round();
+        assertEquals("eligible at Retry-After", 2, tries(waiting).size());
+    }
+
+    @Test public void aSecondBusyAnswerKeepsItsOwnWaitWhenThePenaltyEnds() throws Exception {
+        String host = "192.168.77.20";
+        announce.put("busy", offer(ID, host));
+        network.put(place(host), () -> busy(100));
+        round();
+        now += 100_000_000_000L;
+        round();
+        assertEquals(2, tries(host).size());
+        now += 20_000_000_000L;
+        follow.person();
+        round();
+        assertEquals("the second Retry-After still applies", 2, tries(host).size());
+        now += 80_000_000_000L;
+        round();
+        assertEquals("only the penalty ended early", 3, tries(host).size());
+    }
+
+    @Test public void aCappedWaitStillGetsItsFreeTryAtTenMinutes() throws Exception {
+        String host = "192.168.77.20";
+        announce.put("busy", offer(ID, host));
+        network.put(place(host), () -> busy(86400));
+        round();
+        now += 590_000_000_000L;
+        follow.person();
+        for (int n = 30; n < 35; n++) ears.heard.says("a" + n, offer(ID, "192.168.77." + n));
+        assertFalse(connects(8));
+        assertEquals("four counted attempts", 5, order.stream().filter(one -> !one.equals(HOME)).count());
+        now += 1_000_000_000L;
+        round();
+        assertEquals(1, tries(host).size());
+        now += 1_000_000_000L;
+        round();
+        assertEquals("free even with a full count and a fresh address", 2, tries(host).size());
+    }
+
+    @Test public void anUnusedFreeTryExpiresOneWindowAfterTheCappedWait() throws Exception {
+        String host = "192.168.77.20";
+        announce.put("busy", offer(ID, host));
+        network.put(place(host), () -> busy(86400));
+        round();
+        ears.heard.gone("busy");
+        now += 1_190_000_000_000L;
+        for (int n = 30; n < 34; n++) ears.heard.says("a" + n, offer(ID, "192.168.77." + n));
+        assertFalse(connects(8));
+        assertEquals(5, order.stream().filter(one -> !one.equals(HOME)).count());
+        for (int n = 30; n < 34; n++) ears.heard.gone("a" + n);
+        now += 2_000_000_000L;
+        ears.heard.says("busy", offer(ID, host));
+        round();
+        assertEquals("no free turn after the extra window", 1, tries(host).size());
+        follow.person();
+        round();
+        assertEquals("still eligible as a counted address", 2, tries(host).size());
+    }
+
+    @Test public void aFullSearchStillTakesUpdatesAndForgetsLostServices() throws Exception {
+        var outside = offer(ID, "10.0.0.9");
+        var local = offer(ID, "192.168.77.20");
+        for (int n = 0; n < Nearby.MOST; n++) announce.put("a" + n, outside);
+        for (int n = 0; n < Nearby.MOST; n++) announce.put("extra" + n, local);
+        round();
+        assertEquals("bound the list before checking the network", Nearby.MOST, ears.considered.size());
+        assertEquals(List.of(HOME), order);
+        ears.heard.says("a0", local);
+        round();
+        assertEquals(1, tries("192.168.77.20").size());
+        ears.heard.says("a0", offer(OTHER, "192.168.77.21"));
+        ears.heard.says("extra0", offer(ID, "192.168.77.22"));
+        round();
+        assertEquals(1, tries("192.168.77.22").size());
+        ears.heard.gone("extra0");
+        ears.heard.says("extra1", offer(ID, "192.168.77.23"));
+        round();
+        assertEquals(1, tries("192.168.77.23").size());
+        ears.heard.network(false);
+        ears.heard.network(true);
+        round();
+        assertTrue(ears.considered.isEmpty());
     }
 
     @Test public void aStoredOneIsLeftAloneAsLongAsItAsked() {
