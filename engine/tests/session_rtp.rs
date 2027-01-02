@@ -13,7 +13,7 @@ use cassist_engine::{
     },
     session::{
         output::{Error as OutputError, OutputLimits, SessionOutput},
-        Limits,
+        End, Limits, State,
     },
     Config, ContentEpoch, Input, Tracking,
 };
@@ -446,6 +446,166 @@ fn partial_delivery_loss_or_clock_expiry_retires_only_current_reader() {
     }
 }
 #[test]
+fn rebind_after_partial_emit_failure_preserves_the_healthy_stream() {
+    let (mut out, content, mut clock, route) = setup(2, 5004);
+    let owner = out.id();
+    let mut survivor = bind(&mut out, 0, &mut clock, route);
+    let healthy = survivor.endpoint();
+    let mut old = bind(&mut out, 1, &mut clock, route);
+    let failed = old.endpoint();
+
+    let check =
+        |header: &[u8], payload: &[u8], seq: u16, ts: u32, ssrc: u32, samples: &[u8; 48]| {
+            assert_eq!(&header[2..4], &seq.to_be_bytes());
+            assert_eq!(&header[4..8], &ts.to_be_bytes());
+            assert_eq!(&header[8..12], &ssrc.to_be_bytes());
+            assert_eq!(payload.len(), 192);
+            let (frames, remainder) = payload.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            for (frame, &sample) in frames.iter().zip(samples) {
+                assert_eq!(*frame, [sample, 0, sample, 0]);
+            }
+        };
+    let mut mixed = [64; 48];
+    mixed[31..].fill(192);
+    let negative = [192; 48];
+    let queued = [(u16::MAX, u32::MAX - 15, mixed), (0, 32, negative)];
+
+    render(&mut out, content, 31);
+    for adapter in [&mut survivor, &mut old] {
+        assert_eq!(
+            adapter
+                .poll(
+                    &mut out,
+                    &mut clock,
+                    || NOW,
+                    |_| panic!("short prefix emitted")
+                )
+                .unwrap(),
+            PackedPoll::Block { packets: 0 }
+        );
+    }
+    render_samples(&mut out, content, 81, -0.5);
+    let mut calls = 0;
+    let error = old
+        .poll(
+            &mut out,
+            &mut clock,
+            || NOW,
+            |packet| {
+                let (seq, ts, samples) = &queued[calls];
+                check(packet.header(), packet.payload(), *seq, *ts, 8, samples);
+                calls += 1;
+                if calls == 2 {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Packet(PackedError::Delivery { undelivered, .. }) if undelivered == (START + 48..START + 112))
+    );
+    assert_eq!(calls, 2);
+    assert_eq!(out.tracking(), Tracking::Suspended);
+    assert_eq!(out.subscribers(), 1);
+    assert_eq!(out.endpoint(1), None);
+    assert_eq!(
+        old.poll(
+            &mut out,
+            &mut clock,
+            || NOW,
+            |_| panic!("retired adapter emitted")
+        )
+        .unwrap(),
+        PackedPoll::Closed
+    );
+    let replacement = || Binding {
+        endpoint: failed,
+        scope: SCOPE,
+        profile: profile(),
+        route,
+        ssrc: 99,
+        sequence: 42,
+    };
+    let mut recovered =
+        SessionRtp::rebind_failed(&mut out, owner, replacement(), &mut clock, NOW).unwrap();
+    assert_eq!(out.tracking(), Tracking::Suspended);
+    assert_eq!(out.head(), START + 112);
+    assert_eq!(out.subscribers(), 2);
+    assert_eq!(out.endpoint(0), Some(healthy));
+    assert_eq!(out.endpoint(1), Some(recovered.endpoint()));
+    assert_ne!(recovered.endpoint(), failed);
+    assert_eq!(
+        recovered
+            .poll(
+                &mut out,
+                &mut clock,
+                || NOW,
+                |_| panic!("replacement replayed audio")
+            )
+            .unwrap(),
+        PackedPoll::Empty
+    );
+    assert!(matches!(
+        SessionRtp::rebind_failed(&mut out, owner, replacement(), &mut clock, NOW),
+        Err(Error::Output(OutputError::StaleEndpoint))
+    ));
+    assert_eq!(
+        out.delivery_failed(owner, failed),
+        Err(OutputError::StaleEndpoint)
+    );
+    assert_eq!(
+        out.presented(owner, failed, START..START + 48),
+        Err(OutputError::StaleEndpoint)
+    );
+
+    let mut poll = |adapter: &mut SessionRtp,
+                    out: &mut SessionOutput,
+                    ssrc,
+                    expected: &[(u16, u32, [u8; 48])]| {
+        let mut emitted = 0;
+        let result = adapter
+            .poll(
+                out,
+                &mut clock,
+                || NOW,
+                |packet| {
+                    let (seq, ts, samples) = &expected[emitted];
+                    check(packet.header(), packet.payload(), *seq, *ts, ssrc, samples);
+                    emitted += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(emitted, expected.len());
+        assert_eq!(result, PackedPoll::Block { packets: emitted });
+    };
+    poll(&mut survivor, &mut out, 7, &queued);
+    render_samples(&mut out, content, 48, 0.25);
+    let mut across_rebind = [32; 48];
+    across_rebind[..16].fill(192);
+    poll(&mut survivor, &mut out, 7, &[(1, 80, across_rebind)]);
+    poll(&mut recovered, &mut out, 99, &[(42, 96, [32; 48])]);
+    render(&mut out, content, 32);
+    let mut suffix = [64; 48];
+    suffix[..16].fill(32);
+    poll(&mut survivor, &mut out, 7, &[(2, 128, suffix)]);
+
+    assert_eq!(out.tracking(), Tracking::Suspended);
+    assert_eq!(out.checkpoint(), None);
+    assert_eq!(
+        out.presented(owner, healthy, START..START + 192),
+        Err(OutputError::NoCohort)
+    );
+    assert_eq!(
+        out.presented(owner, recovered.endpoint(), START + 112..START + 160),
+        Err(OutputError::NoCohort)
+    );
+}
+
+#[test]
 fn reset_clock_overrun_and_short_timer_drain_never_pad_or_replay() {
     for case in 0..3 {
         let (mut out, c, mut clock, tx) = setup(1, 5004);
@@ -481,6 +641,62 @@ fn reset_clock_overrun_and_short_timer_drain_never_pad_or_replay() {
         assert_eq!(out.checkpoint(), None);
     }
 }
+#[test]
+fn clean_rtp_drain_after_rejoin_does_not_confirm_an_armed_timer() {
+    let (mut out, content, mut clock, route) = setup(2, 5004);
+    let owner = out.id();
+    let mut survivor = bind(&mut out, 0, &mut clock, route);
+    let mut old = bind(&mut out, 1, &mut clock, route);
+    let mut replacement = binding(&out, 1, route);
+    replacement.ssrc = 99;
+    replacement.sequence = 42;
+
+    // One whole packet before rejoin, then one whole packet through the deadline.
+    out.schedule(owner, START + 96, u(2), None).unwrap();
+    render(&mut out, content, 48);
+    old.abandon(&mut out).unwrap();
+    assert_eq!(out.state(), State::Live);
+    let mut recovered =
+        SessionRtp::rebind_failed(&mut out, owner, replacement, &mut clock, NOW).unwrap();
+    assert_eq!(out.head(), START + 48);
+    render(&mut out, content, 48);
+    assert_eq!(out.head(), START + 96);
+    assert_eq!(out.state(), State::Ended(End::TimerUnconfirmed));
+
+    for (sink, sequences) in [
+        (&mut survivor, &[u16::MAX, 0][..]),
+        (&mut recovered, &[42][..]),
+    ] {
+        for sequence in sequences {
+            let mut sent = 0;
+            assert_eq!(
+                sink.poll(
+                    &mut out,
+                    &mut clock,
+                    || NOW,
+                    |packet| {
+                        assert_eq!(&packet.header()[2..4], &sequence.to_be_bytes());
+                        assert_eq!(packet.payload().len(), 192);
+                        sent += 1;
+                        Ok(())
+                    }
+                )
+                .unwrap(),
+                PackedPoll::Block { packets: 1 }
+            );
+            assert_eq!(sent, 1);
+        }
+        assert_eq!(
+            sink.poll(&mut out, &mut clock, || NOW, |_| panic!("extra packet"))
+                .unwrap(),
+            PackedPoll::Drained { discarded: None }
+        );
+    }
+    assert_eq!(out.subscribers(), 0);
+    assert_eq!(out.checkpoint(), None);
+    assert_eq!(out.state(), State::Ended(End::TimerUnconfirmed));
+}
+
 #[test]
 fn foreign_owner_cannot_consume_or_cancel_and_full_drain_is_not_presentation() {
     let (mut out, content, mut clock, tx) = setup(1, 5004);
