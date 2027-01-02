@@ -129,9 +129,18 @@ impl Library {
         copies.is_some_and(|copies| copies.missing.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)]
+    pub(super) fn select(&self, path: &str) -> Result<Selection, &'static str> {
+        self.select_with_warnings(path, &mut None)
+    }
+
     /// Finds a file or a folder to play. The files in a folder are not opened.
     /// Exactly `.` is the root itself; it is no part of any other path.
-    pub(super) fn select(&self, path: &str) -> Result<Selection, &'static str> {
+    pub(super) fn select_with_warnings(
+        &self,
+        path: &str,
+        refused_listing: &mut Option<Listing>,
+    ) -> Result<Selection, &'static str> {
         let root = path == ".";
         if !root {
             check_path(path)?;
@@ -150,7 +159,7 @@ impl Library {
                     error => category(error),
                 })?
         };
-        read_folder(&folder, if root { "" } else { path })
+        read_folder(&folder, if root { "" } else { path }, refused_listing)
             .map(|(folder, left_out)| Selection::Folder(folder, left_out))
             .map_err(|error| match error {
                 // A folder named like a file, with no music in it.
@@ -173,7 +182,7 @@ impl Library {
         if directory {
             // Anything else than a directory is `not_found` here.
             let folder = self.open_beneath(path, OFlag::O_DIRECTORY)?;
-            let (folder, left_out) = read_folder(&folder, if root { "" } else { path })?;
+            let (folder, left_out) = read_folder(&folder, if root { "" } else { path }, &mut None)?;
             return Ok(Selection::Folder(folder, left_out));
         }
         let format = format_of(path).ok_or("unsupported_type")?;
@@ -263,7 +272,11 @@ fn open_root(root: &Path) -> std::io::Result<File> {
 
 /// The files to play in a directory already opened, in order. The listing has no
 /// entries, and is there only if something was left out.
-fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>), &'static str> {
+fn read_folder(
+    directory: &File,
+    path: &str,
+    refused_listing: &mut Option<Listing>,
+) -> Result<(Folder, Option<Listing>), &'static str> {
     // First, so that the names below stay until they are played.
     let in_use = match path.starts_with(COPIES) {
         true => {
@@ -275,8 +288,10 @@ fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>)
         false => None,
     };
     let mut listing = scan(directory, false, natural_order)?;
+    let partial = listing.truncated || listing.unsupported_names > 0;
     let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
     if names.is_empty() {
+        *refused_listing = partial.then_some(listing);
         return Err("nothing_playable");
     }
     let folder = Folder {
@@ -286,7 +301,6 @@ fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>)
         start: (0, 0),
         in_use,
     };
-    let partial = listing.truncated || listing.unsupported_names > 0;
     Ok((folder, partial.then_some(listing)))
 }
 

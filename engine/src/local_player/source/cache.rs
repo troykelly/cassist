@@ -344,9 +344,13 @@ pub(super) fn refusal(problem: Problem) -> shelf::Refusal {
     }
 }
 
-/// Other files on the server make another name.
+/// Other files or timing on the server make another name.
 fn name(target: &Target, originals: &Originals<'_>) -> String {
     let mut hash = Sha256::new();
+    // The old name began with an ID length, which can never be this large.
+    // A label still identifies an older copy, but cannot prove its timing.
+    hash.update(b"ABS-layout-v1\0");
+    hash.update((originals.tracks().len() as u64).to_le_bytes());
     // Lengths first, so that no two lists look the same.
     let mut add = |text: &str| {
         hash.update((text.len() as u64).to_le_bytes());
@@ -358,6 +362,17 @@ fn name(target: &Target, originals: &Originals<'_>) -> String {
         add(track.id.as_str());
         add(track.title.as_deref().unwrap_or_default());
         add(track.mime_type.as_deref().unwrap_or_default());
+    }
+    // Two fixed fields per file, in server order. JSON numbers are finite;
+    // reserve a NaN for missing values and give both signs of zero one name.
+    let seconds = |value: Option<f64>| match value {
+        None => u64::MAX,
+        Some(0.0) => 0,
+        Some(number) => number.to_bits(),
+    };
+    for &(offset, duration) in &originals.spans {
+        hash.update(seconds(offset).to_le_bytes());
+        hash.update(seconds(duration).to_le_bytes());
     }
     let digest = hash.finalize();
     let digits = digest[..NAME / 2].iter();

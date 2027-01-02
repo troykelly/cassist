@@ -3,7 +3,7 @@
 //! The answers about pairing are printed by `owner`.
 
 use super::confirm::{confirm, Question};
-use super::library::MAX_NAME;
+use super::library::{Listing, MAX_NAME};
 use super::protocol::{
     current_user, socket_directory, Request, Response, COMMAND_LIMIT, IO_LIMIT, MAX_REQUEST,
     MAX_RESPONSE, SOCKET,
@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 pub(super) fn run(request: &Request) -> Result<(), Cow<'static, str>> {
     let mut response = ask(request)?;
     if let Some(error) = response.error.take() {
+        if let (Request::Play { .. }, Some(listing)) = (request, &response.listing) {
+            let _ = print_warnings(listing);
+        }
         return Err(error.into());
     }
     print(request, &response).map_err(|_| "client_io".into())
@@ -132,20 +135,25 @@ fn print(request: &Request, response: &Response) -> std::io::Result<()> {
             let suffix = if entry.directory { "/" } else { "" };
             writeln!(stdout, "{prefix}{}{suffix}", entry.name)?;
         }
-        let mut stderr = std::io::stderr().lock();
-        if listing.truncated {
-            writeln!(stderr, "list_truncated")?;
-        }
-        if listing.unsupported_names > 0 {
-            writeln!(
-                stderr,
-                "unsupported_names {}: left out, because a name is not UTF-8, is longer than \
-                 {MAX_NAME} bytes, or contains control or text-direction characters",
-                listing.unsupported_names
-            )?;
-        }
+        print_warnings(listing)?;
     }
     stdout.flush()
+}
+
+fn print_warnings(listing: &Listing) -> std::io::Result<()> {
+    let mut stderr = std::io::stderr().lock();
+    if listing.truncated {
+        writeln!(stderr, "list_truncated")?;
+    }
+    if listing.unsupported_names > 0 {
+        writeln!(
+            stderr,
+            "unsupported_names {}: left out, because a name is not UTF-8, is longer than \
+                 {MAX_NAME} bytes, or contains control or text-direction characters",
+            listing.unsupported_names
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

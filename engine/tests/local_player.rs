@@ -966,6 +966,15 @@ fn plays_a_folder_in_natural_order() {
     // A folder without music is refused, and changes nothing.
     fs::create_dir(fixture.path("library/empty")).unwrap();
     fixture.refuse(&["play", "empty"], "nothing_playable");
+    fs::write(fixture.path("library/empty/bad\n.flac"), LONG).unwrap();
+    let (ok, stdout, stderr) = fixture.client(&["play", "empty"]);
+    assert!(!ok);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        stderr,
+        "unsupported_names 1: left out, because a name is not UTF-8, is longer than 255 \
+         bytes, or contains control or text-direction characters\nnothing_playable\n"
+    );
     fixture.refuse(&["play", "missing"], "not_found");
     assert_eq!(fixture.status()["queueLength"], 3);
 
