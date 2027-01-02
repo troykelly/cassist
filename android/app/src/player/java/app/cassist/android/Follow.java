@@ -36,7 +36,7 @@ final class Follow implements RouterConnection.Connector {
 
     /** What is known of a new address that was tried. */
     private static final class Tried {
-        long at, notBefore;
+        long at, notBefore, retryAfter;
         /** It was busy, so one more try does not count. */
         boolean free;
     }
@@ -108,7 +108,7 @@ final class Follow implements RouterConnection.Connector {
         ears.stop();
     }
 
-    /** A person wants a new try. Then nothing waits ten minutes any more, but at most once in a minute. */
+    /** A person can clear failure penalties once a minute, but not a server's Retry-After. */
     @Override public void person() {
         if (person != null && now() - person < PERSON) return;
         person = now();
@@ -124,7 +124,8 @@ final class Follow implements RouterConnection.Connector {
             @Override public void network(boolean there) { if (!old() && !there) offers.clear(); }
             @Override public void says(String service, Offer offer) {
                 if (old()) return;
-                if (offer != null && offer.id().equals(id)) offers.put(service, offer); else offers.remove(service);
+                if (offer == null || !offer.id().equals(id)) offers.remove(service);
+                else if (offers.size() < Nearby.MOST || offers.containsKey(service)) offers.put(service, offer);
             }
             @Override public void gone(String service) { if (!old()) offers.remove(service); }
         });
@@ -147,7 +148,10 @@ final class Follow implements RouterConnection.Connector {
         if (listening == null) return null;
         long now = now();
         while (!counted.isEmpty() && now - counted.getFirst() >= LONG) counted.removeFirst();
-        tried.values().removeIf(one -> now - one.at >= LONG && now - one.notBefore >= 0);
+        // Even a capped Retry-After gets its free turn. Forget an unused turn
+        // after one more counting window, even if the announcement disappeared.
+        tried.values().removeIf(one -> now - one.at >= LONG && now - one.notBefore >= 0
+                && now - one.retryAfter >= (one.free ? LONG : 0));
         var places = new ArrayList<LocalOrigin>();
         for (var offer : offers.values()) for (var place : offer.at()) if (!place.equals(trusted) && !place.equals(followed)) places.add(place);
         var ways = ears.ways().to(places);
@@ -155,7 +159,7 @@ final class Follow implements RouterConnection.Connector {
         for (var place : ways.keySet()) {
             var before = tried.get(place);
             if (before == null) fresh.add(place);
-            else if (now - before.notBefore >= 0) (before.free ? free : again).add(place);
+            else if (now - before.notBefore >= 0 && now - before.retryAfter >= 0) (before.free ? free : again).add(place);
         }
         var from = !free.isEmpty() ? free : counted.size() >= MOST ? List.<LocalOrigin>of() : !fresh.isEmpty() ? fresh : again;
         if (from.isEmpty()) return null;
@@ -218,6 +222,7 @@ final class Follow implements RouterConnection.Connector {
         private void fresh(Choice choice) {
             var mine = tried.computeIfAbsent(choice.place(), any -> new Tried());
             mine.at = now();
+            mine.retryAfter = mine.at;
             mine.free = false;
             if (!choice.free()) counted.addLast(mine.at);
             attempt(choice.place(), choice::way, Where.NEW, refused -> {
@@ -225,7 +230,9 @@ final class Follow implements RouterConnection.Connector {
                 mine.free = first;
                 // Without an answer and without a certificate, nothing is known about it.
                 boolean silent = refused.refusal == Refusal.UNAVAILABLE && !busy(refused);
-                mine.notBefore = now() + (silent ? SOON : first ? Math.max(SOON, waits(refused)) : LONG);
+                long answered = now();
+                mine.retryAfter = answered + (busy(refused) ? waits(refused) : 0);
+                mine.notBefore = answered + (silent || first ? SOON : LONG);
             });
         }
 
