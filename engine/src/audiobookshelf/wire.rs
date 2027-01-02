@@ -873,13 +873,15 @@ fn start(
     let begins: Option<Vec<f64>> = files.iter().map(|(start, _)| *start).collect();
     let begins = begins.filter(|begins| begins.is_sorted())?;
     let file = begins.iter().rposition(|start| *start <= time)?;
-    let offset = time - begins[file];
-    // Behind the end of its file, which only the last one can have after it.
-    if files[file].1.is_some_and(|duration| offset >= duration) {
+    let begin = begins[file];
+    let (_, duration) = files[file];
+    // Compare in item time: subtracting the start can put an exact end just
+    // inside the file. A cursor below the rounded end still resumes normally.
+    if duration.is_some_and(|duration| time >= begin + duration) {
         return None;
     }
     // The cast cannot fail: it saturates, and the player has a limit.
-    let milliseconds = (offset * 1000.0) as u64;
+    let milliseconds = ((time - begin) * 1000.0) as u64;
     (file > 0 || milliseconds > 0).then_some(Start { file, milliseconds })
 }
 
@@ -1115,5 +1117,20 @@ mod start_tests {
         let files = [(Some(0.0), None)];
         let place = start(at(5.0, false), &target, &files).unwrap();
         assert_eq!((place.file, place.milliseconds), (0, 5_000));
+    }
+
+    #[test]
+    fn a_fractional_file_end_is_not_a_resume_position() {
+        let target = Target::book(Id::new("book-1").unwrap());
+        let at = |time: f64| {
+            json!({"libraryItemId": "book-1", "episodeId": null, "duration": 20.5,
+                   "progress": 1, "currentTime": time, "lastUpdate": 1, "isFinished": false})
+        };
+        let files = [(Some(0.0), Some(20.1)), (Some(20.1), Some(0.4))];
+        let found = |time| start(at(time), &target, &files).map(|s| (s.file, s.milliseconds));
+        assert_eq!(found(20.1), Some((1, 0)));
+        assert_eq!(found(20.5_f64.next_down()), Some((1, 399)));
+        assert_eq!(found(20.5), None);
+        assert_eq!(found(20.5_f64.next_up()), None);
     }
 }
