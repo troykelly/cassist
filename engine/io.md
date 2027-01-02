@@ -2,7 +2,8 @@
 
 The engine is a router. **Inputs** and **outputs** exist on their own, and **routes** lead from any
 input to any outputs, or nowhere. [`engine/src/io.rs`](src/io.rs) is what every kind of them has in
-common: traits, types and registration. **Nothing in the engine uses it yet**, and no kind exists.
+common: traits, types and registration. The public registry can open kinds, but the daemon does
+not yet open them for playback.
 
 Each has two sides. `Input` or `Output` is for the renderer alone, and never waits. `Control` is for the
 API: the state, the settings in force, changes, listeners, volume and what goes wrong.
@@ -52,8 +53,9 @@ pub(super) fn register(registry: &mut Registry) {
 7. **An input waits for its sender.** If the sound stops, it is `Suspended` with a reason, its routes
    are silent, and the sound returns with the sender, once its clock is locked. That ends only when
    somebody removes the input or the route. **An output that took a device does not come back:** if that
-   is lost or taken, it has `Ended`. One that only offers a stream is `Suspended` while it has no
-   listener or no reservation. **Say `takes_a_device`** if others could use the device, such as a
+   is lost or taken, it has `Ended`. A stream that requires and can detect a listener or reservation
+   is `Suspended` when that prerequisite is absent. A multicast output that cannot detect listeners
+   reports local readiness only. **Say `takes_a_device`** if others could use the device, such as a
    speaker: the core then opens it only when an input that plays is routed to it, and drops it after
    that. After a restart of the engine, no player starts and no device is taken.
 8. **One input, many routes:** the core reads an input once and shares it. Do not open it twice.
