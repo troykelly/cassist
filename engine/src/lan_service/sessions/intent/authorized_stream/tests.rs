@@ -1985,8 +1985,17 @@ fn composed_service_worker(case: Composed) {
         packets
     };
     assert!(cost.polls < 20);
+    // A successful UDP send does not guarantee immediate loopback readability.
+    // Only wait for expected packets, after the worker has returned.
+    if expected > 0 {
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        rx.set_nonblocking(false).unwrap();
+    }
     for i in 0..expected {
-        let n = rx.recv(&mut bytes).unwrap();
+        let n = rx
+            .recv(&mut bytes)
+            .unwrap_or_else(|err| panic!("{case:?}: packet {} of {expected}: {err}", i + 1));
         assert_eq!(n, 204);
         let p = Packet::parse(&bytes[..n]).unwrap();
         assert_eq!(p.sequence, 65534u16.wrapping_add(i as u16));
@@ -2010,6 +2019,9 @@ fn composed_service_worker(case: Composed) {
                     .iter()
                     .flat_map(|s| s.to_be_bytes())));
         }
+    }
+    if expected > 0 {
+        rx.set_nonblocking(true).unwrap();
     }
     assert_eq!(
         rx.recv(&mut bytes).unwrap_err().kind(),
