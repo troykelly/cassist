@@ -1154,6 +1154,99 @@ fn stop_clears_real_skip_history_over_a_paired_socket() {
 }
 
 #[test]
+fn a_reconnected_paired_socket_sees_the_current_paused_track() {
+    use serde_json::json;
+
+    let player_fixture = crate::local_player::fixture::Fixture::silent();
+    player_fixture.file("album/01-first.flac");
+    player_fixture.file("album/02-second.flac");
+    let real = RealPlayer::with_fixture(player_fixture);
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    real.run(async {
+        let watch_op = "localplayer.watch";
+        let op = "localplayer.command";
+        let seek = |ms, instance| json!({"kind":"seek","positionMs":ms,"trackInstance":instance});
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+        ask(&mut socket, 2, "localplayer.browse", json!({})).await;
+        let list = answer(&mut socket).await;
+        let album = &list["body"]["items"][0];
+        assert_eq!(album["title"], "album");
+        ask(&mut socket, 3, op, json!({"kind":"play","id":album["id"]})).await;
+        outcome_and_state(&mut socket, 3, "playing").await;
+        command(&mut socket, 4, "pause").await;
+        outcome_and_state(&mut socket, 4, "paused").await;
+        command(&mut socket, 5, "next").await;
+        let second = outcome_and_snapshot(&mut socket, 5, |s| s["queue"]["position"] == 2).await;
+        let instance = second["track"]["trackInstance"].as_u64().unwrap();
+        ask(&mut socket, 6, op, seek(4_321, instance)).await;
+        let before =
+            outcome_and_snapshot(&mut socket, 6, |s| s["track"]["positionMs"] == 4_321).await;
+        assert_eq!(before["state"], "paused");
+        drop(socket);
+
+        // The socket changes; the paired service and the player do not.
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        ask(&mut socket, 1, watch_op, json!({})).await;
+        let reply = answer(&mut socket).await;
+        assert_eq!(reply["type"], "result");
+        assert_eq!(reply["id"], 1);
+        let body = &reply["body"];
+        let watch = body["watchId"].as_str().unwrap();
+        assert_eq!(body["sequence"], 0);
+        let snapshot = &body["snapshot"];
+        assert_eq!(snapshot["state"], "paused");
+        assert_eq!(snapshot["controlAllowed"], true);
+        assert_eq!(snapshot["queue"]["position"], 2);
+        assert_eq!(snapshot["queue"]["length"], 2);
+        assert_eq!(snapshot["track"]["title"], "02-second");
+        assert_eq!(snapshot["track"]["positionMs"], 4_321);
+        let recovered = snapshot["track"]["trackInstance"].as_u64().unwrap();
+        assert_eq!(recovered, instance);
+        say(
+            &mut socket,
+            json!({"type":"watchAck","watchId":watch,"sequence":0}),
+        )
+        .await;
+
+        ask(&mut socket, 2, op, seek(1_234, recovered)).await;
+        let (mut accepted, mut changed) = (false, false);
+        while !accepted || !changed {
+            let message = answer(&mut socket).await;
+            if message["type"] == "watchEvent" {
+                assert!(!changed);
+                assert_eq!(message["watchId"], watch);
+                assert_eq!(message["sequence"], 1);
+                let shown = &message["snapshot"];
+                assert_eq!(shown["state"], "paused");
+                assert_eq!(shown["queue"], snapshot["queue"]);
+                assert_eq!(shown["track"]["trackInstance"], recovered);
+                assert_eq!(shown["track"]["positionMs"], 1_234);
+                say(
+                    &mut socket,
+                    json!({"type":"watchAck","watchId":watch,"sequence":1}),
+                )
+                .await;
+                changed = true;
+            } else {
+                assert!(!accepted);
+                assert_eq!(
+                    message,
+                    json!({"type":"result","id":2,"body":{"outcome":"accepted"}})
+                );
+                accepted = true;
+            }
+        }
+        command(&mut socket, 3, "stop").await;
+        outcome_and_state(&mut socket, 3, "stopped").await;
+    });
+    service.shutdown().unwrap();
+    real.fixture.end();
+}
+
+#[test]
 fn previous_uses_the_paused_position_over_a_paired_socket() {
     let player_fixture = crate::local_player::fixture::Fixture::silent();
     for file in ["one", "two", "three"] {
