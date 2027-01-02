@@ -57,6 +57,8 @@ pub(super) struct Shown {
     /// Changes with every block, so it wakes nobody by itself. A seek or
     /// a break counts in the view as well.
     pub(super) frame: u64,
+    #[cfg(test)]
+    pub(super) stopped_publications: usize,
 }
 
 pub(super) struct Board {
@@ -71,6 +73,8 @@ impl Board {
             shown: Mutex::new(Shown {
                 view: View::STOPPED,
                 frame: 0,
+                #[cfg(test)]
+                stopped_publications: 0,
             }),
             changes: watch::Sender::new(false),
         }
@@ -89,6 +93,11 @@ impl Board {
         let before = (self.changes.receiver_count() > 0).then(|| shown.view.clone());
         change(&mut shown);
         let changed = before.is_some_and(|before| before != shown.view);
+        // A watch receiver can coalesce two publications before it runs.
+        #[cfg(test)]
+        if changed && shown.view.state == State::Stopped {
+            shown.stopped_publications += 1;
+        }
         drop(shown);
         if changed {
             // Never waits for a subscriber.

@@ -427,6 +427,8 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     device.command(&json!({"kind": "stop"}));
     device.until("silence", |shown| shown["state"] == "stopped");
     assert_eq!(device.shown["track"], Value::Null);
+    assert_eq!(device.shown["queue"], Value::Null);
+    assert_eq!(device.shown["skipped"], Value::Null);
     fixture.wait("tools to end", Fixture::children_gone);
 
     // At once, and without a question to the device.
