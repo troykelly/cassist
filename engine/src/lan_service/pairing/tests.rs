@@ -1379,6 +1379,113 @@ fn previous_uses_the_paused_position_over_a_paired_socket() {
 }
 
 #[test]
+fn a_paired_device_recovers_the_track_after_losing_the_next_reply() {
+    use futures_util::StreamExt as _;
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let player_fixture = crate::local_player::fixture::Fixture::silent();
+    for file in ["01-first", "02-second", "03-third"] {
+        player_fixture.file(&format!("album/{file}.flac"));
+    }
+    let real = RealPlayer::with_fixture(player_fixture);
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    let controller = service.paired_controllers().unwrap()[0].controller_id;
+    let orders = real.link.linked().controllers().get(controller);
+    let paused_at = |snapshot: &Value, position, title| {
+        assert_eq!(snapshot["state"], "paused");
+        assert_eq!(snapshot["queue"]["position"], position);
+        assert_eq!(snapshot["queue"]["length"], 3);
+        assert_eq!(snapshot["track"]["title"], title);
+        snapshot["track"]["trackInstance"].as_u64().unwrap()
+    };
+
+    let first = real.run(async {
+        let mut setup = player_socket(&service, &fixture, &token).await;
+        assert_eq!(start_watch(&mut setup, 1).await["state"], "stopped");
+        ask(&mut setup, 2, "localplayer.browse", json!({})).await;
+        let list = answer(&mut setup).await;
+        let album = &list["body"]["items"][0];
+        assert_eq!(album["title"], "album");
+        ask(
+            &mut setup,
+            3,
+            "localplayer.command",
+            json!({"kind":"play","id":album["id"]}),
+        )
+        .await;
+        outcome_and_state(&mut setup, 3, "playing").await;
+        command(&mut setup, 4, "pause").await;
+        let paused = outcome_and_state(&mut setup, 4, "paused").await;
+        let first = paused_at(&paused, 1, "01-first");
+        setup.close(None).await.unwrap();
+        while !matches!(setup.next().await.unwrap().unwrap(), Message::Close(_)) {}
+        first
+    });
+
+    let hold = real.fixture.hold();
+    real.run(async {
+        let mut old = player_socket(&service, &fixture, &token).await;
+        assert!(!orders.is_open(Slot::Command));
+        command(&mut old, 1, "next").await;
+        // No watch on this socket. This reply follows handover, not completion.
+        ask(&mut old, 2, "engine.capabilities", json!({})).await;
+        let capabilities = answer(&mut old).await;
+        assert_eq!(capabilities["type"], "result");
+        assert_eq!(capabilities["id"], 2);
+        assert!(orders.is_open(Slot::Command));
+        old.close(None).await.unwrap();
+        assert!(matches!(old.next().await, Some(Ok(Message::Close(_)))));
+        drop(old);
+        assert!(orders.is_open(Slot::Command));
+
+        // The original command is still with the player after reconnect.
+        let mut current = player_socket(&service, &fixture, &token).await;
+        assert!(orders.is_open(Slot::Command));
+        ask(&mut current, 1, "localplayer.watch", json!({})).await;
+        let reply = answer(&mut current).await;
+        assert_eq!(reply["type"], "result");
+        assert_eq!(reply["id"], 1);
+        let watch = &reply["body"]["watchId"];
+        assert!(watch.is_string());
+        assert_eq!(reply["body"]["sequence"], 0);
+        assert_eq!(paused_at(&reply["body"]["snapshot"], 1, "01-first"), first);
+        say(
+            &mut current,
+            json!({"type":"watchAck","watchId":watch,"sequence":0}),
+        )
+        .await;
+        assert!(orders.is_open(Slot::Command));
+        drop(hold);
+        while orders.is_open(Slot::Command) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Reconcile from the new watch, without sending Next again.
+        loop {
+            let event = answer(&mut current).await;
+            assert_eq!(event["type"], "watchEvent");
+            assert_eq!(&event["watchId"], watch);
+            let sequence = event["sequence"].as_u64().unwrap();
+            say(
+                &mut current,
+                json!({"type":"watchAck","watchId":watch,"sequence":sequence}),
+            )
+            .await;
+            let snapshot = &event["snapshot"];
+            if snapshot["track"]["trackInstance"] != first {
+                assert!(paused_at(snapshot, 2, "02-second") > first);
+                break;
+            }
+        }
+    });
+    service.shutdown().unwrap();
+    real.fixture.end();
+}
+
+#[test]
 fn a_service_that_starts_again_still_knows_the_command_without_an_answer() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
