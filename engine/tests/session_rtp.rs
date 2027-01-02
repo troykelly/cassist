@@ -13,7 +13,7 @@ use cassist_engine::{
     },
     session::{
         output::{Error as OutputError, OutputLimits, SessionOutput},
-        Limits,
+        End, Limits, State,
     },
     Config, ContentEpoch, Input, Tracking,
 };
@@ -641,6 +641,62 @@ fn reset_clock_overrun_and_short_timer_drain_never_pad_or_replay() {
         assert_eq!(out.checkpoint(), None);
     }
 }
+#[test]
+fn clean_rtp_drain_after_rejoin_does_not_confirm_an_armed_timer() {
+    let (mut out, content, mut clock, route) = setup(2, 5004);
+    let owner = out.id();
+    let mut survivor = bind(&mut out, 0, &mut clock, route);
+    let mut old = bind(&mut out, 1, &mut clock, route);
+    let mut replacement = binding(&out, 1, route);
+    replacement.ssrc = 99;
+    replacement.sequence = 42;
+
+    // One whole packet before rejoin, then one whole packet through the deadline.
+    out.schedule(owner, START + 96, u(2), None).unwrap();
+    render(&mut out, content, 48);
+    old.abandon(&mut out).unwrap();
+    assert_eq!(out.state(), State::Live);
+    let mut recovered =
+        SessionRtp::rebind_failed(&mut out, owner, replacement, &mut clock, NOW).unwrap();
+    assert_eq!(out.head(), START + 48);
+    render(&mut out, content, 48);
+    assert_eq!(out.head(), START + 96);
+    assert_eq!(out.state(), State::Ended(End::TimerUnconfirmed));
+
+    for (sink, sequences) in [
+        (&mut survivor, &[u16::MAX, 0][..]),
+        (&mut recovered, &[42][..]),
+    ] {
+        for sequence in sequences {
+            let mut sent = 0;
+            assert_eq!(
+                sink.poll(
+                    &mut out,
+                    &mut clock,
+                    || NOW,
+                    |packet| {
+                        assert_eq!(&packet.header()[2..4], &sequence.to_be_bytes());
+                        assert_eq!(packet.payload().len(), 192);
+                        sent += 1;
+                        Ok(())
+                    }
+                )
+                .unwrap(),
+                PackedPoll::Block { packets: 1 }
+            );
+            assert_eq!(sent, 1);
+        }
+        assert_eq!(
+            sink.poll(&mut out, &mut clock, || NOW, |_| panic!("extra packet"))
+                .unwrap(),
+            PackedPoll::Drained { discarded: None }
+        );
+    }
+    assert_eq!(out.subscribers(), 0);
+    assert_eq!(out.checkpoint(), None);
+    assert_eq!(out.state(), State::Ended(End::TimerUnconfirmed));
+}
+
 #[test]
 fn foreign_owner_cannot_consume_or_cancel_and_full_drain_is_not_presentation() {
     let (mut out, content, mut clock, tx) = setup(1, 5004);
