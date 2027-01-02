@@ -873,15 +873,16 @@ fn sleep_returns_its_generation_and_ends_with_the_playback() {
         })
         .unwrap();
     let mut stopping = player.order(Order::Stop).unwrap();
-    drop(speaker);
-    let mut speaker = Speaker::open(&rig);
-    let mut started = player.order(Order::Play(rig.track(3_000_000))).unwrap();
     drop(held);
     let timer = finish(&mut armed)
         .expect("owner")
         .expect("sleep")
         .expect("generation");
     assert_eq!(finish(&mut stopping), Some(Ok(None)));
+    // Stop retires the old output before we replace its FIFO.
+    drop(speaker);
+    let mut speaker = Speaker::open(&rig);
+    let mut started = player.order(Order::Play(rig.track(3_000_000))).unwrap();
     assert_eq!(finish(&mut started), Some(Ok(None)));
     let restarted = player.status().instance.expect("restart");
     speaker.expect(0..60_000);
