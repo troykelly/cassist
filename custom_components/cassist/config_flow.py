@@ -410,6 +410,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self._already_configured(existing)
             if self.source == SOURCE_ZEROCONF:
                 await self.async_set_unique_id(pin, raise_on_progress=False)
+            for other in self._peers(f"discovery:{pin}"):
+                context = other["context"]
+                if context["source"] == SOURCE_ZEROCONF and _DISCOVERY_RESERVATION not in context:
+                    self.hass.config_entries.flow.async_abort(other["flow_id"])
             return self.async_create_entry(title=TITLE, data=data)
         if (entry := self._entry()) is None:
             return await self.async_step_failed()
@@ -495,7 +499,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
     def _in_use(self) -> bool:
         return self._handle is not None and any(
             entry.data.get(CONF_PAIRING) == self._handle
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            for entry in self.hass.config_entries.async_entries(DOMAIN, include_ignore=False)
         )
 
     def _entry(self) -> ConfigEntry | None:

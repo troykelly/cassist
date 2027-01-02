@@ -301,7 +301,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.hass.config_entries.async_get_entry(entry.entry_id), entry)
         self.assertFalse(entry.discovery_keys)
 
-    async def test_ignored_discovery_leaves_manual_pairing_available(self):
+    async def ignore_notice(self):
         await self.discover()
         (progress,) = self.flows.async_progress_by_handler(DOMAIN)
         ignored = await self.flows.async_init(
@@ -310,8 +310,46 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(ignored["type"], CREATED)
         self.assertEqual(ignored["result"].unique_id, f"discovery:{self.engine.pin}")
+        return ignored["result"]
+
+    async def test_ignored_discovery_leaves_manual_pairing_available(self):
+        await self.ignore_notice()
         self.assert_abort(await self.discover(), "already_configured")
         self.assertEqual((await self.added()).unique_id, self.engine.pin)
+
+    async def test_ignored_discovery_does_not_block_unusable_file_recovery(self):
+        ignored = await self.ignore_notice()
+        await self.core_saves()
+        content = '{"version": 2}'
+        self.path.write_text(content, encoding="utf-8")
+        result = await self.file.recover()
+        (aside,) = result.untold
+        self.assertEqual((self.path.parent / aside).read_text(encoding="utf-8"), content)
+        self.assertIs(self.hass.config_entries.async_get_entry(ignored.entry_id), ignored)
+
+    async def test_ignored_discovery_does_not_keep_an_orphaned_key(self):
+        ignored = await self.ignore_notice()
+        entry = await self.added()
+        handle = entry.data[CONF_PAIRING]
+        await self.tidy({handle})
+        with patch.object(ConfigEntry, "async_remove", AsyncMock()):
+            await self.hass.config_entries.async_remove(entry.entry_id)
+        await self.core_saves()
+        self.assertIn(handle, self.disk()["pairings"])
+        await self.another_core()
+        result = await self.file.recover()
+        self.assertEqual(len(result.orphaned), 1)
+        self.assertEqual(self.disk()["pairings"], {})
+        self.assertIsNotNone(self.hass.config_entries.async_get_entry(ignored.entry_id))
+
+    async def test_manual_pairing_closes_only_the_matching_passive_notice(self):
+        matching = await self.discover()
+        other = await self.discover(self.notice(pin=ENVELOPE["spkiSha256"]))
+        self.assertEqual((await self.added()).unique_id, self.engine.pin)
+        ids = {flow["flow_id"] for flow in self.flows.async_progress_by_handler(DOMAIN)}
+        self.assertNotIn(matching["flow_id"], ids)
+        self.assertIn(other["flow_id"], ids)
+        self.assertEqual(self.engine.pairings, 1)
 
     async def test_discovery_reservation_blocks_competing_manual_redemption(self):
         discovered, manual = await self.discover(), await self.start()

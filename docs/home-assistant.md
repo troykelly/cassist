@@ -232,8 +232,10 @@ notice do not match, the form sends nothing; you can still use **Add integration
 If Home Assistant dismisses an unopened notice when the announcement goes away,
 this does not remove anything already paired. Once Home Assistant marks the flow
 as in use, it can still continue with the independent address and code. A notice
-never changes the address of an existing pairing; use **Reconfigure** if a paired player moves. This initial
-support does not validate live discovery across restarts or address changes.
+never changes the address of an existing pairing; use **Reconfigure** if a paired
+player moves. A successful manual pairing closes the matching discovery notice.
+The initial tests use synthetic notices. They do not establish live multicast
+discovery, or discovery after restarts or address changes (**DISC-HA**).
 
 ## Pair again
 

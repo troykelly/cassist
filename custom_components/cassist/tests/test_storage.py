@@ -35,7 +35,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.hass.async_stop, force=True)
         self.file = PairingFile.get(self.hass)
         self.entries = []
-        self.hass.config_entries = Mock(async_entries=lambda domain: list(self.entries))
+        self.hass.config_entries = Mock(async_entries=lambda domain, *, include_ignore=True: list(self.entries))
 
     def disk(self):
         return json.loads(self.path.read_text(encoding="utf-8"))["data"]
