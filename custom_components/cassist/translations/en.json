@@ -17,7 +17,20 @@
       },
       "discovery_pair": {
         "title": "Pair with a discovered Cassist player",
-        "description": "{mismatch_notice, select, mismatch {**Player mismatch. Nothing was sent.**\n\n} other {}}This notice is unverified. Get the address and one-time code directly from the music computer. Run `{pair_command}` in its terminal. The code expires in 5 minutes.\n\n**Pair manually:** Add integration → Cassist → Set up another instance of Cassist, if asked.\n\nHome Assistant users can see library folder and file names, the title, artist and album playing, and titles from the connected music server.",
+        "description": "This notice is unverified. Get the address and one-time code from the music computer, not the notice. Run `{pair_command}` in its terminal. Use the code within 5 minutes.\n\n**Pair manually:** Add integration → Cassist → Set up another instance of Cassist, if asked.\n\nHome Assistant users can see library folder and file names, the title, artist and album playing, and titles from the connected music server.",
+        "data": {
+          "address": "Address",
+          "code": "One-time code"
+        },
+        "data_description": {
+          "address": "Copy it from the player, for example `{example_address}`.",
+          "code": "Copy and paste the whole code. It is long because it also proves that this is your player."
+        },
+        "submit": "Pair"
+      },
+      "discovery_mismatch": {
+        "title": "Pair with a discovered Cassist player",
+        "description": "**Player mismatch. Nothing was sent.**\n\nThis notice is unverified. Get the address and one-time code from the music computer, not the notice. Run `{pair_command}` in its terminal. Use the code within 5 minutes.\n\n**Pair manually:** Add integration → Cassist → Set up another instance of Cassist, if asked.\n\nHome Assistant users can see library folder and file names, the title, artist and album playing, and titles from the connected music server.",
         "data": {
           "address": "Address",
           "code": "One-time code"

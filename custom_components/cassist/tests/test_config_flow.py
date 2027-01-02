@@ -139,6 +139,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         hass.data[loader.DATA_INTEGRATIONS][DOMAIN] = loader.Integration(
             hass, cassist.__name__, Path(cassist.__file__).parent,
             {"domain": DOMAIN, "name": "Synthetic Cassist", "version": "0.0.0", "config_flow": True},
+            top_level_files={"translations"},
         )
         hass.data[loader.DATA_COMPONENTS][DOMAIN] = cassist
         hass.data[loader.DATA_COMPONENTS][f"{DOMAIN}.config_flow"] = config_flow
@@ -277,18 +278,27 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovery_mismatch_sends_nothing_and_does_not_block_manual(self):
         flow = await self.discover(self.notice(pin=ENVELOPE["spkiSha256"]))
-        self.assertEqual(flow["description_placeholders"]["mismatch_notice"], "none")
+        self.assertEqual(flow["step_id"], "discovery_pair")
+        translated = await translation.async_get_translations(self.hass, "en", "config", {DOMAIN})
+
+        def description(form):
+            key = f"component.{DOMAIN}.config.step.{form['step_id']}.description"
+            return translated[key].format(**form["description_placeholders"])
+
+        normal = description(flow)
+        self.assertIn("This notice is unverified", normal)
+        self.assertIn("`cassist-engine player pair`", normal)
         code = self.engine.code()
         with patch.object(PairingFile, "get") as storage, patch.object(client, "open_pinned") as connect:
             result = await self.submit(flow, code=code)
-            self.assert_form(result, "discovery_pair", {"code": "discovery_mismatch"})
-            self.assertEqual(result["description_placeholders"]["mismatch_notice"], "mismatch")
+            self.assert_form(result, "discovery_mismatch", {"code": "discovery_mismatch"})
+            self.assertEqual(description(result), "**Player mismatch. Nothing was sent.**\n\n" + normal)
             self.assertNotIn(code, repr(result))
             corrected_code = self.engine.code(pin=ENVELOPE["spkiSha256"])
             wrong_address = ENVELOPE["origin"]
             retry = await self.submit(result, code=corrected_code, address=wrong_address)
             self.assert_form(retry, "discovery_pair", {"address": "address_mismatch"}, address=wrong_address)
-            self.assertEqual(retry["description_placeholders"]["mismatch_notice"], "none")
+            self.assertEqual(description(retry), normal)
             self.flows.async_dismiss_discovery_flows(ZeroconfServiceInfo, lambda _: True)
             self.assertTrue(self.flows.async_progress_by_handler(DOMAIN))
             storage.assert_not_called()

@@ -158,6 +158,9 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_discovery_pair(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self._async_fields("discovery_pair", user_input)
 
+    async def async_step_discovery_mismatch(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self.async_step_discovery_pair(user_input)
+
     async def async_step_ignore(self, user_input: dict[str, Any]) -> ConfigFlowResult:
         # Core copies the ID from a discovery window. A stale Ignore action
         # must never create an ignored entry under a real pairing ID.
@@ -197,18 +200,16 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _show_fields(self) -> ConfigFlowResult:
         errors, self._errors = self._errors, {}
-        placeholders = self._placeholders(example_address=EXAMPLE_ADDRESS)
-        if self._form == "discovery_pair":
-            placeholders["mismatch_notice"] = (
-                "mismatch" if errors.get(_CODE) == "discovery_mismatch" else "none"
-            )
+        step_id = self._form
+        if step_id == "discovery_pair" and errors.get(_CODE) == "discovery_mismatch":
+            step_id = "discovery_mismatch"
         return self.async_show_form(
-            step_id=self._form,
+            step_id=step_id,
             data_schema=self.add_suggested_values_to_schema(
                 _SCHEMA, {_ADDRESS: self._address} if self._address else None
             ),
             errors=errors,
-            description_placeholders=placeholders,
+            description_placeholders=self._placeholders(example_address=EXAMPLE_ADDRESS),
         )
 
     async def _async_submit(self, user_input: dict[str, Any]) -> ConfigFlowResult:
