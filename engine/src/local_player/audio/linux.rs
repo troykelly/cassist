@@ -262,6 +262,11 @@ impl Player {
         self.board.has_ended()
     }
 
+    #[cfg(test)]
+    pub(super) fn stopped_publications(&self) -> usize {
+        self.board.lock().stopped_publications
+    }
+
     pub(in crate::local_player) fn status(&self) -> Status {
         self.board.status(FRAMES_PER_MS)
     }
@@ -1508,19 +1513,24 @@ impl Owner {
     }
 
     fn stop(&mut self) {
-        self.end();
         // The timer is cancelled. The session stays until the next explicit
         // play replaces it, so stop and play do not build two sessions.
-        self.board.update(|shown| {
-            shown.view.skipped = 0;
-            shown.view.last_skipped = None;
-        });
+        self.finish(false);
     }
 
     /// Stops, but still reports which tracks of a folder were skipped.
     fn end(&mut self) {
+        self.finish(true);
+    }
+
+    fn finish(&mut self, keep_skips: bool) {
         self.release();
         self.board.update(|shown| {
+            // Publish the stopped state and its skip history together.
+            if !keep_skips {
+                shown.view.skipped = 0;
+                shown.view.last_skipped = None;
+            }
             shown.view = View {
                 skipped: shown.view.skipped,
                 last_skipped: shown.view.last_skipped.take(),

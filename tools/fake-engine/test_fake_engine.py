@@ -122,6 +122,34 @@ class Rules(unittest.TestCase):
         self.assertEqual(paused['state'], 'paused')
         self.assertNotEqual(paused['revision'], after['revision'])
 
+    def test_pause_and_resume_in_one_list_revise_the_input_once(self):
+        source = self.apply(play())['results'][0]['id']
+        pause = {'kind': 'transport', 'input': source, 'action': 'pause'}
+        resume = {'kind': 'transport', 'input': source, 'action': 'resume'}
+        before = self.state()
+        revision = before['inputs'][source]['revision']
+        count = self.engine.count
+
+        self.assertFalse(self.apply(resume)['changed'])  # Already playing.
+        self.assertFalse(self.apply(pause, resume, check=True)['changed'])
+        self.assertEqual(self.apply(pause, resume, {'kind': 'route', 'from': source, 'to': 'out-nowhere'})['code'], 'not_found')
+        self.assertEqual((self.state(), self.engine.count), (before, count))
+
+        answer = self.apply(pause, resume, expect={source: revision})
+        self.assertEqual(answer['results'], [{'id': source}, {'id': source}])
+        after = self.state()
+        current = after['inputs'][source]
+        self.assertNotEqual(current['revision'], revision)
+        self.assertEqual(self.engine.count, count + 1)
+        self.assertEqual(current['state'], 'playing')
+        self.assertEqual(current['player']['track'], before['inputs'][source]['player']['track'])
+        self.assertEqual(after['routes'], before['routes'])
+
+        refused = self.apply({'kind': 'createBus', 'name': 'Must not be created'}, expect={source: revision})
+        self.assertEqual((refused['code'], refused['id']), ('stale', source))
+        self.assertEqual(refused['current'], {'state': 'playing', 'outputs': ['out-kitchen'], 'revision': current['revision']})
+        self.assertEqual(self.state(), after)
+
     def test_input_revision_does_not_change_when_next_ends_the_list(self):
         source = self.apply(play())['results'][0]['id']
         before = self.state()['inputs'][source]['revision']

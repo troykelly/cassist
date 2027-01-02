@@ -284,6 +284,37 @@ fn kernel_ns() -> u64 {
     bc::ptp::linux::sample::monotonic_ns().unwrap()
 }
 
+fn check_loopback_packets(
+    rx: &std::net::UdpSocket,
+    expected: usize,
+    case: impl std::fmt::Debug,
+    mut check: impl FnMut(usize, Packet<'_>),
+) {
+    // Send success does not guarantee immediate loopback readability. Only
+    // wait for expected packets, after the worker has returned.
+    if expected > 0 {
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        rx.set_nonblocking(false).unwrap();
+    }
+    // One extra byte detects oversized datagrams even when recv truncates.
+    let mut bytes = [0; 205];
+    for i in 0..expected {
+        let n = rx
+            .recv(&mut bytes)
+            .unwrap_or_else(|err| panic!("{case:?}: packet {} of {expected}: {err}", i + 1));
+        assert_eq!(n, 204);
+        check(i, Packet::parse(&bytes[..n]).unwrap());
+    }
+    if expected > 0 {
+        rx.set_nonblocking(true).unwrap();
+    }
+    assert_eq!(
+        rx.recv(&mut bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Forecast {
     Good,
@@ -1018,18 +1049,10 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
             _ => unreachable!(),
         }
         assert!(cost.polls < 20, "{cost:?}");
-        let mut received = 0;
-        // One extra byte detects oversized datagrams even when recv truncates.
-        let mut buffer = [0u8; 205];
-        loop {
-            let n = match rx.recv(&mut buffer) {
-                Ok(n) => n,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => panic!("synthetic UDP receive: {err}"),
-            };
-            assert_eq!(n, 204);
-            assert!(received < 3);
-            let p = Packet::parse(&buffer[..n]).unwrap();
+        let expected = sends.get();
+        assert!(expected <= 3, "{fault:?}");
+        assert_eq!(expected as u64, cost.packets, "{fault:?}");
+        check_loopback_packets(&rx, expected, fault, |received, p| {
             assert_eq!(p.sequence, 65534u16.wrapping_add(received as u16));
             assert_eq!(
                 p.timestamp,
@@ -1039,10 +1062,7 @@ fn run_with_timing(fault: Forecast, timing: Timing) {
                 .iter()
                 .flat_map(|s| s.to_be_bytes());
             assert!(p.payload.iter().copied().eq(expected));
-            received += 1;
-        }
-        assert_eq!(received, sends.get());
-        assert_eq!(received as u64, cost.packets);
+        });
         assert!(fence.is_drained());
         assert!(!owner.reserved_in_fixture());
         transaction::reconcile(&mut sessions, now.monotonic);
@@ -1985,10 +2005,7 @@ fn composed_service_worker(case: Composed) {
         packets
     };
     assert!(cost.polls < 20);
-    for i in 0..expected {
-        let n = rx.recv(&mut bytes).unwrap();
-        assert_eq!(n, 204);
-        let p = Packet::parse(&bytes[..n]).unwrap();
+    check_loopback_packets(&rx, expected, case, |i, p| {
         assert_eq!(p.sequence, 65534u16.wrapping_add(i as u16));
         assert_eq!(p.timestamp, 48_000 + START as u32 + 17 + 48 * i as u32);
         if url_accepted && i >= 2 {
@@ -2010,11 +2027,7 @@ fn composed_service_worker(case: Composed) {
                     .iter()
                     .flat_map(|s| s.to_be_bytes())));
         }
-    }
-    assert_eq!(
-        rx.recv(&mut bytes).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    });
     assert!(fence.is_drained());
     assert!(!owner.reserved_in_fixture());
     let sessions = state.sessions.as_ref().unwrap().lock().unwrap();

@@ -3016,6 +3016,96 @@ fn key(n: u64) -> String {
 }
 
 #[test]
+fn session_limit_preserves_existing_watch_and_allows_retry_after_retirement() {
+    let f = session_fixture();
+    let owner = session_pair(&f, session_acl(true));
+    let token = &owner["accessToken"];
+    let caps = f.request(&cap_head(token), &[]).body;
+    let instance = caps["engineInstance"].as_str().unwrap();
+    let limit = caps["maxSessions"].as_u64().unwrap();
+    // Use the advertised v1 bound, below the controller's 64-receipt quota.
+    assert!((2..=32).contains(&limit));
+    let create = |n| {
+        request_session(
+            &f,
+            &owner,
+            "POST",
+            "/v1/sessions",
+            &format!("{}Engine-Instance: {instance}\r\n", key(n)),
+            r#"{"targetSetId":"syntheticTarget"}"#,
+        )
+    };
+    let first = create(0);
+    assert_eq!(first.status, 201);
+    let id = first.body["sessionId"].as_str().unwrap();
+    let path = format!("/v1/sessions/{id}");
+    for n in 1..limit - 1 {
+        assert_eq!(create(n).status, 201, "slot {n}");
+    }
+    let other = create(limit - 1);
+    assert_eq!(other.status, 201);
+    let other_id = other.body["sessionId"].as_str().unwrap();
+    let other_path = format!("/v1/sessions/{other_id}");
+    let other_rev = other.body["revision"].as_str().unwrap();
+
+    let mut client = app_connect_extensions(&f, token, true, true, true, true);
+    assert_eq!(app_read(&mut client)["type"], "hello");
+    let watch = app_watch(&mut client, 1, json!({"scope":"detail","sessionId":id}));
+    let watch_id = watch["body"]["watchId"].as_str().unwrap();
+    let revision = watch["body"]["snapshot"]["revision"].as_str().unwrap();
+    assert_eq!(first.body["revision"], revision);
+    app_send_frame(
+        &mut client,
+        json!({"type":"watchAck","watchId":watch_id,"sequence":0}),
+    );
+    let snapshot = || request_session(&f, &owner, "GET", &path, "", "");
+    let before = snapshot();
+    assert_eq!(before.status, 200);
+    create(limit).problem(409, "session_limit", "Session limit");
+    let after = snapshot();
+    assert_eq!(after.status, 200);
+    assert_eq!(after.body, before.body);
+    assert_eq!(create(0).body, first.body);
+
+    let delete_headers = format!("{}If-Match: {other_rev}\r\n", key(limit + 1));
+    let retire = || request_session(&f, &owner, "DELETE", &other_path, &delete_headers, "");
+    assert_eq!(retire().status, 204);
+    assert_eq!(retire().status, 204);
+    // The refusal must not leave a receipt for this exact create request.
+    let retry = create(limit);
+    assert_eq!(retry.status, 201);
+    let retry_id = retry.body["sessionId"].as_str().unwrap();
+    assert_ne!(retry_id, id);
+    assert_ne!(retry_id, other_id);
+    assert!(retry
+        .headers
+        .lines()
+        .any(|header| header == format!("Location: /v1/sessions/{retry_id}")));
+    let replay = create(limit);
+    assert_eq!(replay.status, 201);
+    assert_eq!(replay.body, retry.body);
+
+    let edit = request_session(
+        &f,
+        &owner,
+        "POST",
+        &path,
+        &format!("{}If-Match: {revision}\r\n", key(limit + 2)),
+        r#"{"kind":"enqueue","sourceId":"syntheticSource","beforeEntryId":null}"#,
+    );
+    assert_eq!(edit.status, 200);
+    let event = app_read(&mut client);
+    assert_eq!(event["type"], "watchEvent");
+    assert_eq!(event["watchId"], watch_id);
+    assert_eq!(event["sequence"], 1);
+    assert_eq!(event["snapshot"]["revision"], edit.body["revision"]);
+    assert_eq!(
+        event["snapshot"]["session"]["queue"][0]["sourceId"],
+        "syntheticSource"
+    );
+}
+
+#[test]
 fn app_wss_stopped_queue_commands_share_cas_watch_and_replay() {
     let f = session_fixture();
     let owner = session_pair(&f, session_acl(true));

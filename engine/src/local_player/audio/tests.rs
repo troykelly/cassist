@@ -2121,6 +2121,32 @@ fn a_seek_near_the_end_still_moves_on() {
 }
 
 #[test]
+fn stop_publishes_the_cleared_folder_once() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let album = rig.album(&[None, Some(480_000)]);
+    player.play_folder(album).unwrap();
+    speaker.expect(0..5_000);
+    player.pause().unwrap();
+    let before = player.status();
+    assert_eq!((before.state, before.skipped), (State::Paused, 1));
+    assert!(before.queue.is_some() && before.last_skipped.is_some());
+
+    let _changes = player.changes();
+    let count = player.stopped_publications();
+    player.stop().unwrap();
+    assert_eq!(player.stopped_publications(), count + 1);
+    let after = player.status();
+    assert_eq!(after.state, State::Stopped);
+    assert!(after.track.is_none() && after.queue.is_none());
+    assert_eq!((after.skipped, after.last_skipped), (0, None));
+    player.stop().unwrap();
+    assert_eq!(player.stopped_publications(), count + 1);
+    rig.assert_no_children();
+}
+
+#[test]
 fn bad_tracks_are_skipped_and_reported() {
     let rig = Rig::new();
     let player = rig.player(STEADY);
