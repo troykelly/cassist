@@ -53,6 +53,35 @@ impl SessionRtp {
         clock: &mut BroadcastClock,
         now_ns: u64,
     ) -> Result<Self, Error> {
+        Self::bind_slot(output, owner, binding, clock, now_ns, false)
+    }
+
+    /// Replace the failed RTP cursor without modifying any other adapter or
+    /// resuming presentation credit. The caller must retire the old transport
+    /// and authorize the replacement. Supply the failed endpoint and fresh RTP
+    /// identifiers in `binding`; the replacement starts at the current head.
+    pub fn rebind_failed(
+        output: &mut SessionOutput,
+        owner: SessionId,
+        binding: Binding,
+        clock: &mut BroadcastClock,
+        now_ns: u64,
+    ) -> Result<Self, Error> {
+        Self::bind_slot(output, owner, binding, clock, now_ns, true)
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint
+    }
+
+    fn bind_slot(
+        output: &mut SessionOutput,
+        owner: SessionId,
+        binding: Binding,
+        clock: &mut BroadcastClock,
+        now_ns: u64,
+        rejoin: bool,
+    ) -> Result<Self, Error> {
         let Binding {
             endpoint,
             scope,
@@ -75,9 +104,16 @@ impl SessionRtp {
                 cause,
                 discarded: frame..frame,
             })?;
-        output
-            .claim_rtp(owner, endpoint, scope, profile)
-            .map_err(Error::Output)?;
+        let endpoint = if rejoin {
+            output
+                .rejoin_rtp(owner, endpoint, scope, profile)
+                .map_err(Error::Output)?
+        } else {
+            output
+                .claim_rtp(owner, endpoint, scope, profile)
+                .map_err(Error::Output)?;
+            endpoint
+        };
         Ok(Self {
             owner,
             endpoint,

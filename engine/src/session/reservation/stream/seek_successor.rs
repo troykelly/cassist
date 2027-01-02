@@ -189,6 +189,29 @@ pub(super) fn output(profile: Profile) -> SessionOutput {
     .unwrap()
 }
 
+#[test]
+fn delivery_only_rejoin_cannot_restore_a_stale_reservation_at_the_same_head() {
+    let profile = Profile::l16(&[0, 1]).unwrap();
+    let mut out = output(profile);
+    let owner = out.id();
+    let original = out.reservation_roster(SCOPE, profile).unwrap();
+    let endpoint = out.endpoint(0).unwrap();
+    out.claim_rtp(owner, endpoint, SCOPE, profile).unwrap();
+    assert_eq!(out.reservation_roster(SCOPE, profile), Some(original));
+
+    out.delivery_failed(owner, endpoint).unwrap();
+    assert_eq!(out.reservation_roster(SCOPE, profile), None);
+    let replacement = out.rejoin_rtp(owner, endpoint, SCOPE, profile).unwrap();
+    assert_ne!(replacement, endpoint);
+    assert_eq!(out.head(), START);
+    assert_eq!(out.reservation_roster(SCOPE, profile), None);
+
+    out.reset_receivers(owner).unwrap();
+    assert_eq!(out.head(), START);
+    let fresh = out.reservation_roster(SCOPE, profile).unwrap();
+    assert_ne!(fresh, original);
+}
+
 /// Left sample of a ramp frame; right is its negation. Stays far below clipping.
 pub(super) fn ramp(frame: u64) -> i16 {
     (frame % 8192) as i16

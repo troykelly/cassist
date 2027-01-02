@@ -8,7 +8,7 @@ button,.button,.skip{background:none;border:1px solid;border-radius:4px;width:10
 .primary{background:var(--blue);color:white;border-color:var(--blue)}
 @media(forced-colors:active){.primary{forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}.primary:focus-visible{outline-color:Highlight;box-shadow:0 0 0 3px Canvas}}
 .review button,.danger{color:var(--rust)}
-:focus-visible,label:focus-within{outline:2px solid #512984;outline-offset:3px;box-shadow:0 0 0 3px var(--paper)}
+:focus-visible,label:focus-within,main:focus-visible>.section{outline:2px solid #512984;outline-offset:3px;box-shadow:0 0 0 3px var(--paper)}
 input:focus-visible,main:focus{outline:none;box-shadow:none}
 a:hover,button:hover{text-decoration:underline}
 .skip:not(:focus){position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;padding:0}
