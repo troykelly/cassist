@@ -197,13 +197,18 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _show_fields(self) -> ConfigFlowResult:
         errors, self._errors = self._errors, {}
+        placeholders = self._placeholders(example_address=EXAMPLE_ADDRESS)
+        if self._form == "discovery_pair":
+            placeholders["mismatch_notice"] = (
+                "mismatch" if errors.get(_CODE) == "discovery_mismatch" else "none"
+            )
         return self.async_show_form(
             step_id=self._form,
             data_schema=self.add_suggested_values_to_schema(
                 _SCHEMA, {_ADDRESS: self._address} if self._address else None
             ),
             errors=errors,
-            description_placeholders=self._placeholders(example_address=EXAMPLE_ADDRESS),
+            description_placeholders=placeholders,
         )
 
     async def _async_submit(self, user_input: dict[str, Any]) -> ConfigFlowResult:

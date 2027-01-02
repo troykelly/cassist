@@ -277,11 +277,18 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovery_mismatch_sends_nothing_and_does_not_block_manual(self):
         flow = await self.discover(self.notice(pin=ENVELOPE["spkiSha256"]))
+        self.assertEqual(flow["description_placeholders"]["mismatch_notice"], "none")
         code = self.engine.code()
         with patch.object(PairingFile, "get") as storage, patch.object(client, "open_pinned") as connect:
             result = await self.submit(flow, code=code)
             self.assert_form(result, "discovery_pair", {"code": "discovery_mismatch"})
+            self.assertEqual(result["description_placeholders"]["mismatch_notice"], "mismatch")
             self.assertNotIn(code, repr(result))
+            corrected_code = self.engine.code(pin=ENVELOPE["spkiSha256"])
+            wrong_address = ENVELOPE["origin"]
+            retry = await self.submit(result, code=corrected_code, address=wrong_address)
+            self.assert_form(retry, "discovery_pair", {"address": "address_mismatch"}, address=wrong_address)
+            self.assertEqual(retry["description_placeholders"]["mismatch_notice"], "none")
             self.flows.async_dismiss_discovery_flows(ZeroconfServiceInfo, lambda _: True)
             self.assertTrue(self.flows.async_progress_by_handler(DOMAIN))
             storage.assert_not_called()

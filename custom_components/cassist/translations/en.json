@@ -17,7 +17,7 @@
       },
       "discovery_pair": {
         "title": "Pair with a discovered Cassist player",
-        "description": "This notice is unverified. Get the address and code directly from the player, not from this notice. To pair without discovery, go to Add integration and choose Cassist.\n\nOpen a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library, the title, artist and album of what plays, and titles from a music server that is connected to it.",
+        "description": "{mismatch_notice, select, mismatch {**Player mismatch. Nothing was sent.**\n\n} other {}}This notice is unverified. Get the address and one-time code directly from the music computer. Run `{pair_command}` in its terminal. The code expires in 5 minutes.\n\n**Pair manually:** Add integration → Cassist → Set up another instance of Cassist, if asked.\n\nHome Assistant users can see library folder and file names, the title, artist and album playing, and titles from the connected music server.",
         "data": {
           "address": "Address",
           "code": "One-time code"
