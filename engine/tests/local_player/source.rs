@@ -939,6 +939,55 @@ fn a_device_browses_the_server_and_plays_a_book() {
     assert_eq!(fixture.status()["state"], "playing");
 }
 
+#[test]
+fn a_new_place_needs_the_files_of_the_same_length() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.start();
+    let play = |length: Option<u64>, offset: u64, time: u64, copies: usize| {
+        fixture.accept(&["stop"]);
+        fixture.wait("silence", Fixture::children_gone);
+        let before = fixture.heard_frames();
+        let duration = offset + length.unwrap_or(7_200);
+        shelf.set(
+            &format!("{BOOK}&include=progress"),
+            json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+                   "media": {"tracks": [{"ino": "10", "title": "one.flac", "mimeType": "audio/flac",
+                       "startOffset": offset, "duration": length}]},
+                   "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
+                       "duration": duration, "progress": 0.4, "currentTime": time,
+                       "lastUpdate": 1, "isFinished": false}}),
+        );
+        let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+        assert!(played, "{stderr}");
+        let asked = shelf.asked.lock().unwrap();
+        let gets = asked
+            .iter()
+            .filter(|path| path.ends_with("/file/10"))
+            .count();
+        assert_eq!(gets, copies);
+        drop(asked);
+        fixture.wait("content", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        let first = fixture.heard(before).into_iter().flatten().next().unwrap();
+        assert_eq!(first / 48, (time - offset) * 1000);
+    };
+    shelf.file("10", answer("200 OK", format!("fLaC {LONG}")));
+    play(Some(6_000), 0, 20, 1);
+    play(Some(6_000), 0, 30, 1);
+    // Extended in place. The old copy ends before the new position.
+    shelf.file("10", answer("200 OK", "fLaC 345600000"));
+    play(Some(7_200), 0, 6_500, 2);
+    play(Some(7_200), 1, 6_500, 3);
+    play(None, 1, 6_500, 4);
+    play(None, 1, 6_600, 4);
+}
+
 /// At the place that the server has, which this never changes.
 #[test]
 fn a_book_begins_where_the_account_stopped() {
@@ -1479,8 +1528,48 @@ fn a_copied_book_plays_without_the_server() {
     let books = list(&mut device, &libraries[0]["id"]);
     let (copied, _, stderr) = ask(&fixture, &["play", "book-1"]);
     assert!(copied, "{stderr}");
+    fixture.accept(&["stop"]);
+    fixture.wait("silence", Fixture::children_gone);
+    // Restore the old cache name for this item and these files. Its label is
+    // unchanged by the upgrade. A legacy cache requires no migration.
+    let cache = fixture.path("cache");
+    let copy = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .unwrap();
+    let legacy = cache.join("841ea219b0765a045a3a72ac7af03b5b");
+    if copy.path() != legacy {
+        fs::rename(copy.path(), &legacy).unwrap();
+    }
     let there = list(&mut device, &server);
     assert_eq!(titles(&there), ["Already copied", "Stories", "Talks"]);
+
+    // The server now has a place in the second file, but the legacy name does
+    // not certify its timing. It still plays, without that new place.
+    let earlier = list(&mut device, &there[0]["id"]);
+    shelf.set(
+        &format!("{BOOK}&include=progress"),
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"tracks": [
+                   {"ino": "11", "title": "one.flac", "mimeType": "audio/flac", "startOffset": 0, "duration": 6000},
+                   {"ino": "12", "title": "two.flac", "mimeType": "audio/flac", "startOffset": 6000, "duration": 6000}]},
+               "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
+                   "duration": 12000, "progress": 0.6, "currentTime": 7200,
+                   "lastUpdate": 1, "isFinished": false}}),
+    );
+    fixture.accept(&["stop"]);
+    fixture.wait("silence", Fixture::children_gone);
+    let before = fixture.heard_frames();
+    assert_eq!(
+        device.ask("localplayer.command", &play(&earlier[0]["id"])),
+        accepted
+    );
+    fixture.wait("the old copy", |fixture| {
+        fixture.heard(before).iter().any(Option::is_some)
+    });
+    assert_eq!(fixture.status()["queuePosition"], 1);
+    assert_eq!(fixture.heard(before).into_iter().flatten().next(), Some(0));
 
     // From now on, it has no answer for anybody.
     for known in shelf.answers.lock().unwrap().values_mut() {

@@ -735,6 +735,7 @@ struct ChapterWire {
 
 pub(super) struct Files {
     pub(super) tracks: Vec<super::Track>,
+    pub(super) spans: Vec<super::FileSpan>,
     /// How large they are together, if the server says so.
     pub(super) bytes: Option<u64>,
     pub(super) start: Option<Start>,
@@ -840,11 +841,20 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
     let bytes = files
         .iter()
         .try_fold(0_u64, |sum, file| sum.checked_add(size(file)?));
+    // Missing lengths are allowed. Invalid timing must not turn into an
+    // unbounded resume, but does not prevent copying the original files.
     let spans: Vec<_> = files
         .iter()
         .map(|file| (file.start_offset, file.duration))
         .collect();
-    let start = progress.and_then(|progress| start(progress, target, &spans));
+    let valid = |seconds: f64| seconds.is_finite() && seconds >= 0.0;
+    let start = progress
+        .filter(|_| {
+            spans
+                .iter()
+                .all(|(at, len)| at.is_none_or(valid) && len.is_none_or(valid))
+        })
+        .and_then(|progress| start(progress, target, &spans));
     let track = |file: File| super::Track {
         id: file.ino,
         title: file.title,
@@ -852,6 +862,7 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
     };
     Ok(Files {
         tracks: files.into_iter().map(track).collect(),
+        spans,
         bytes,
         start,
         title,

@@ -917,8 +917,11 @@ player starts it. Ending the command ends the copy. Only one copy is made at a t
 
 The cache holds up to `--limit` GiB, 20 without that option. If it is full, the copy used
 longest ago is removed, but never the one that plays. That can also happen for a copy that
-then fails. A copy is used again as long as the
-server names the same files. A file that was replaced under the same name is not noticed. The
+then fails. A copy is used again while the server lists the same files in the same order
+with the same start times and lengths. After upgrading from a cache without timing information,
+the first online play of each item copies it again. Changing only the listening position
+does not download the files again. A replacement with the same file details and timing is
+not detected. In particular, if a length stays unknown, a change to it can go unnoticed. The
 cache must not be in the music folder. Use it for nothing else: the service removes folders in
 it whose names look like its own.
 
@@ -935,7 +938,9 @@ While a book plays, devices that ask for it get the title of the book together w
 such as `A Book: Chapter 3`. A copy from an older version shows only what the file says.
 
 What is copied is also in the folder `Already copied` there. It can be played while the server is
-away, but begins at the start if the server does not answer in time. A copy from an older version is not in that folder.
+away, but begins at the start if the server does not answer in time. Choosing a copy whose
+timing differs from the server's, or predates timing checks, also starts it from the beginning.
+Copies made before the service recorded titles and file lists are not in that folder.
 
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start
