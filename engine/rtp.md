@@ -88,6 +88,32 @@ with only `lo`: the caller supplies the parent network namespace identity in
 opening sockets and uses IPv4 loopback, an exact group/peer and TTL 0. Its PCM
 checks at the receiver are not real-time or physical presentation measurements.
 
+### Generic L16 registry output
+
+On 64-bit Linux, the `rtp` output kind accepts PCM and reports its required
+format as stereo at 48 kHz. It sends L16 with dynamic payload type 96 and
+240 frames per packet. Settings explicitly select an IPv4 239/8 group and
+destination port, local interface address, nonzero source port, TTL (0 or 1),
+loopback policy and receiver delay (10–100 ms). There is no fallback route.
+
+The first line sets a provisional packet grid. An earlier replacement may
+move its start before the first send or skip commits it. After commitment,
+line changes replace unsent PCM at the mapped wire position without restarting
+the RTP sequence or timestamp. An even continuation retains its position.
+Missing frames become silence. The worker follows small changes in block due
+times with bounded corrections on the engine's raw clock; it does not use due
+times as RTP timestamps. A late wake may still send useful packets at a
+bounded recovery rate. Expired slots advance sequence and timestamp without
+transmission, and failed sends are not retried.
+
+The renderer uses a bounded handoff. The worker owns the socket and ends when
+the output drops, even if a control handle remains. Running state and counters
+describe local readiness and loss only, never listener health or presentation.
+The registry output does not enable daemon playback and provides no RTCP, SDP,
+RTSP, IPv6, shared-clock or independent receiver qualification. The guarded
+socket test requires a private loopback-only namespace; deterministic worker
+tests do not establish network or playback performance.
+
 ## Bounds and evidence
 
 - Maximum UDP payload: 1232 bytes, including the RTP header and options. This
