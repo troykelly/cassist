@@ -982,7 +982,7 @@ async fn outcome_and_snapshot(
             let (watch, sequence) = (&message["watchId"], &message["sequence"]);
             let ack = serde_json::json!({"type":"watchAck","watchId":watch,"sequence":sequence});
             say(socket, ack).await;
-            if matches(&message["snapshot"]) {
+            if shown.is_none() && matches(&message["snapshot"]) {
                 shown = Some(message["snapshot"].clone());
             }
         } else {
@@ -1101,6 +1101,56 @@ fn a_device_plays_stops_and_sees_the_end_of_the_real_player() {
         assert_eq!(answer(&mut socket).await["code"], "unavailable");
     });
     service.shutdown().unwrap();
+}
+
+#[test]
+fn stop_clears_real_skip_history_over_a_paired_socket() {
+    use serde_json::json;
+
+    let real =
+        RealPlayer::with_fixture(crate::local_player::fixture::Fixture::silent_after_bad_file());
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let token = pair(&service, &player(&service));
+    real.run(async {
+        let mut socket = player_socket(&service, &fixture, &token).await;
+        assert_eq!(start_watch(&mut socket, 1).await["state"], "stopped");
+        ask(&mut socket, 2, "localplayer.browse", json!({})).await;
+        let list = answer(&mut socket).await;
+        let album = &list["body"]["items"][0];
+        assert_eq!(album["title"], "album");
+        ask(
+            &mut socket,
+            3,
+            "localplayer.command",
+            json!({"kind":"play","id":album["id"]}),
+        )
+        .await;
+        let playing = outcome_and_snapshot(&mut socket, 3, |s| {
+            s["state"] == "playing" && s["queue"]["position"] == 2 && s["skipped"]["count"] == 1
+        })
+        .await;
+        let skip = json!({"count":1,"lastTitle":"01-bad","lastError":"decoder_failed"});
+        assert_eq!(playing["skipped"], skip);
+        assert_eq!(playing["queue"]["length"], 2);
+        assert_eq!(playing["track"]["title"], "02-good");
+        let instance = playing["track"]["trackInstance"].as_u64().unwrap();
+
+        command(&mut socket, 4, "pause").await;
+        let paused = outcome_and_state(&mut socket, 4, "paused").await;
+        assert_eq!(paused["track"]["trackInstance"], instance);
+        assert_eq!(paused["queue"], playing["queue"]);
+        assert_eq!(paused["skipped"], skip);
+
+        command(&mut socket, 5, "stop").await;
+        // Select by state only: filtering for cleared fields could hide a bad publication.
+        let stopped = outcome_and_state(&mut socket, 5, "stopped").await;
+        for key in ["track", "queue", "skipped"] {
+            assert_eq!(stopped.get(key), Some(&Value::Null), "{key}");
+        }
+    });
+    service.shutdown().unwrap();
+    real.fixture.end();
 }
 
 #[test]
